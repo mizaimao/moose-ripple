@@ -1648,6 +1648,14 @@ words and rebases indices when the minimum is nonzero. For all client indices wi
 a known range it passes that range to Mesa through `glDrawRangeElements`. Draws from
 GPU vertex buffers with an unknown range continue to use `glDrawElements`.
 
+In another untimed run with the index change, CPU test 2 spent 86 of 1,655 samples
+(5.2%) in the HAL index scan, down from 193 of 1,641 (11.8%) with the mini-VDD change
+alone. Mesa's redundant scan went from 54 samples to zero. The HAL's total share fell
+from 21.8% to 16.4%. Vertex conversion still accounted for 140 samples (8.5%).
+In Wings of Fury the index scan took one of 908 samples. Of the 28 samples in Mesa's
+single-constant setter, 22 were at instructions where the target register could be read.
+All 22 targeted the vertex program.
+
 ### Vertex processing on the GPU (2026-11-26, `D3D8` = `"2"`)
 
 With the registry value at `"2"` the Direct3D 8 and 9 devices report hardware transform and
