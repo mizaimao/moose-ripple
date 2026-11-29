@@ -3528,6 +3528,25 @@ test is too short to tell. And every 3DMark03 score of this driver from before 2
 measured without the clock option and is about 29 percent too high (see "Checking a benchmark
 run", the guest's clock).
 
+### Comparing Windows XP with Windows 98 SE on the same GPU (2026-11-29)
+
+The XP runs above used 3DMark03 3.6.0.0. Windows 98 SE ran 3.1.3.0. The older
+executable runs on XP too. Its default run selects four game tests at 1024×768,
+two CPU tests at 640×480 and five feature tests. The first comparison on the
+same Core i9-9900K and Intel UHD 630 uses the 3.1.3 executable and data file
+from the 98 run. Both guests use one Pentium III virtual processor and the
+QEMU clock option above. XP has 512 MB and Q35 with AHCI. Windows 98 has
+256 MB and i440FX. [Windows 98 per-scene results and clock measurements](../win9x/directdraw.md#the-result-checked-from-the-host-2026-11-27)
+
+The XP display and miniport sources at `80c94a22` match release 0.4.4.
+The changes since that release under `win2k/` add three texture-update test
+cases. The existing driver already keeps programmable vertex and index
+buffers on the host. It verifies their contents in 1 KiB chunks because the
+runtime can write those buffers without telling the driver. Software vertex
+processing takes a separate path. The full-screen presentation switch is
+`RipplePrimaryInMemory`. A live flip chain can then keep completed frames on
+the GPU until the application accesses them. [Vertex and index buffers on the host](#vertex-and-index-buffers-on-the-host) · [The desktop in guest memory](#the-desktop-in-guest-memory)
+
 ## Release package
 
 `win2k/package.sh` builds the package on the Linux build host:
