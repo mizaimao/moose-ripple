@@ -1598,6 +1598,43 @@ the mode that lets QEMU's own screenshot see the picture), the same hosts and bu
 A result from that mode is not the driver's result: start a timed run from a prompt where the
 variable is not set.
 
+#### Guest CPU profile of Wings of Fury and CPU test 2 (2026-11-29)
+
+3DMark03 3.1.3 ran at its defaults on Windows 98 SE with the 0.6.1 code, one vCPU,
+256 MB, KVM and the Core i7-1160G7's Iris Xe. QEMU's monitor sampled the guest instruction
+pointer at intervals of 18–32 ms. The Direct3D context changes marked the scenes. The
+development driver's page-flip counter identified the rendering interval in each scene.
+The table uses the middle half of that interval, counting samples in seconds with at
+least five flips. Each percentage is a share of all samples in that column.
+
+| Where the guest instruction pointer was | Game test 1, Wings of Fury | CPU test 2 |
+|---|---:|---:|
+| Samples and time covered | 915 in 23.6 s | 1,643 in 42.7 s |
+| 3DMark03 executable | 20.8% | 6.0% |
+| Direct3D runtime (`d3d9.dll`) | 3.2% | 14.5% |
+| DirectDraw HAL (`rippledd.dll`) | 6.1% | 21.1% |
+| Guest Mesa (`ripplegl.dll`) | 18.6% | 7.3% |
+| GPU mini-VDD (`ripplevd.vxd`) | 18.4% | 15.1% |
+| Other kernel code | 17.6% | 9.9% |
+| Other loaded DLLs | 14.9% | 12.1% |
+| Outside the identified modules | 0.5% | 14.1% |
+
+Windows Tool Help supplied the modules' actual load addresses. The 9x link maps and the
+unstripped Mesa DLL supplied function names. Mesa's code section matched the stripped
+DLL on the test disc byte for byte. Two distinct instruction sequences in the mini-VDD matched the
+same loaded object, whose device descriptor named `RIPPLEVD`.
+
+In Wings of Fury, 139 samples (15.2%) landed in the mini-VDD's one-byte register read.
+The control queue reads the interrupt-status register after processing completions.
+The same read took 206 samples (12.5%) in CPU test 2. An instruction sampled immediately
+after a virtual device access can include time spent servicing the access in the host.
+An independent timed run is needed to measure the cost that can be recovered.
+
+The HAL's `index_list` accounted for 10 samples (1.1%) in Wings of Fury and 180 (11.0%)
+in CPU test 2. Converting already-transformed vertices took another 130 samples (7.9%)
+in CPU test 2, and Mesa's index-range scan took 37 (2.3%). In Wings of Fury, Mesa's
+vertex-program constant setter alone accounted for 42 samples (4.6%).
+
 ### Vertex processing on the GPU (2026-11-26, `D3D8` = `"2"`)
 
 With the registry value at `"2"` the Direct3D 8 and 9 devices report hardware transform and
