@@ -1633,7 +1633,20 @@ An independent timed run is needed to measure the cost that can be recovered.
 The HAL's `index_list` accounted for 10 samples (1.1%) in Wings of Fury and 180 (11.0%)
 in CPU test 2. Converting already-transformed vertices took another 130 samples (7.9%)
 in CPU test 2, and Mesa's index-range scan took 37 (2.3%). In Wings of Fury, Mesa's
-vertex-program constant setter alone accounted for 42 samples (4.6%).
+ARB program constant setter alone accounted for 42 samples (4.6%).
+
+With the PCI INTx mask confirmed by readback, the mini-VDD can poll the used ring
+without acknowledging the interrupt-status register on every poll. Repeating the same
+profile with only this change gave 35 of 894 samples in the mini-VDD in Wings of Fury
+(3.9%) and 128 of 1,641 in CPU test 2 (7.8%). Neither window had a sample in the
+register-read function. In CPU test 2 the HAL still took 193 samples in `index_list`
+and 128 in vertex conversion. Mesa took 54 samples in its index-range scan.
+
+The HAL now scans a contiguous 16-bit index list once and passes the original indices
+through if they already start at zero. It still packs older triangle lists with flag
+words and rebases indices when the minimum is nonzero. For all client indices with
+a known range it passes that range to Mesa through `glDrawRangeElements`. Draws from
+GPU vertex buffers with an unknown range continue to use `glDrawElements`.
 
 ### Vertex processing on the GPU (2026-11-26, `D3D8` = `"2"`)
 

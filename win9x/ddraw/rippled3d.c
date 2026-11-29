@@ -517,6 +517,7 @@ typedef struct {
     /* depth bias and blend operations (optional, apply_depth_bias and apply_blend_op) */
     void (APIENTRY *PolygonOffset)(GLfloat, GLfloat);
     void (APIENTRY *BlendEquation)(GLenum);
+    void (APIENTRY *DrawRangeElements)(GLenum, GLuint, GLuint, GLsizei, GLenum, const GLvoid *);
 } GLF;
 
 #define GL_CORE_COUNT 53            /* entries up to DrvGetProcAddress */
@@ -551,6 +552,7 @@ static const char *const gl_names[] = {
     "glClipPlane",
     "glGetIntegerv",
     "glPolygonOffset", "glBlendEquation",
+    "glDrawRangeElements",
 };
 #define GL_ALL_COUNT (sizeof gl_names / sizeof gl_names[0])
 typedef char c_gl_names[sizeof(GLF) == GL_ALL_COUNT * sizeof(PROC) ? 1 : -1];
@@ -5328,6 +5330,20 @@ static void sized_points(RCTX *c, const VERTICES *v, DWORD first, DWORD count)
 }
 
 
+/* Client indices have already been measured and rebased. Pass their range to Mesa
+   so it can upload the vertex arrays without scanning the same indices again. */
+static void draw_elements(RCTX *c, const VERTICES *v, GLenum mode, const WORD *idx,
+                          DWORD count, DWORD span)
+{
+    GLF *gl = gl_of(c);
+    GLenum type = v->itype ? v->itype : GL_UNSIGNED_SHORT;
+    bind_buffer(c, GL_ELEMENT_ARRAY_BUFFER_ARB, v->ibo);
+    if (span && gl->DrawRangeElements)
+        gl->DrawRangeElements(mode, 0, span - 1, count, type, idx);
+    else
+        gl->DrawElements(mode, count, type, idx);
+}
+
 /* Draw vertices first..first+count (all of them converted), or count indices into them. */
 static void draw(RCTX *c, const VERTICES *v, GLenum mode, DWORD first, DWORD count,
                  const WORD *idx, DWORD nidx, DWORD span)
@@ -5401,10 +5417,8 @@ static void draw(RCTX *c, const VERTICES *v, GLenum mode, DWORD first, DWORD cou
         clip_state(c, 2);
         if (!nidx)
             gl->DrawArrays(mode, 0, count);
-        else {
-            bind_buffer(c, GL_ELEMENT_ARRAY_BUFFER_ARB, v->ibo);
-            gl->DrawElements(mode, nidx, v->itype ? v->itype : GL_UNSIGNED_SHORT, idx);
-        }
+        else
+            draw_elements(c, v, mode, idx, nidx, span);
         c->dirty = 1;
         return;
     }
@@ -5427,10 +5441,8 @@ static void draw(RCTX *c, const VERTICES *v, GLenum mode, DWORD first, DWORD cou
         tnl_arrays(c, v, first);
         if (!nidx)
             gl->DrawArrays(mode, 0, count);
-        else {
-            bind_buffer(c, GL_ELEMENT_ARRAY_BUFFER_ARB, v->ibo);
-            gl->DrawElements(mode, nidx, v->itype ? v->itype : GL_UNSIGNED_SHORT, idx);
-        }
+        else
+            draw_elements(c, v, mode, idx, nidx, span);
         c->dirty = 1;
         return;
     }
@@ -5448,45 +5460,57 @@ static void draw(RCTX *c, const VERTICES *v, GLenum mode, DWORD first, DWORD cou
             sized_points(c, v, first, count);
         else
             gl->DrawArrays(mode, 0, count);
-    } else {
-        bind_buffer(c, GL_ELEMENT_ARRAY_BUFFER_ARB, v->ibo);
-        gl->DrawElements(mode, nidx, v->itype ? v->itype : GL_UNSIGNED_SHORT, idx);
-    }
+    } else
+        draw_elements(c, v, mode, idx, nidx, span);
     if (mode == GL_POINTS)
         point_ortho(c, 0);
     c->dirty = 1;
 }
 
-/* Indices of a command, made relative to their smallest one, in the context's index buffer
-   (grown as needed: one command may hold any number of them); the span they cover. NULL
-   without memory. */
-static WORD *index_list(RCTX *c, const WORD *src, DWORD n, DWORD step, DWORD keep,
-                        DWORD *lo, DWORD *span)
+/* Scratch space only for indices that need repacking or rebasing. */
+static WORD *index_space(RCTX *c, DWORD words)
 {
-    DWORD i, j, k = 0, mn = 0xFFFF, mx = 0;
+    if (!c->ibuf || words > c->nibuf) {
+        if (words > 0x7FFFFFFFUL - 1024)
+            return NULL;
+        release(c->ibuf);
+        c->nibuf = words + 1024;
+        c->ibuf = (WORD *)alloc(c->nibuf * sizeof(WORD));
+        if (!c->ibuf)
+            c->nibuf = 0;
+    }
+    return c->ibuf;
+}
+
+static const WORD *index_list(RCTX *c, const WORD *src, DWORD n, DWORD step, DWORD keep,
+                              DWORD *lo, DWORD *span)
+{
+    DWORD i, j, words = n * keep, mn = 0xffff, mx = 0;
     WORD *buf;
 
-    if (!c->ibuf || n * keep > c->nibuf) {
-        release(c->ibuf);
-        c->nibuf = n * keep + 1024;
-        c->ibuf = (WORD *)alloc(c->nibuf * sizeof(WORD));
-        if (!c->ibuf) {
-            c->nibuf = 0;
+    if (step != keep) {                 /* old triangle lists include a flags word per triangle */
+        buf = index_space(c, words);
+        if (!buf)
             return NULL;
-        }
+        for (i = 0; i < n; i++)
+            for (j = 0; j < keep; j++)
+                buf[i * keep + j] = src[i * step + j];
+        src = buf;
     }
-    buf = c->ibuf;
-    for (i = 0; i < n; i++)
-        for (j = 0; j < keep; j++) {
-            WORD x = src[i * step + j];
-            if (x < mn) mn = x;
-            if (x > mx) mx = x;
-        }
-    for (i = 0; i < n; i++)
-        for (j = 0; j < keep; j++)
-            buf[k++] = (WORD)(src[i * step + j] - mn);
-    *lo = n ? mn : 0;
-    *span = n ? mx - mn + 1 : 0;
+    for (i = 0; i < words; i++) {
+        WORD x = src[i];
+        if (x < mn) mn = x;
+        if (x > mx) mx = x;
+    }
+    *lo = words ? mn : 0;
+    *span = words ? mx - mn + 1 : 0;
+    if (!*lo)
+        return src;
+    buf = index_space(c, words);
+    if (!buf)
+        return NULL;
+    for (i = 0; i < words; i++)
+        buf[i] = (WORD)(src[i] - mn);
     return buf;
 }
 
@@ -5497,15 +5521,8 @@ static void *index_list32(RCTX *c, const DWORD *src, DWORD n, DWORD *lo, DWORD *
 {
     DWORD i, mn = 0xFFFFFFFFUL, mx = 0;
 
-    if (!c->ibuf || n * 2 > c->nibuf) {
-        release(c->ibuf);
-        c->nibuf = n * 2 + 1024;
-        c->ibuf = (WORD *)alloc(c->nibuf * sizeof(WORD));
-        if (!c->ibuf) {
-            c->nibuf = 0;
-            return NULL;
-        }
-    }
+    if (n > 0x7FFFFFFFUL || !index_space(c, n * 2))
+        return NULL;
     for (i = 0; i < n; i++) {
         if (src[i] < mn) mn = src[i];
         if (src[i] > mx) mx = src[i];
@@ -6747,7 +6764,7 @@ static void stream_draw(RCTX *c, LPD3DHAL_DRAWPRIMITIVES2DATA d, DWORD type, lon
     } else {
         DWORD size = 0;
         BYTE *ib = buffer_get(c->ddl, c->index_handle, &size);
-        WORD *idx;
+        const WORD *idx;
         DWORD isz = c->index_stride;    /* 16-bit indices, or 32-bit ones */
         int wide = 0;
         if (!ib || (isz != 2 && isz != 4)) {
@@ -7184,7 +7201,7 @@ static DWORD WINAPI DrawPrimitives2(LPD3DHAL_DRAWPRIMITIVES2DATA d)
         case D3DDP2OP_INDEXEDTRIANGLEFAN: {
             DWORD base = 0, lo, span, step, keep, count, size;
             GLenum mode;
-            WORD *src, *idx;
+            const WORD *src, *idx;
             switch (k->bCommand) {
             case D3DDP2OP_INDEXEDLINELIST:      mode = GL_LINES; step = 2; keep = 2; count = n; size = 4; break;
             case D3DDP2OP_INDEXEDTRIANGLELIST:  mode = GL_TRIANGLES; step = 4; keep = 3; count = n; size = 8; break;
