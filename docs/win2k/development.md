@@ -3547,6 +3547,44 @@ processing takes a separate path. The full-screen presentation switch is
 `RipplePrimaryInMemory`. A live flip chain can then keep completed frames on
 the GPU until the application accesses them. [Vertex and index buffers on the host](#vertex-and-index-buffers-on-the-host) · [The desktop in guest memory](#the-desktop-in-guest-memory)
 
+#### Where XP spends a frame
+
+An untimed 3.1.3 run on the UHD 630 used the 0.4.4 development build and its
+default VGA presentation. A picture every ten seconds located each scene.
+The driver counters below are differences between samples taken inside that
+scene, divided by the number of presents between them. The two timer columns
+measure the display driver's draw-command callback and the miniport's
+presentation respectively. Readback includes waiting for the GPU to finish
+the frame before its pixels reach the guest.
+
+| Scene | Frames sampled | Draw callback, ms/frame | Present, ms/frame | Of present, readback | 1 KiB buffer chunks checked/frame | Buffer data uploaded, KiB/frame |
+|---|---:|---:|---:|---:|---:|---:|
+| Wings of Fury | 6,353 | 2.04 | 2.38 | 2.18 | 1,041 | 275.5 |
+| Battle of Proxycon | 5,934 | 3.38 | 4.15 | 3.91 | 5,039 | 6.3 |
+| Troll's Lair | 4,184 | 7.17 | 3.64 | 3.41 | 14,140 | 362.4 |
+| Mother Nature | 1,575 | 16.94 | 4.31 | 4.07 | 41,525 | 2.5 |
+| CPU Test 1 | 1,797 | 8.46 | 0.81 | 0.72 | 0 | 0 |
+| CPU Test 2 | 781 | 58.91 | 0.81 | 0.70 | 0 | 0 |
+
+The host also sampled the guest's instruction pointer during this pass.
+Link maps rebuilt from the same source reproduced both installed driver files
+byte for byte. In Mother Nature, 158 of 375 instruction samples (42%) were in
+`chunk_sums`, the display driver's vertex and index buffer checksum. The same
+function accounted for 34.8% of 443 samples in Troll's Lair and 15.2% of 448
+in Battle of Proxycon. The sampler started late in Wings of Fury. The guest
+clock tracked the host within 1% in the six sampled intervals. The run
+finished with zero skipped operations.
+
+CPU Test 2 took a different path. Both CPU scenes made zero draws from host
+vertex buffers. In CPU Test 2 the display driver spent 39.99 ms/frame in draw
+requests to the miniport, included in the 58.91 ms/frame in its callback.
+There are two targets for issue 268. For the game scenes, measure how often
+XP can observe writes to static buffers and use those notifications to
+keep an unchanged GPU copy. The rewritten-buffer, appended-vertex and
+rewritten-index pixel tests exercise the cases where the contents change.
+For the CPU scenes, measure the packing and submission of vertices the
+runtime has already transformed. [Issue 268](https://github.com/mizaimao/moose-ripple/issues/268)
+
 ## Release package
 
 `win2k/package.sh` builds the package on the Linux build host:
