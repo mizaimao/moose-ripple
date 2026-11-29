@@ -3553,10 +3553,58 @@ processing takes a separate path. The full-screen presentation switch is
 `RipplePrimaryInMemory`. A live flip chain can then keep completed frames on
 the GPU until the application accesses them. [Vertex and index buffers on the host](#vertex-and-index-buffers-on-the-host) · [The desktop in guest memory](#the-desktop-in-guest-memory)
 
+#### Same-rig results
+
+Each XP setting had one timed run with 3DMark03 3.1.3 Professional at its
+defaults. The guest ran alone. The timed scenes had no screenshots or
+profiler. Separate runs supplied the pictures and counters. The XP columns
+use the same installed files. Between runs the guest restarted with
+`RipplePrimaryInMemory=1`. The development driver reported zero skipped
+operations in both runs. After enabling the switch it counted 59,675
+additional GPU page copies during the benchmark, with zero copy failures.
+
+| 3DMark03 test | XP, default VGA pages | XP, GPU page copies | Windows 98 SE | GeForce 9600 GT, XP |
+|---|---:|---:|---:|---:|
+| Wings of Fury, fps | 185.7 | 205.4 | 289.3 | 974.0 |
+| Battle of Proxycon, fps | 118.9 | 127.3 | 198.8 | 290.6 |
+| Troll's Lair, fps | 84.2 | 87.9 | 176.1 | 194.9 |
+| Mother Nature, fps | 53.9 | 55.5 | 206.2 | 163.1 |
+| CPU Test 1 at 640×480, fps | 81.6 | 83.1 | 190.0 | 462.7 |
+| CPU Test 2 at 640×480, fps | 14.8 | 14.6 | 30.3 | 101.4 |
+| CPU score | 781 | 784 | 1743† | — |
+| Single-texturing fill, MTexels/s | 4884.8 | 6277.0 | 7743.7† | 2871.1 |
+| Multi-texturing fill, MTexels/s | 8490.9 | 8579.8 | 16274.1† | 10643.0 |
+| Vertex Shader, fps | 99.5 | 102.9 | 63.0† | 95.8 |
+| Pixel Shader 2.0, fps | 168.3 | 186.1 | 678.3† | 344.2 |
+| Ragtroll, fps | 84.0 | 83.1 | 117.9† | 103.8 |
+| 3DMarks | 11806 | 12496 | 25740 | 33348 |
+
+The Windows 98 game and CPU frame rates and overall score are from the 0.6.1
+candidate. The dagger marks readings from the preceding Windows 98 build
+used for the host clock checks. Its guest clock ran at 0.79–0.82 of host time
+in both fill tests and Pixel Shader 2.0. The table gives the feature rates as
+printed. The XP single-texturing test still needs its own guest-clock check
+before the rate can be compared across drivers. The GeForce column is the
+older 3.6.0 reference with a Penryn
+virtual CPU, 2 GB of guest memory and an in-guest capture every second.
+[Windows 98 per-scene measurements](../win9x/directdraw.md#the-result-checked-from-the-host-2026-11-27)
+
+GPU page copies raised XP's overall score by 5.8%. Wings of Fury gained
+19.7 fps. Mother Nature gained 1.6 fps and remained the largest game-scene
+gap, at 55.5 fps against 206.2. The two CPU results moved by at most
+1.5 fps in this pair of runs. Captures from separate passes showed all four
+games and both CPU scenes drawing in both modes. During a 1,530-frame
+Mother Nature interval with GPU page copies, presentation took 0.61 ms/frame,
+including 0.00 ms of readback. The display driver still checked 45,165
+one-kilobyte buffer chunks per frame. The guest clock ran at 99.85% of host
+time in this interval.
+
 #### Where XP spends a frame
 
 An untimed 3.1.3 run on the UHD 630 used the 0.4.4 development build and its
-default VGA presentation. A picture every ten seconds located each scene.
+default VGA presentation. It used the Free edition with the same default
+tests and resolutions as the Professional timings. A picture every ten
+seconds located each scene.
 The driver counters below are differences between samples taken inside that
 scene, divided by the number of presents between them. The two timer columns
 measure the display driver's draw-command callback and the miniport's
@@ -3584,6 +3632,7 @@ finished with zero skipped operations.
 CPU Test 2 took a different path. Both CPU scenes made zero draws from host
 vertex buffers. In CPU Test 2 the display driver spent 39.99 ms/frame in draw
 requests to the miniport, included in the 58.91 ms/frame in its callback.
+It issued 1,604 draw requests per frame. The four game intervals issued 18 to 28.
 There are two targets for issue 268. For the game scenes, measure how often
 XP can observe writes to static buffers and use those notifications to
 keep an unchanged GPU copy. The rewritten-buffer, appended-vertex and
