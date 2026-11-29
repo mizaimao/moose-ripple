@@ -182,7 +182,13 @@ Select the **moose-ripple virtio-vga** model. The installer reports version
 lists the registry values that turn them off). DirectDraw and Direct3D need DirectX 7 or later
 in the guest (below); 9.0c (December 2006) is the last that installs on 98 SE and Me.
 
-0.6.0 was checked on Windows 98 SE with DirectX 9.0c (2026-11-26):
+On 2026-11-28, the 0.6.1 release files matched the disc on both a fresh Windows 98 SE
+installation and an upgraded guest. With DirectX 9.0c, both passed all 125 Direct3D 9
+hardware vertex processing cases, all 123 software vertex processing cases and all 51
+Direct3D 8 cases. Both Direct3D 7 devices passed the pixel, fog, lighting and texture-stage
+checks. On the upgraded guest, captures showed all eleven 3DMark03 scenes drawing.
+
+Earlier checks for 0.6.0 on Windows 98 SE with DirectX 9.0c (2026-11-26):
 - **Clean install** from the release ISO on a fresh 98 SE disk, following the steps below:
   the files matched the disc, and the GPU clear, `gltest`, `ddtest` (flips and restore),
   `d3dtest`, `d8pixels` (23/23) and `d9pixels` (48/49, the known vertex declaration) passed.
