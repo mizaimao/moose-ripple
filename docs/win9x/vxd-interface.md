@@ -45,7 +45,11 @@ virgl's and is decided in user mode.
   `RVD_TRANSFER` to the host", a read-back the other way round. A buffer's handle is its virgl
   resource ID, which is what the command stream names.
 - **Command completion.** Ordinary requests use one pair of queue descriptors and a 512 KB
-  request buffer. The VxD polls for that pair's reply under a mutex. A GPU flip also queues
+  request buffer. The VxD polls for that pair's reply under a mutex. At startup and
+  when opening a context it verifies that PCI INTx is masked. With the mask in place,
+  the used ring in guest memory supplies the completion. If the device leaves INTx
+  enabled, the VxD also reads the interrupt-status register to acknowledge it.
+  A GPU flip also queues
   a fenced submit, which asks the host to finish the frame's rendering. Its reply has a
   separate descriptor pair and buffer, so the display command can follow immediately. The
   driver waits for a fence if all the available pairs are busy. Timeout recovery matches
