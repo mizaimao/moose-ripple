@@ -354,6 +354,7 @@ DWORD WINAPI RippleSkips(DWORD *out, DWORD count)
 #define GL_FRAGMENT_PROGRAM_ARB         0x8804
 #define GL_PROGRAM_FORMAT_ASCII_ARB     0x8875
 #define GL_PROGRAM_ERROR_STRING_ARB     0x8874
+#define GL_MAX_PROGRAM_ENV_PARAMETERS_ARB 0x88B5
 #define GL_MAX_TEXTURE_IMAGE_UNITS_ARB  0x8872
 #define GL_POLYGON_OFFSET_FILL          0x8037
 #define GL_FUNC_ADD                     0x8006
@@ -518,6 +519,8 @@ typedef struct {
     void (APIENTRY *PolygonOffset)(GLfloat, GLfloat);
     void (APIENTRY *BlendEquation)(GLenum);
     void (APIENTRY *DrawRangeElements)(GLenum, GLuint, GLuint, GLsizei, GLenum, const GLvoid *);
+    void (APIENTRY *GetProgramivARB)(GLenum, GLenum, GLint *);
+    void (APIENTRY *ProgramEnvParameters4fvEXT)(GLenum, GLuint, GLsizei, const GLfloat *);
 } GLF;
 
 #define GL_CORE_COUNT 53            /* entries up to DrvGetProcAddress */
@@ -553,6 +556,7 @@ static const char *const gl_names[] = {
     "glGetIntegerv",
     "glPolygonOffset", "glBlendEquation",
     "glDrawRangeElements",
+    "glGetProgramivARB", "glProgramEnvParameters4fvEXT",
 };
 #define GL_ALL_COUNT (sizeof gl_names / sizeof gl_names[0])
 typedef char c_gl_names[sizeof(GLF) == GL_ALL_COUNT * sizeof(PROC) ? 1 : -1];
@@ -1632,6 +1636,7 @@ typedef struct {
     int vsc_dirty;
     DWORD vsc_lo, vsc_hi;               /* the constants the program set since the last load */
     DWORD vs_limit;                     /* how many it has: 96 (Direct3D 8) or 256 (9) */
+    int vs_bulk;                        /* Mesa accepts that many constants in one call */
     int env_owner;
     DWORD vs_loaded;                    /* the shader whose def constants program.env holds */
     DWORD attribs_on;                   /* generic attribute arrays enabled (bits) */
@@ -5027,8 +5032,11 @@ static int vs_begin(RCTX *c)
         hi = c->vsc_hi < c->vs_limit ? c->vsc_hi : c->vs_limit;
     }
     if (lo < hi) {
-        for (i = lo; i < hi; i++)
-            gl->ProgramEnvParameter4fvARB(GL_VERTEX_PROGRAM_ARB, i, c->vsc[i]);
+        if (c->vs_bulk)
+            gl->ProgramEnvParameters4fvEXT(GL_VERTEX_PROGRAM_ARB, lo, hi - lo, c->vsc[lo]);
+        else
+            for (i = lo; i < hi; i++)
+                gl->ProgramEnvParameter4fvARB(GL_VERTEX_PROGRAM_ARB, i, c->vsc[i]);
         for (i = 0; i < s->info.defs; i++)
             if (s->info.def[i].reg >= lo && s->info.def[i].reg < hi)
                 gl->ProgramEnvParameter4fvARB(GL_VERTEX_PROGRAM_ARB, s->info.def[i].reg, s->info.def[i].v);
@@ -5737,6 +5745,11 @@ static DWORD WINAPI ContextCreate(LPD3DHAL_CONTEXTCREATEDATA d)
     if (!gl_load_ext(p)) {
         context_free(c);
         return DDHAL_DRIVER_HANDLED;
+    }
+    if (c->dx8 && p->gl.ProgramEnvParameters4fvEXT && p->gl.GetProgramivARB) {
+        GLint limit = 0;
+        p->gl.GetProgramivARB(GL_VERTEX_PROGRAM_ARB, GL_MAX_PROGRAM_ENV_PARAMETERS_ARB, &limit);
+        c->vs_bulk = limit >= (GLint)c->vs_limit;
     }
     if (p->gl.ProvokingVertex)
         p->gl.ProvokingVertex(GL_FIRST_VERTEX_CONVENTION);  /* flat shading: Direct3D's vertex */

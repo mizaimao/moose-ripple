@@ -1656,6 +1656,12 @@ In Wings of Fury the index scan took one of 908 samples. Of the 28 samples in Me
 single-constant setter, 22 were at instructions where the target register could be read.
 All 22 targeted the vertex program.
 
+The HAL can load a contiguous range of vertex shader constants in one call. It
+checks at context creation that Mesa accepts the full Direct3D constant range.
+It still applies the shader's `def` constants afterwards and keeps the single-register
+path for a context without the bulk operation or enough registers.
+[OpenGL EXT_gpu_program_parameters](https://registry.khronos.org/OpenGL/extensions/EXT/EXT_gpu_program_parameters.txt)
+
 A separate trace of the baseline counted commands in the guest Mesa command buffers.
 Each record covered 128 presented frames. The table includes only complete records in
 the middle half of each scene's active rendering interval, using the guest clock from
@@ -1666,14 +1672,14 @@ both the trace and the flip counter.
 | Presented frames counted | 5,632 | 1,024 |
 | Draw commands per frame | 168.93 | 932.59 |
 | `TRANSFER3D` commands per frame | 1.48 | 54.37 |
-| `COPY_TRANSFER3D` commands per frame | 0.00 | 0.01 |
+| `COPY_TRANSFER3D` commands per frame | 0.0048 | 0.0068 |
 | Nonempty command submissions per frame | 1.00 | 3.56 |
 | Encoded transfer commands per draw | 0.0088 | 0.0583 |
 
 Both windows had zero standalone transfers to or from the host and zero inline resource
 writes. In CPU test 2 there was one encoded transfer per 17 draws on average. These counts
-cover all resource types. They measure transfers sent to the host. Guest-side conversion
-and copies into Mesa's upload memory are measured separately by the CPU profile.
+cover all resource types. A copy within guest memory does not generate a transfer command
+by itself.
 
 ### Vertex processing on the GPU (2026-11-26, `D3D8` = `"2"`)
 
