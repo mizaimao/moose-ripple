@@ -184,6 +184,25 @@ static int report(void)
     for (i = 0; i < 8; ++i) printf(" %lu", s.hostLeft[i]);
     printf("\n");
     {
+        RB2K_D8_WRITESTATS w;
+        if (ExtEscape(dc, RB2K_D3D7_DRAW_ESCAPE, 0, NULL, sizeof(w), (LPSTR)&w) > 0)
+            printf("D8WRITES created=%lu tracked=%lu locks=%lu unlocks=%lu blits=%lu clean_chunks=%lu\n",
+                   w.created, w.tracked, w.locks, w.unlocks, w.blits, w.cleanChunks);
+    }
+    {
+        RB2K_D7_BATCHSTATS b = { 0 };
+        BOOL hasGpu = ExtEscape(dc, RB2K_D3D7_DRAW_ESCAPE, 0, NULL, sizeof(b), (LPSTR)&b) > 0;
+        if (hasGpu || ExtEscape(dc, RB2K_D3D7_DRAW_ESCAPE, 0, NULL, FIELD_OFFSET(RB2K_D7_BATCHSTATS, gpuDraws), (LPSTR)&b) > 0) {
+            printf("D7BATCH full=%lu target=%lu request=%lu dp2_end=%lu bytes=%I64u fixed=%lu shader=%lu buffered=%lu uploads=%lu\n",
+                   b.flush[RbBatchFull], b.flush[RbBatchTarget], b.flush[RbBatchRequest], b.flush[RbBatchReturn],
+                   b.bytes, b.records7, b.records8, b.buffered, b.uploads);
+            printf("D8TL draws=%lu index16=%lu index32=%lu user_stream=%lu gathered=%lu sparse=%lu range=%I64u emitted=%I64u\n",
+                   b.tlDraws, b.indexed16, b.indexed32, b.userDraws, b.gatheredDraws, b.sparseDraws,
+                   b.rangeVertices, b.emittedVertices);
+            if (hasGpu) printf("D8TLGPU draws=%I64u input=%I64u packed=%I64u\n", b.gpuDraws, b.inputVertices, b.packedVertices);
+        }
+    }
+    {
         /* Vertex shaders with no program for host buffers: by the translator's reason (version, truncated,
          * opcode, register, modifier, overflow, other), then refused by the miniport or without elements. */
         ULONG k;
@@ -264,6 +283,11 @@ static int report(void)
             printf("D7CODE miniport_frame_reserve=%08lx\n", p.codeAt);
             printf("D7BUFFERS made=%lu freed=%lu uploads=%lu upload_bytes=%lu draws=%lu\n", p.buffersMade, p.buffersFreed,
                    p.bufferUploads, p.bufferBytes, p.bufferDraws);
+            {
+                RB2K_PS_CONSTANT_STATS c;
+                if (ExtEscape(dc, RB2K_D3D7_PROFILE_ESCAPE, 0, NULL, sizeof(c), (LPSTR)&c) > 0)
+                    printf("D8PSCONST writes=%lu reused=%lu bytes_avoided=%I64u\n", c.writes, c.reused, c.bytesAvoided);
+            }
             /* Frame pacing: for each stretch of presents (a test of a benchmark), its scene frames,
              * their average rate, and how long they took: half of them at most median, 95% and 99%
              * at most those times (upper ends of the counting buckets), the longest, and how many

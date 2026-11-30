@@ -1983,7 +1983,7 @@ static void clip_cases(int only, BOOL offered, BOOL shaders)
     }
 }
 
-/* ---- vertex and index buffers through a vertex shader (cases 84 to 89) ----
+/* ---- vertex and index buffers through a vertex shader (84 to 89, 120 to 127) ----
  * What a driver that keeps the buffers on the GPU has to get right: a buffer rewritten between
  * two draws of one scene (each draw shows what the buffer held when it was drawn), vertices
  * appended without overwriting, indices rewritten, a base vertex (also a negative one) with a
@@ -1993,6 +1993,94 @@ static void four_corners(VSVERTEX *v, float x0, float y0, float x1, float y1, DW
     const float xs[4] = { x0, x1, fan ? x1 : x0, fan ? x0 : x1 }, ys[4] = { y0, y0, y1, y1 };
     int i;
     for (i = 0; i < 4; ++i) { v[i].x = xs[i]; v[i].y = ys[i]; v[i].z = 0.5f; v[i].color = color; }
+}
+
+/* A transformed strip with a nonzero base and start index. The repeated first
+ * corner is degenerate. Most entries between the four live vertices are unused. */
+static void sparse_tl_strip(int only)
+{
+    static const char name[] = "sparse_tl_strip";
+    static const DWORD ps[] = { 0xffff0200, P2DCL_V(0), P2I(OMov, 2), P2D(8, 0, 15), P2SRC(RV, 0), PSEND };
+    static const WORD indices[] = { 65535, 11, 11, 37, 82, 132, 65535 };
+    static const SAMPLE samples[] = { { 36, 36, 0x30cc80 }, { 92, 92, 0x30cc80 },
+                                      { 42, 85, 0x30cc80 }, { 12, 64, CLEAR_COLOR } };
+    enum { Base = 3 };
+    TLVERTEX vertices[136] = { 0 };
+    IDirect3DVertexBuffer9 *vb;
+    IDirect3DIndexBuffer9 *ib = NULL;
+    IDirect3DPixelShader9 *shader = NULL;
+    WORD *data;
+    HRESULT hr;
+    int i;
+    if (only && only != 128) return;
+    for (i = 0; i < 4; ++i) {
+        TLVERTEX *v = &vertices[Base + indices[2 + i]];
+        v->x = i & 1 ? 96.0f : 32.0f;
+        v->y = i & 2 ? 96.0f : 32.0f;
+        v->z = 0.5f; v->rhw = 1.0f; v->diffuse = 0xff30cc80;
+    }
+    vb = vertex_buffer(vertices, sizeof(vertices), TLFVF);
+    if (!vb) { fail_hr(name, "vertex buffer", E_FAIL); return; }
+    hr = IDirect3DDevice9_CreateIndexBuffer(device, sizeof(indices), D3DUSAGE_WRITEONLY, D3DFMT_INDEX16,
+                                             D3DPOOL_DEFAULT, &ib, NULL);
+    if (SUCCEEDED(hr)) hr = IDirect3DIndexBuffer9_Lock(ib, 0, 0, (void **)&data, 0);
+    if (SUCCEEDED(hr)) {
+        memcpy(data, indices, sizeof(indices));
+        hr = IDirect3DIndexBuffer9_Unlock(ib);
+    }
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_CreatePixelShader(device, ps, &shader);
+    if (FAILED(hr)) fail_hr(name, "setup", hr);
+    else if (begin(name)) {
+        IDirect3DDevice9_SetVertexShader(device, NULL);
+        IDirect3DDevice9_SetFVF(device, TLFVF);
+        IDirect3DDevice9_SetPixelShader(device, shader);
+        IDirect3DDevice9_SetStreamSource(device, 0, vb, 0, sizeof(vertices[0]));
+        IDirect3DDevice9_SetIndices(device, ib);
+        hr = IDirect3DDevice9_DrawIndexedPrimitive(device, D3DPT_TRIANGLESTRIP, Base, 11, 122, 1, 3);
+        if (FAILED(hr)) { fail_hr(name, "draw", hr); IDirect3DDevice9_EndScene(device); }
+        else check(name, samples, sizeof(samples) / sizeof(samples[0]));
+        IDirect3DDevice9_SetIndices(device, NULL);
+        IDirect3DDevice9_SetStreamSource(device, 0, NULL, 0, 0);
+        IDirect3DDevice9_SetPixelShader(device, NULL);
+    }
+    if (shader) IDirect3DPixelShader9_Release(shader);
+    if (ib) IDirect3DIndexBuffer9_Release(ib);
+    IDirect3DVertexBuffer9_Release(vb);
+}
+
+enum { LastRangeVertex = 260 };
+
+static HRESULT alternating_index_ranges(IDirect3DVertexBuffer9 *vb, IDirect3DIndexBuffer9 *ib, const WORD *quad)
+{
+    VSVERTEX *v;
+    WORD *indices;
+    int k;
+    HRESULT hr = IDirect3DVertexBuffer9_Lock(vb, 0, 0, (void **)&v, 0);
+    if (FAILED(hr)) return hr;
+    memset(v, 0, (LastRangeVertex + 4) * sizeof(*v));
+    four_corners(v, -0.5f, 0.5f, 0, -0.5f, 0xffff0000, FALSE);
+    four_corners(v + 4, 0, 0.5f, 0.5f, -0.5f, 0xff0000ff, FALSE);
+    four_corners(v + LastRangeVertex, 0, 0.5f, 0.5f, -0.5f, 0xff00ff00, FALSE);
+    hr = IDirect3DVertexBuffer9_Unlock(vb);
+    if (SUCCEEDED(hr)) hr = IDirect3DIndexBuffer9_Lock(ib, 0, 0, (void **)&indices, 0);
+    if (FAILED(hr)) return hr;
+    for (k = 0; k < 6; ++k) { indices[k] = quad[k]; indices[6 + k] = 4 + quad[k]; }
+    hr = IDirect3DIndexBuffer9_Unlock(ib);
+    /* Alternate two ranges, flush them, then change just the second one to
+     * vertices in a different buffer chunk. Nothing has drawn green yet. */
+    for (k = 0; k < 4 && SUCCEEDED(hr); ++k)
+        hr = IDirect3DDevice9_DrawIndexedPrimitive(device, D3DPT_TRIANGLELIST, 0, 0, 8, 6 * (k & 1), 2);
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_EndScene(device);
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL);
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, CLEAR_COLOR, 1, 0);
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_BeginScene(device);
+    if (SUCCEEDED(hr)) hr = IDirect3DIndexBuffer9_Lock(ib, 6 * sizeof(WORD), 6 * sizeof(WORD), (void **)&indices, 0);
+    if (FAILED(hr)) return hr;
+    for (k = 0; k < 6; ++k) indices[k] = LastRangeVertex + quad[k];
+    hr = IDirect3DIndexBuffer9_Unlock(ib);
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_DrawIndexedPrimitive(device, D3DPT_TRIANGLELIST, 0, 0, 4, 0, 2);
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_DrawIndexedPrimitive(device, D3DPT_TRIANGLELIST, 0, 0, LastRangeVertex + 4, 6, 2);
+    return hr;
 }
 
 static void buffer_cases(int only, BOOL streamOffset)
@@ -2015,68 +2103,131 @@ static void buffer_cases(int only, BOOL streamOffset)
     WORD *x;
     DWORD cull = D3DCULL_CCW;
     HRESULT hr = IDirect3DDevice9_CreateVertexDeclaration(device, colored, &decl);
-    int pass, k;
+    enum { RewriteVertices, AppendVertices, RewriteIndices, BaseVertex, StripFan, StreamOffset, ReusedPair, AlternatingRanges };
+    static const struct {
+        int number, geometry;
+        const char *name;
+        BOOL dynamic;
+        D3DPOOL pool;
+    } cases[] = {
+        { 84, RewriteVertices, "vb_rewrite", TRUE, D3DPOOL_DEFAULT },
+        { 85, AppendVertices, "vb_append", TRUE, D3DPOOL_DEFAULT },
+        { 86, RewriteIndices, "ib_rewrite", TRUE, D3DPOOL_DEFAULT },
+        { 87, BaseVertex, "vb_base", TRUE, D3DPOOL_DEFAULT },
+        { 88, StripFan, "vb_strip_fan", TRUE, D3DPOOL_DEFAULT },
+        { 89, StreamOffset, "vb_offset", TRUE, D3DPOOL_DEFAULT },
+        { 120, RewriteVertices, "static_vb_rewrite", FALSE, D3DPOOL_DEFAULT },
+        { 121, AppendVertices, "static_vb_append", FALSE, D3DPOOL_DEFAULT },
+        { 122, RewriteIndices, "static_ib_rewrite", FALSE, D3DPOOL_DEFAULT },
+        { 123, RewriteVertices, "managed_vb_rewrite", FALSE, D3DPOOL_MANAGED },
+        { 124, AppendVertices, "managed_vb_append", FALSE, D3DPOOL_MANAGED },
+        { 125, RewriteIndices, "managed_ib_rewrite", FALSE, D3DPOOL_MANAGED },
+        { 126, ReusedPair, "static_pair_reuse", FALSE, D3DPOOL_DEFAULT },
+        { 127, ReusedPair, "managed_pair_reuse", FALSE, D3DPOOL_MANAGED },
+        { 129, AlternatingRanges, "static_index_ranges", FALSE, D3DPOOL_DEFAULT },
+        { 130, AlternatingRanges, "managed_index_ranges", FALSE, D3DPOOL_MANAGED }
+    };
+    unsigned int i;
+    int k;
     if (SUCCEEDED(hr)) hr = IDirect3DDevice9_CreateVertexShader(device, vs, &vsh);
     if (SUCCEEDED(hr)) hr = IDirect3DDevice9_CreatePixelShader(device, ps_color, &psh);
     if (FAILED(hr)) { fail_hr("buffers", "create", hr); goto done; }
     IDirect3DDevice9_GetRenderState(device, D3DRS_CULLMODE, &cull);
     IDirect3DDevice9_SetRenderState(device, D3DRS_CULLMODE, D3DCULL_NONE);
-    for (pass = 84; pass <= 89; ++pass) {
-        static const char *const names[6] = { "vb_rewrite", "vb_append", "ib_rewrite", "vb_base", "vb_strip_fan", "vb_offset" };
-        const char *name = names[pass - 84];
-        if (only && only != pass) continue;
-        if (pass == 89 && !streamOffset) { printf("D9PIX stream offsets not offered\n"); continue; }
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const char *name = cases[i].name;
+        int geometry = cases[i].geometry;
+        BOOL managed = cases[i].pool == D3DPOOL_MANAGED;
+        DWORD usage = D3DUSAGE_WRITEONLY | (cases[i].dynamic ? D3DUSAGE_DYNAMIC : 0);
+        DWORD writeLock = cases[i].dynamic ? D3DLOCK_DISCARD : 0;
+        if (only && only != cases[i].number) continue;
+        if (geometry == StreamOffset && !streamOffset) { printf("D9PIX stream offsets not offered\n"); continue; }
         vb = NULL; ib = NULL;
-        hr = IDirect3DDevice9_CreateVertexBuffer(device, sizeof(v), D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, 0, D3DPOOL_DEFAULT, &vb, NULL);
-        if (SUCCEEDED(hr) && (pass == 86 || pass == 87))
-            hr = IDirect3DDevice9_CreateIndexBuffer(device, 12 * sizeof(WORD), D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, D3DFMT_INDEX16,
-                                                    D3DPOOL_DEFAULT, &ib, NULL);
+        hr = IDirect3DDevice9_CreateVertexBuffer(device, geometry == AlternatingRanges ? (LastRangeVertex + 4) * sizeof(*v) : sizeof(v),
+                                                 usage, 0, cases[i].pool, &vb, NULL);
+        if (SUCCEEDED(hr) && (geometry == RewriteIndices || geometry == BaseVertex || geometry == ReusedPair || geometry == AlternatingRanges))
+            hr = IDirect3DDevice9_CreateIndexBuffer(device, 12 * sizeof(WORD), usage, D3DFMT_INDEX16, cases[i].pool, &ib, NULL);
         if (FAILED(hr)) { fail_hr(name, "buffer", hr); goto next; }
         if (!begin(name)) goto next;
         IDirect3DDevice9_SetVertexDeclaration(device, decl);
         IDirect3DDevice9_SetVertexShader(device, vsh);
         IDirect3DDevice9_SetPixelShader(device, psh);
-        IDirect3DDevice9_SetStreamSource(device, 0, vb, pass == 89 ? 6 * sizeof(v[0]) : 0, sizeof(v[0]));
+        IDirect3DDevice9_SetStreamSource(device, 0, vb, geometry == StreamOffset ? 6 * sizeof(v[0]) : 0, sizeof(v[0]));
         if (ib) IDirect3DDevice9_SetIndices(device, ib);
-        switch (pass) {
-        case 84:
+        switch (geometry) {
+        case AlternatingRanges:
+            hr = alternating_index_ranges(vb, ib, list);
+            break;
+        case RewriteVertices:
             /* The same six vertices twice: a red quad on the left, then a green one on the right. */
             for (k = 0; k < 2 && SUCCEEDED(hr); ++k) {
-                hr = IDirect3DVertexBuffer9_Lock(vb, 0, 0, (void **)&p, D3DLOCK_DISCARD);
+                hr = IDirect3DVertexBuffer9_Lock(vb, 0, 0, (void **)&p, writeLock);
                 if (FAILED(hr)) break;
                 if (k) vs_quad(p, 0, 0.5f, 0.5f, -0.5f, 0xff00ff00); else vs_quad(p, -0.5f, 0.5f, 0, -0.5f, 0xffff0000);
                 IDirect3DVertexBuffer9_Unlock(vb);
                 hr = IDirect3DDevice9_DrawPrimitive(device, D3DPT_TRIANGLELIST, 0, 2);
             }
             break;
-        case 85:
+        case AppendVertices:
             /* Six vertices, drawn; six more after them without overwriting, drawn from vertex 6. */
             for (k = 0; k < 2 && SUCCEEDED(hr); ++k) {
-                hr = IDirect3DVertexBuffer9_Lock(vb, k * 6 * sizeof(v[0]), 6 * sizeof(v[0]), (void **)&p, k ? D3DLOCK_NOOVERWRITE : D3DLOCK_DISCARD);
+                DWORD flags = k && cases[i].dynamic ? D3DLOCK_NOOVERWRITE : writeLock;
+                hr = IDirect3DVertexBuffer9_Lock(vb, k * 6 * sizeof(v[0]), 6 * sizeof(v[0]), (void **)&p, flags);
                 if (FAILED(hr)) break;
                 if (k) vs_quad(p, 0, 0.5f, 0.5f, -0.5f, 0xff00ff00); else vs_quad(p, -0.5f, 0.5f, 0, -0.5f, 0xffff0000);
                 IDirect3DVertexBuffer9_Unlock(vb);
                 hr = IDirect3DDevice9_DrawPrimitive(device, D3DPT_TRIANGLELIST, k * 6, 2);
             }
             break;
-        case 86:
+        case RewriteIndices:
+        case ReusedPair:
             /* Eight corners that stay; the six indices name the left quad, then the right one. */
             four_corners(v, -0.5f, 0.5f, 0, -0.5f, 0xffff0000, FALSE);
-            four_corners(v + 4, 0, 0.5f, 0.5f, -0.5f, 0xff00ff00, FALSE);
-            hr = IDirect3DVertexBuffer9_Lock(vb, 0, 0, (void **)&p, D3DLOCK_DISCARD);
+            four_corners(v + 4, 0, 0.5f, 0.5f, -0.5f, geometry == ReusedPair ? 0xff0000ff : 0xff00ff00, FALSE);
+            hr = IDirect3DVertexBuffer9_Lock(vb, 0, 0, (void **)&p, writeLock);
             if (FAILED(hr)) break;
             memcpy(p, v, 8 * sizeof(v[0]));
             IDirect3DVertexBuffer9_Unlock(vb);
             for (k = 0; k < 2 && SUCCEEDED(hr); ++k) {
                 int i;
-                hr = IDirect3DIndexBuffer9_Lock(ib, 0, 0, (void **)&x, D3DLOCK_DISCARD);
+                if (k && geometry == ReusedPair) {
+                    /* A partial vertex write and a new index range. Stale vertices would
+                     * leave the right quad blue; stale indices would leave it clear. */
+                    hr = IDirect3DVertexBuffer9_Lock(vb, 4 * sizeof(*p), 4 * sizeof(*p), (void **)&p, 0);
+                    if (FAILED(hr)) break;
+                    four_corners(p, 0, 0.5f, 0.5f, -0.5f, 0xff00ff00, FALSE);
+                    IDirect3DVertexBuffer9_Unlock(vb);
+                }
+                hr = IDirect3DIndexBuffer9_Lock(ib, 0, 0, (void **)&x, writeLock);
                 if (FAILED(hr)) break;
                 for (i = 0; i < 6; ++i) x[i] = (WORD)(list[i] + 4 * k);
                 IDirect3DIndexBuffer9_Unlock(ib);
                 hr = IDirect3DDevice9_DrawIndexedPrimitive(device, D3DPT_TRIANGLELIST, 0, 4 * k, 4, 0, 2);
+                if (!k && geometry == ReusedPair) {
+                    /* Present separates command batches. Both GPU copies can be reused
+                     * for the left quad before the program changes either buffer. */
+                    for (i = 0; i < 2 && SUCCEEDED(hr); ++i) {
+                        hr = IDirect3DDevice9_EndScene(device);
+                        if (SUCCEEDED(hr)) hr = IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL);
+                        if (i == 1 && SUCCEEDED(hr)) {
+                            /* Draw the left quad again on a clean target. The managed pair
+                             * first loses its video copy and must restore it on the next draw. */
+                            if (managed) {
+                                hr = IDirect3DDevice9_SetStreamSource(device, 0, NULL, 0, 0);
+                                if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetIndices(device, NULL);
+                                if (SUCCEEDED(hr)) hr = IDirect3DDevice9_EvictManagedResources(device);
+                                if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetStreamSource(device, 0, vb, 0, sizeof(v[0]));
+                                if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetIndices(device, ib);
+                            }
+                            if (SUCCEEDED(hr)) hr = IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, CLEAR_COLOR, 1, 0);
+                        }
+                        if (SUCCEEDED(hr)) hr = IDirect3DDevice9_BeginScene(device);
+                        if (SUCCEEDED(hr)) hr = IDirect3DDevice9_DrawIndexedPrimitive(device, D3DPT_TRIANGLELIST, 0, 0, 4, 0, 2);
+                    }
+                }
             }
             break;
-        case 87:
+        case BaseVertex:
             /* Corners 4 to 7 are the left quad and 8 to 11 the right one. The left is drawn with
              * base vertex 4 from index 6 on (indices 0 to 3); the right with base vertex -4 from
              * index 0 on (indices 12 to 15). */
@@ -2094,7 +2245,7 @@ static void buffer_cases(int only, BOOL streamOffset)
             hr = IDirect3DDevice9_DrawIndexedPrimitive(device, D3DPT_TRIANGLELIST, 4, 0, 4, 6, 2);
             if (SUCCEEDED(hr)) hr = IDirect3DDevice9_DrawIndexedPrimitive(device, D3DPT_TRIANGLELIST, -4, 12, 4, 0, 2);
             break;
-        case 88:
+        case StripFan:
             /* The left quad as a strip of four corners, the right one as a fan. */
             four_corners(v, -0.5f, 0.5f, 0, -0.5f, 0xffff0000, FALSE);
             four_corners(v + 4, 0, 0.5f, 0.5f, -0.5f, 0xff00ff00, TRUE);
@@ -2105,7 +2256,7 @@ static void buffer_cases(int only, BOOL streamOffset)
             hr = IDirect3DDevice9_DrawPrimitive(device, D3DPT_TRIANGLESTRIP, 0, 2);
             if (SUCCEEDED(hr)) hr = IDirect3DDevice9_DrawPrimitive(device, D3DPT_TRIANGLEFAN, 4, 2);
             break;
-        case 89:
+        case StreamOffset:
             /* The stream starts six vertices into the buffer: both quads follow them. */
             vs_quad(v, 1, 1, 1, 1, 0xff0000ff);
             hr = IDirect3DVertexBuffer9_Lock(vb, 0, 0, (void **)&p, D3DLOCK_DISCARD);
@@ -4019,6 +4170,7 @@ int main(int argc, char **argv)
     managed_update_dxt_case(only);
     lines_points_case(only);
     index32_case(only, caps.MaxVertexIndex > 0xffff);
+    if (caps.PixelShaderVersion >= D3DPS_VERSION(2, 0)) sparse_tl_strip(only);
     printf("D9PIX max_point_size=%d\n", (int)caps.MaxPointSize);
     point_case(only);
     program_point_case(only, caps.VertexShaderVersion >= D3DVS_VERSION(1, 1));

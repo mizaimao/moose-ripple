@@ -2984,8 +2984,8 @@ streams are vertex buffers names host buffers instead (`buffer_draw` in `display
   that is not negative goes into the streams' offsets; a negative one stays an index bias. The
   host has no first index of its own: virglrenderer reads indices from the index buffer's offset
   on, as Mesa's virgl driver sends it, so the first index goes into that offset.
-- The Direct3D runtime keeps vertex and index buffers in the program's memory and
-  does not tell the driver when the program writes them. Each buffer a draw reads has a copy on
+- For runtime-owned vertex and index buffers the driver has to inspect the program's memory
+  to detect writes. Each buffer a draw reads has a copy on
   the host, made at its first draw. The draw sums every kilobyte it reads (two 32-bit sums a
   chunk) and uploads the chunks the host does not hold yet, as upload records in the draw queue
   before the draw; the miniport turns them into inline writes in the scene packet. An indexed
@@ -3034,9 +3034,43 @@ after the last test, and the frames looked at show Game Tests 1 and 2 as they sh
 Game Test 3 lacks its water and the textures of its cliffs with and without host buffers (its
 pixel shaders read more than eight samplers; see "Sixteen samplers").
 
-What is left to gain: the sums (283 million chunks in a run, each a kilobyte read once more),
-the stream arenas of the buffers a program rewrites (3,711 of 8 MB each in a run), and the
-draws whose pixel shader the driver cannot translate yet.
+That run summed 283 million chunks and used 3,711 stream arenas of 8 MB each. The driver now
+tracks writes to eligible static buffers and uses the host buffers for transformed triangles
+as described below.
+
+### Tracking static writes and reusing index ranges
+
+The display driver requests vertex and index buffer management from DirectDraw. A successful
+write unlock or managed-buffer copy gives the allocation a new write stamp. A read-only lock
+preserves it. The lock callback returns the process-visible base and the runtime adds the
+requested byte offset.
+Re-registering storage gives it a fresh identity even when the address and size were reused.
+
+On a draw, each 1 KiB chunk that was checked at the current write stamp can use its host copy.
+The first draw after a write checks the affected draw range again. Index bounds can also be
+reused across draws of alternating ranges. The lookup checks the allocation's write stamp,
+byte offset, index count and index width. Dynamic buffers and buffers owned by the runtime
+continue through the checksum and streaming paths above. `RippleHostBuffers=0` disables host
+buffer drawing and tracking.
+
+### Triangles transformed by the runtime
+
+The CPU tests in 3DMark03 supply screen-space positions from software vertex processing.
+For a supported triangle list, strip or fan, the driver validates the input range, packs the
+referenced vertices into a stream arena and puts repeated corners in a compact index list.
+The host draws the original primitive type. Flat shading and draws that exceed the scratch
+limit still use the expanded draw path. The display driver and miniport negotiate a 256 KiB
+draw queue. An older miniport or a failed large allocation uses the 64 KiB queue. The miniport
+also retains unchanged fragment constants within their render context.
+
+In a development build, `d7draw` reports writes under `D8WRITES`, index scans and reuse under
+`D8HOST`, queue flushes under `D7BATCH`, and input references and packed vertices under
+`D8TLGPU`. `d9pixels` covers
+static and managed rewrites, appends, reuse after eviction, alternating index ranges and
+the sparse transformed strip. `d9full buffers` checks writes through a lock after a fullscreen
+flip. `d9full readback` checks every RGB pixel in eight changing frames per back-buffer format,
+with an offscreen render-target read between flips. Run the fullscreen checks with the test
+window in front.
 
 ## The third texture coordinate's address mode
 
