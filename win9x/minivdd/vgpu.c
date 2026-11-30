@@ -297,7 +297,6 @@ static u32 unref_pending, unref_fence;
 static void finish_late_unref(void);
 
 static void *common = 0, *isr = 0, *devcfg = 0, *notify_base = 0;
-static int intx_masked;
 static struct vq ctrlq = { 0 }, cursorq = { 0 };
 /* Memory the device reads and writes, physically contiguous, allocated once: one buffer for
    requests (a command submission is the largest) and one for answers. */
@@ -493,10 +492,7 @@ static void drain_control(void)
         }
         q->last_used++;
     }
-    /* The used ring is in guest RAM. Reading the device's interrupt status
-       acknowledges INTx and costs a VM exit even when the line is masked. */
-    if (!intx_masked)
-        (void)rd8(isr, 0);
+    (void)rd8(isr, 0);
 }
 
 /* The main request remains synchronous. Its dedicated descriptors and pages can be reused
@@ -721,13 +717,10 @@ static void quiet_interrupt(void)
 {
     u32 cmd = pci_read32(gpu.bdf, 0x04);
 
-    if (!(cmd & 0x400UL)) {
-        pci_write32(gpu.bdf, 0x04, (cmd & 0xFFFFUL) | 0x400UL);
-        cmd = pci_read32(gpu.bdf, 0x04);
-        if (cmd & 0x400UL)
-            dbg("rvd: the card's interrupt switched off\r\n");
-    }
-    intx_masked = (cmd & 0x400UL) != 0;
+    if (cmd & 0x400UL)
+        return;
+    pci_write32(gpu.bdf, 0x04, (cmd & 0xFFFFUL) | 0x400UL);
+    dbg("rvd: the card's interrupt switched off\r\n");
 }
 
 int __cdecl vgpu_init(void)
