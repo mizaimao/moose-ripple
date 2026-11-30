@@ -300,7 +300,7 @@ static D7_CONTEXT *owned_context(ULONG id)
  * they leave before any other request to the miniport and before the call
  * returns, so requests stay in order. */
 static BYTE *drawQueue;
-static ULONG drawQueueBytes;
+static ULONG drawQueueBytes, drawQueueCapacity;
 static DISPLAY *drawQueueDisplay;
 #if RB2K_DEVCHECKS
 static RB2K_D7_BATCHSTATS batchStats;
@@ -2162,25 +2162,40 @@ static HRESULT refused(DISPLAY *d, ULONG site, LPD3DNTHAL_DRAWPRIMITIVES2DATA a,
     return DDERR_INVALIDPARAMS;
 }
 
-/* Queue one draw of count vertices; a full queue, or one for another
- * target, goes to the miniport first. */
-static HRESULT queue_record(D7_CONTEXT *c, const void *record, ULONG bytes, ULONG kind, ULONG triangles)
+/* Draws and uploads share one ordered request. Older miniports accept 64 KiB.
+ * Keep that size as the fallback if the larger allocation fails. */
+static HRESULT make_draw_room(DISPLAY *d, ULONG target, ULONG bytes)
 {
-    DISPLAY *d = c->display;
-    ULONG target = *(const ULONG *)record;
+    ULONG limit = d->largeDrawQueue ? RB2K_D7_LARGE_DRAWS_BYTES : RB2K_D7_DRAWS_BYTES;
     if (!drawQueue) {
-        drawQueue = EngAllocMem(0, sizeof(ULONG) + RB2K_D7_DRAWS_BYTES, 'q7bR');
+        drawQueueCapacity = limit;
+        drawQueue = EngAllocMem(0, sizeof(ULONG) + limit, 'q7bR');
+        if (!drawQueue && limit > RB2K_D7_DRAWS_BYTES) {
+            drawQueueCapacity = RB2K_D7_DRAWS_BYTES;
+            drawQueue = EngAllocMem(0, sizeof(ULONG) + drawQueueCapacity, 'q7bR');
+        }
         if (!drawQueue) return DDERR_OUTOFMEMORY;
     }
-    if (drawQueueBytes && (drawQueueDisplay != d || *(const ULONG *)drawQueue != target ||
-                           drawQueueBytes + sizeof(ULONG) + bytes > sizeof(ULONG) + RB2K_D7_DRAWS_BYTES) &&
-        flush_draws(drawQueueDisplay == d && *(const ULONG *)drawQueue == target ? RbBatchFull : RbBatchTarget))
-        return DDERR_GENERIC;
+    limit = min(limit, drawQueueCapacity);
+    if (bytes > limit - sizeof(ULONG)) return DDERR_INVALIDPARAMS;
+    if (drawQueueBytes) {
+        BOOL same = drawQueueDisplay == d && *(const ULONG *)drawQueue == target;
+        if ((!same || drawQueueBytes > limit - bytes) &&
+            flush_draws(same ? RbBatchFull : RbBatchTarget)) return DDERR_GENERIC;
+    }
     if (!drawQueueBytes) {
         *(ULONG *)drawQueue = target;
         drawQueueBytes = sizeof(ULONG);
         drawQueueDisplay = d;
     }
+    return DD_OK;
+}
+
+static HRESULT queue_record(D7_CONTEXT *c, const void *record, ULONG bytes, ULONG kind, ULONG triangles)
+{
+    DISPLAY *d = c->display;
+    HRESULT hr = make_draw_room(d, *(const ULONG *)record, bytes);
+    if (FAILED(hr)) return hr;
     *(ULONG *)(drawQueue + drawQueueBytes) = bytes | kind;
     RtlCopyMemory(drawQueue + drawQueueBytes + sizeof(ULONG), record, bytes);
     drawQueueBytes += sizeof(ULONG) + bytes;
@@ -3994,19 +4009,7 @@ static BOOL queue_upload(D7_CONTEXT *c, ULONG target, ULONG host, ULONG at, cons
     DISPLAY *d = c->display;
     RB2K_D8_UPLOAD_HEADER *u;
     ULONG padded = (bytes + 3) & ~3UL, size = sizeof(*u) + padded;
-    if (!drawQueue) {
-        drawQueue = EngAllocMem(0, sizeof(ULONG) + RB2K_D7_DRAWS_BYTES, 'q7bR');
-        if (!drawQueue) return FALSE;
-    }
-    if (drawQueueBytes && (drawQueueDisplay != d || *(const ULONG *)drawQueue != target ||
-                           drawQueueBytes + sizeof(ULONG) + size > sizeof(ULONG) + RB2K_D7_DRAWS_BYTES) &&
-        flush_draws(drawQueueDisplay == d && *(const ULONG *)drawQueue == target ? RbBatchFull : RbBatchTarget))
-        return FALSE;
-    if (!drawQueueBytes) {
-        *(ULONG *)drawQueue = target;
-        drawQueueBytes = sizeof(ULONG);
-        drawQueueDisplay = d;
-    }
+    if (FAILED(make_draw_room(d, target, size))) return FALSE;
     *(ULONG *)(drawQueue + drawQueueBytes) = size | RB2K_D8_UPLOAD;
     u = (RB2K_D8_UPLOAD_HEADER *)(drawQueue + drawQueueBytes + sizeof(ULONG));
     u->target = target;

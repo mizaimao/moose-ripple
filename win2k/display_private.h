@@ -67,6 +67,7 @@ typedef struct {
     BOOL vertexShaders;         /* and vertex shaders run on the host GPU */
     BOOL d3d9Ddi;               /* and the Direct3D 9 driver interface is offered */
     BOOL hostBuffers;           /* and vertex and index buffers are kept on the host */
+    BOOL largeDrawQueue;        /* the miniport accepts batched draw requests over 64 KiB */
     BOOL d3dDescribed;          /* the Direct3D HAL description is given in every depth */
     BOOL nativeD3D7;
     BOOL z16Storage, z16Render;

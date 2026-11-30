@@ -45,7 +45,7 @@ static VP_STATUS query(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
                                  (gpu->d3d8 ? RB2K_DD_D3D8 : 0) | (gpu->d3d8 && gpu->vertexShaders ? RB2K_DD_VERTEX_SHADERS : 0) |
                                  (gpu->d3d8 && gpu->vertexShaders && gpu->d3d9Ddi ? RB2K_DD_D3D9_DDI : 0) |
                                  (gpu->d3d8 && gpu->vertexShaders && gpu->hostBuffers ? RB2K_DD_HOST_BUFFERS : 0) |
-                                 RB2K_DD_Z24S8;
+                                 RB2K_DD_Z24S8 | RB2K_DD_LARGE_DRAW_QUEUE;
     }
     packet->StatusBlock->Information = sizeof(*caps);
     return NO_ERROR;
@@ -643,7 +643,7 @@ static VP_STATUS image_request(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
             /* After the target id: byte count, record, until the end. */
             const UCHAR *p = (const UCHAR *)packet->InputBuffer + sizeof(ULONG);
             ULONG left = packet->InputBufferLength - sizeof(ULONG);
-            if (packet->InputBufferLength > RB2K_D7_DRAWS_BYTES + sizeof(ULONG) || !left)
+            if (packet->InputBufferLength > RB2K_D7_LARGE_DRAWS_BYTES + sizeof(ULONG) || !left)
                 return ERROR_INVALID_PARAMETER;
             while (left) {
                 ULONG length, kind;
