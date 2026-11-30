@@ -1629,6 +1629,9 @@ each shader (one stream: registers, types and skips) becomes generic attribute a
 floats, D3DCOLOR as normalised bytes swapped from BGRA in the program, UBYTE4 and shorts as
 integers. c0..c255 live in `program.env`, with the shader's `def` constants loaded over them;
 `program.env` is shared with the fixed-function programs, so the HAL tracks whose state it holds.
+When the context supports `glProgramEnvParameters4fvEXT` and the full Direct3D constant file,
+the HAL sends consecutive dirty vertex constants together. Smaller contexts use the single-register
+setter. The shader's `def` values are reapplied after the runtime's values.
 a0 is kept as whole numbers in a temporary and loaded with ARL before each relative read (vs_2_0's
 a0 has four components). ARB lacks |x|, `_sat`, `lrp`, `nrm`, `sgn` and `mova`'s rounding to the
 nearest, so those are spelt out; `sincos` and flow control are refused. oPos becomes OpenGL's clip
@@ -1706,6 +1709,12 @@ the Locks that may write. A draw from a buffer marked static (`DDSCAPS2_HINTSTAT
 OpenGL buffer object, uploaded again only after a write; an indexed draw reads its indices from
 the index buffer's object as they are. In the Dragothic run that is 12.7 MB uploaded in all, where
 the old path copied about 1.9 GB. `D3D8Buffers` = `"0"` (same key) turns it off.
+
+For draws with indices in guest memory, the HAL finds the referenced range once and passes it
+to Mesa with `glDrawRangeElements` when available. A contiguous 16-bit list starting at zero
+can be used in place. The HAL packs older flagged triangles and rebases nonzero indices.
+For a sparse 16-bit list of transformed vertices with fog off, it converts only the positions
+referenced by the list. Each position keeps its original slot alongside the other vertex attributes.
 
 Traps: the callback table pointer in the HAL description is 16:16 like the other tables (a flat
 address made DirectDraw allocate execute buffers in video memory itself, and reading before such
