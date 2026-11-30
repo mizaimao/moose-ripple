@@ -72,6 +72,10 @@ typedef struct {
      * older than their host resources (bit 0, bit 1), and whether a flip chain is live. */
     ULONG memoryPresents, memoryFailures, memoryStale, memoryChain;
 } RB2K_D7_PROFILE;
+typedef struct {
+    ULONG writes, reused;
+    ULONGLONG bytesAvoided;
+} RB2K_PS_CONSTANT_STATS;
 enum { RB2K_D7_SITE_RECORD = 1, RB2K_D7_SITE_PROGRAM, RB2K_D7_SITE_DEPTH, RB2K_D7_SITE_TEXTURE,
        RB2K_D7_SITE_VERTEX, RB2K_D7_SITE_COMMAND, RB2K_D7_SITE_STEP = 16 };   /* STEP + step in the draw */
 /* A refused render target texture (site TEXTURE): the detail is 32 + 16*why

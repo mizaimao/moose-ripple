@@ -1017,7 +1017,11 @@ VP_STATUS rb_gpu_surface_io(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
         }
     } else if (packet->IoControlCode == IOCTL_RB2K_D3D7_PROFILE) {
         status = ERROR_INVALID_PARAMETER;
-        if (!packet->InputBufferLength && packet->OutputBufferLength == sizeof(gpu->d7Profile)) {
+        if (!packet->InputBufferLength && packet->OutputBufferLength == sizeof(gpu->psConstantStats)) {
+            VideoPortMoveMemory(packet->OutputBuffer, &gpu->psConstantStats, sizeof(gpu->psConstantStats));
+            packet->StatusBlock->Information = sizeof(gpu->psConstantStats);
+            status = NO_ERROR;
+        } else if (!packet->InputBufferLength && packet->OutputBufferLength == sizeof(gpu->d7Profile)) {
             rb_counter_ticks(&gpu->d7Profile.frequency);
             gpu->d7Profile.codeAt = (ULONG)(ULONG_PTR)rb_gpu_frame_reserve;
             gpu->d7Profile.memoryPresents = gpu->memoryPresents;

@@ -947,6 +947,7 @@ static BOOLEAN states(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image,
     if (d->fog || uses(d->colorStage, ArgFactor) || uses(d->alphaStage, ArgFactor) ||
         (d->stage1Color && (uses(d->stage1Color, ArgFactor) || uses(d->stage1Alpha, ArgFactor)))) {
         /* The texture factor, then for fog its colour and start, end, density. */
+        s->psConstantProgram = 0;
         words[n++] = VIRGL_CMD0(VIRGL_CCMD_SET_CONSTANT_BUFFER,0,d->fog ? 14 : 6);
         words[n++] = FragmentStage; words[n++] = 0;
         words[n++] = rb_gpu_channel((d->factor >> 16) & 255);
@@ -1460,6 +1461,21 @@ static BOOLEAN plain_elements(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *ima
     return TRUE;
 }
 
+/* The renderer keeps fragment constants on the colour image's context. A
+ * fixed-function draw that writes the same slot invalidates this copy above. */
+static BOOLEAN same_ps_constants(const RB2K_D7_STATE *s, const RB2K_D3D8_DRAW *d)
+{
+    ULONG i, k;
+    if (s->psConstantProgram != d->program || s->psConstantCount != d->constantCount || s->psFog != d->fog)
+        return FALSE;
+    if (d->fog && (s->psFogColor != d->fogColor || s->psFogStart != d->fogStart ||
+                   s->psFogEnd != d->fogEnd || s->psFogDensity != d->fogDensity)) return FALSE;
+    for (i = 0; i < d->constantCount; ++i)
+        for (k = 0; k < 4; ++k)
+            if (s->psConstants[i][k] != d->constants[i][k]) return FALSE;
+    return TRUE;
+}
+
 /* program: the TGSI text of the pixel shader; textures: the texture of each
  * stage it samples, NULL for the others. */
 BOOLEAN rb_gpu_d8_draw(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image, const RB2K_D3D8_DRAW *d,
@@ -1469,7 +1485,7 @@ BOOLEAN rb_gpu_d8_draw(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image, con
     RB2K_D7_STATE *s = &image->d7;
     ULONG words[192], n = 0, slot, key[6], state, i, k, h[RB2K_D8_SAMPLERS], views[RB2K_D8_SAMPLERS], busy = 0;
     /* buffered: the vertices are in host buffers named by the RB2K_D8_BUFFER_DRAW after the constants. */
-    BOOLEAN shaded = d->transform >= 2, buffered = d->transform == 3;
+    BOOLEAN shaded = d->transform >= 2, buffered = d->transform == 3, sameConstants;
     /* sized: the fixed-function vertex shader works out each point's size (point_lines). */
     BOOLEAN sized = d->transform < 2 && (d->pointFlags & RB2K_POINT_SIZED) != 0;
     const RB2K_D8_BUFFER_DRAW *bd = (const RB2K_D8_BUFFER_DRAW *)(d->vertices + 4 * d->vertexConstants);
@@ -1561,17 +1577,32 @@ BOOLEAN rb_gpu_d8_draw(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image, con
     }
     gpu->d8Step = 5;
     /* The program's constants, then for fog its colour and start, end, density. */
-    words[n++] = VIRGL_CMD0(VIRGL_CCMD_SET_CONSTANT_BUFFER,0,2 + 4 * d->constantCount + (d->fog ? 8 : 0));
-    words[n++] = FragmentStage; words[n++] = 0;
-    for (i = 0; i < d->constantCount; ++i) for (k = 0; k < 4; ++k) words[n++] = d->constants[i][k];
-    if (d->fog) {
-        words[n++] = rb_gpu_channel((d->fogColor >> 16) & 255);
-        words[n++] = rb_gpu_channel((d->fogColor >> 8) & 255);
-        words[n++] = rb_gpu_channel(d->fogColor & 255);
-        words[n++] = 0x3f800000;
-        words[n++] = d->fogStart; words[n++] = d->fogEnd; words[n++] = d->fogDensity; words[n++] = 0;
+    sameConstants = same_ps_constants(s, d);
+    if (!sameConstants) {
+        words[n++] = VIRGL_CMD0(VIRGL_CCMD_SET_CONSTANT_BUFFER,0,2 + 4 * d->constantCount + (d->fog ? 8 : 0));
+        words[n++] = FragmentStage; words[n++] = 0;
+        VideoPortMoveMemory(words + n, (PVOID)d->constants, d->constantCount * 16);
+        n += 4 * d->constantCount;
+        if (d->fog) {
+            words[n++] = rb_gpu_channel((d->fogColor >> 16) & 255);
+            words[n++] = rb_gpu_channel((d->fogColor >> 8) & 255);
+            words[n++] = rb_gpu_channel(d->fogColor & 255);
+            words[n++] = 0x3f800000;
+            words[n++] = d->fogStart; words[n++] = d->fogEnd; words[n++] = d->fogDensity; words[n++] = 0;
+        }
     }
-    if (!rb_gpu_frame_words(gpu, r, image, words, n)) return FALSE;
+    if (n && !rb_gpu_frame_words(gpu, r, image, words, n)) return FALSE;
+    if (sameConstants) {
+        ++gpu->psConstantStats.reused;
+        gpu->psConstantStats.bytesAvoided += 12 + 16 * d->constantCount + (d->fog ? 32 : 0);
+    } else {
+        ++gpu->psConstantStats.writes;
+        s->psConstantProgram = d->program;
+        s->psConstantCount = d->constantCount;
+        s->psFog = d->fog; s->psFogColor = d->fogColor; s->psFogStart = d->fogStart;
+        s->psFogEnd = d->fogEnd; s->psFogDensity = d->fogDensity;
+        VideoPortMoveMemory(s->psConstants, (PVOID)d->constants, d->constantCount * 16);
+    }
     n = 0;
     /* Each sampled stage gets its sampler and view in its own slot; slots
      * below the last sampled one that the program does not sample repeat a

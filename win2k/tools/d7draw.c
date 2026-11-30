@@ -283,6 +283,11 @@ static int report(void)
             printf("D7CODE miniport_frame_reserve=%08lx\n", p.codeAt);
             printf("D7BUFFERS made=%lu freed=%lu uploads=%lu upload_bytes=%lu draws=%lu\n", p.buffersMade, p.buffersFreed,
                    p.bufferUploads, p.bufferBytes, p.bufferDraws);
+            {
+                RB2K_PS_CONSTANT_STATS c;
+                if (ExtEscape(dc, RB2K_D3D7_PROFILE_ESCAPE, 0, NULL, sizeof(c), (LPSTR)&c) > 0)
+                    printf("D8PSCONST writes=%lu reused=%lu bytes_avoided=%I64u\n", c.writes, c.reused, c.bytesAvoided);
+            }
             /* Frame pacing: for each stretch of presents (a test of a benchmark), its scene frames,
              * their average rate, and how long they took: half of them at most median, 95% and 99%
              * at most those times (upper ends of the counting buckets), the longest, and how many
