@@ -1055,7 +1055,7 @@ BOOL APIENTRY DrvGetDirectDrawInfo(DHPDEV pdev, DD_HALINFO *info, DWORD *heapCou
     if (d->d3dDescribed) {
         info->ddCaps.ddsCaps.dwCaps |= DDSCAPS_TEXTURE | DDSCAPS_MIPMAP;
         v->dwTextureAlign = 4;
-        rb_d7_caps(info, d->z16Render);
+        rb_d7_caps(info, d->z16Render, d->hostBuffers);
         info->dwFlags |= DDHALINFO_GETDRIVERINFOSET;
         if (d->d3d8) info->dwFlags |= RB_DDHALINFO_GETDRIVERINFO2;
         info->GetDriverInfo = driver_info;

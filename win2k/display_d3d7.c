@@ -196,9 +196,12 @@ typedef struct {
     ULONG lower;
 } D7_TEXTURE;
 
+typedef struct {
+    ULONG sum[2], write;
+} BUFFER_CHUNK;
+
 /* A Direct3D 8 vertex or index buffer registered through CreateSurfaceEx.
- * The runtime keeps both in the owning process's memory; the address and
- * size are read from the surface at each draw. */
+ * DirectDraw maps its contents in the owning process. */
 typedef struct D8_BUFFER {
     PDD_DIRECTDRAW_LOCAL local;
     PDD_SURFACE_GLOBAL global;
@@ -206,11 +209,11 @@ typedef struct D8_BUFFER {
     HANDLE owner;
     ULONG handle;
     /* Its copy on the host (RippleHostBuffers), made when a draw first reads it as vertices or
-     * as indices: the miniport's buffer, its kind and size, and two sums of each BufferChunk
-     * bytes the host holds (0, 0: nothing yet). The program writes the buffer without telling
-     * the driver, so each draw sums the chunks it reads and uploads those that differ. */
+     * as indices: the miniport's buffer, its kind and size, and the sums of each BufferChunk
+     * the host holds (0, 0: nothing yet). A chunk's write stamp lasts across draws when the
+     * allocation supplies write notifications. */
     ULONG host, hostKind, hostBytes;
-    ULONG *sums;
+    BUFFER_CHUNK *sums;
     /* An index buffer: the vertices its last scanned range of indices reaches (scanCount 0:
      * none), good while that range's chunks stay as they were. */
     ULONG scanAt, scanCount, scanWidth, scanLow, scanHigh;
@@ -223,12 +226,12 @@ typedef struct D8_BUFFER {
      * runtime flushing draws it gathered), so in a call a chunk is summed once and a range is
      * streamed once: the chunks summed in call checkedCall (checkedFirst to checkedLast), and
      * the bytes streamed in call streamedCall with their place in the arena streamedHost. */
-    ULONG checkedCall, checkedFirst, checkedLast;
+    ULONG checkedCall, checkedFirst, checkedLast, checkedWrite;
     ULONG streamedCall, streamedFrom, streamedBytes, streamedPlace, streamedHost;
 } D8_BUFFER;
 /* Advanced when a buffer record comes or goes, for the contexts' bufferCache. */
 static ULONG bufferEpoch = 1;
-/* Counts the calls of DrawPrimitives2 (never zero), for what holds within one call. */
+/* A DrawPrimitives2 call or a buffer copy starts a new interval for cached guest ranges. */
 static ULONG dp2Call = 1;
 static RB2K_D3D8_VPROGRAM *vprogramScratch;   /* a vertex program for host buffers on its way */
 /* Vertex shaders that could not be made into programs for host buffers (host_program). */
@@ -241,6 +244,18 @@ static void release_blocks(D7_CONTEXT *c);
 static void stencil_state(const D7_CONTEXT *c, const DD_SLOT *z, ULONG *stencil, ULONG *ref);
 static HSEMAPHORE registry;
 static D8_BUFFER *buffers;
+/* Only a surface created by the buffer callbacks has an entry. The global's
+ * reserved word is a slot number. A runtime-owned surface cannot supply a pointer. */
+typedef struct {
+    PDD_SURFACE_GLOBAL global;
+    DISPLAY *display;
+    FLATPTR memory;
+    ULONG locks, write;
+    BOOL writable;
+} BUFFER_WRITES;
+static BUFFER_WRITES *bufferWrites;
+static ULONG writeSerial;
+static RB2K_D8_WRITESTATS writeStats;
 static BYTE *indexScratch;      /* indices copied out of the process before use (16- or 32-bit) */
 static RB2K_D3D8_PROGRAM *programScratch;   /* a translated pixel shader on its way */
 static ULONG indexScratchCount;   /* bytes */
@@ -263,6 +278,7 @@ void rb_d7_init(void)
     if (!registry) registry = EngCreateSemaphore();
     if (!textures) textures = EngAllocMem(FL_ZERO_MEMORY, MaxTextures * sizeof(*textures), 't7bR');
     if (!buffers) buffers = EngAllocMem(FL_ZERO_MEMORY, MaxBuffers * sizeof(*buffers), 'b8bR');
+    if (!bufferWrites) bufferWrites = EngAllocMem(FL_ZERO_MEMORY, MaxBuffers * sizeof(*bufferWrites), 'w8bR');
     if (!programScratch) programScratch = EngAllocMem(0, sizeof(*programScratch), 's8bR');
     if (!vprogramScratch) vprogramScratch = EngAllocMem(0, sizeof(*vprogramScratch), 'S8bR');
     if (!uploadScratch)
@@ -448,6 +464,8 @@ void rb_d7_disable(DISPLAY *d)
         if (textures[i].display == d) release_texture(&textures[i], TRUE);
     for (i = 0; buffers && i < MaxBuffers; ++i)
         if (buffers[i].display == d && buffers[i].handle) release_buffer(&buffers[i], TRUE);
+    for (i = 0; bufferWrites && i < MaxBuffers; ++i)
+        if (bufferWrites[i].display == d) RtlZeroMemory(&bufferWrites[i], sizeof(bufferWrites[i]));
     EngReleaseSemaphore(registry);
 }
 
@@ -787,6 +805,150 @@ static D8_BUFFER *find_buffer(PDD_DIRECTDRAW_LOCAL local, ULONG handle)
     return NULL;
 }
 
+/* The registry semaphore also covers these callbacks and DrawPrimitives2.
+ * A zero stamp means the buffer has no completed observable write. On
+ * counter exhaustion touched allocations simply resume checking their bytes. */
+static ULONG next_buffer_write(void)
+{
+    return writeSerial == ~0UL ? 0 : ++writeSerial;
+}
+
+static BUFFER_WRITES *buffer_writes(DISPLAY *d, PDD_SURFACE_GLOBAL g)
+{
+    ULONG slot = g->dwReserved1;
+    BUFFER_WRITES *w;
+    if (!bufferWrites || !slot || slot > MaxBuffers) return NULL;
+    w = &bufferWrites[slot - 1];
+    return w->global == g && w->display == d ? w : NULL;
+}
+
+static DWORD APIENTRY can_create_buffer(PDD_CANCREATESURFACEDATA a)
+{
+    a->ddRVal = DD_OK;
+    return DDHAL_DRIVER_HANDLED;
+}
+
+static DWORD APIENTRY create_buffer(PDD_CREATESURFACEDATA a)
+{
+    DISPLAY *d = (DISPLAY *)a->lpDD->dhpdev;
+    ULONG i, slot;
+    for (i = 0; i < a->dwSCnt; ++i) {
+        if (!a->lplpSList[i]->lpGbl->dwLinearSize) {
+            a->ddRVal = DDERR_INVALIDPARAMS;
+            return DDHAL_DRIVER_HANDLED;
+        }
+    }
+    EngAcquireSemaphore(registry);
+    for (i = 0; i < a->dwSCnt; ++i) {
+        PDD_SURFACE_LOCAL l = a->lplpSList[i];
+        PDD_SURFACE_GLOBAL g = l->lpGbl;
+        ULONG hints = l->lpSurfMore ? l->lpSurfMore->ddsCapsEx.dwCaps2 : 0;
+        ++writeStats.created;
+        g->dwUserMemSize = g->dwLinearSize;
+        g->fpVidMem = DDHAL_PLEASEALLOC_USERMEM;
+        g->dwReserved1 = 0;
+        if (!(hints & DDSCAPS2_HINTSTATIC) || (l->ddsCaps.dwCaps & DDSCAPS_SYSTEMMEMORY)) continue;
+        for (slot = 0; slot < MaxBuffers && bufferWrites[slot].global; ++slot) {}
+        if (slot == MaxBuffers) continue;
+        bufferWrites[slot].global = g;
+        bufferWrites[slot].display = d;
+        g->dwReserved1 = slot + 1;
+        ++writeStats.tracked;
+    }
+    EngReleaseSemaphore(registry);
+    a->ddRVal = DD_OK;
+    return DDHAL_DRIVER_NOTHANDLED;     /* DirectDraw supplies the user mapping */
+}
+
+static DWORD APIENTRY destroy_buffer(PDD_DESTROYSURFACEDATA a)
+{
+    DISPLAY *d = (DISPLAY *)a->lpDD->dhpdev;
+    PDD_SURFACE_GLOBAL g = a->lpDDSurface->lpGbl;
+    BUFFER_WRITES *w;
+    ULONG i;
+    EngAcquireSemaphore(registry);
+    for (i = 0; buffers && i < MaxBuffers; ++i)
+        if (buffers[i].global == g && buffers[i].display == d) release_buffer(&buffers[i], TRUE);
+    w = buffer_writes(d, g);
+    if (w) RtlZeroMemory(w, sizeof(*w));
+    g->dwReserved1 = 0;
+    EngReleaseSemaphore(registry);
+    a->ddRVal = DD_OK;
+    return DDHAL_DRIVER_NOTHANDLED;     /* DirectDraw owns the mapping */
+}
+
+static DWORD APIENTRY lock_buffer(PDD_LOCKDATA a)
+{
+    DISPLAY *d = (DISPLAY *)a->lpDD->dhpdev;
+    PDD_SURFACE_GLOBAL g = a->lpDDSurface->lpGbl;
+    BUFFER_WRITES *w;
+    a->ddRVal = DD_OK;
+    if (!g->dwReserved1) return DDHAL_DRIVER_NOTHANDLED;
+    EngAcquireSemaphore(registry);
+    w = buffer_writes(d, g);
+    if (w) {
+        ++writeStats.locks;
+        ++w->locks;
+        if (!(a->dwFlags & DDLOCK_READONLY)) w->writable = TRUE;
+    }
+    EngReleaseSemaphore(registry);
+    return DDHAL_DRIVER_NOTHANDLED;
+}
+
+static DWORD APIENTRY unlock_buffer(PDD_UNLOCKDATA a)
+{
+    DISPLAY *d = (DISPLAY *)a->lpDD->dhpdev;
+    PDD_SURFACE_GLOBAL g = a->lpDDSurface->lpGbl;
+    BUFFER_WRITES *w;
+    a->ddRVal = DD_OK;
+    if (!g->dwReserved1) return DDHAL_DRIVER_NOTHANDLED;
+    EngAcquireSemaphore(registry);
+    w = buffer_writes(d, g);
+    if (w && w->locks) {
+        ++writeStats.unlocks;
+        if (!--w->locks && w->writable) {
+            w->memory = g->fpVidMem;
+            w->write = next_buffer_write();
+            w->writable = FALSE;
+        }
+    }
+    EngReleaseSemaphore(registry);
+    return DDHAL_DRIVER_NOTHANDLED;
+}
+
+/* The Direct3D 8 runtime copies managed vertex and index data from a system
+ * buffer into its video-memory buffer through D3DDP2OP_BUFFERBLT. A copy can
+ * sit between two draws in one command list. Forget both within-call caches. */
+static HRESULT buffer_blt(D7_CONTEXT *c, const RB_DP2_BUFFER_BLT *copy)
+{
+    D8_BUFFER *src = find_buffer(c->local, copy->source), *dst = find_buffer(c->local, copy->dest);
+    ULONG at = copy->range[0], bytes = copy->range[1], out = copy->offset;
+    BYTE *to;
+    const BYTE *from;
+    BUFFER_WRITES *w;
+    if (!src || !dst || src->owner != c->owner || dst->owner != c->owner ||
+        !src->global->fpVidMem || !dst->global->fpVidMem ||
+        at > src->global->dwLinearSize || bytes > src->global->dwLinearSize - at ||
+        out > dst->global->dwLinearSize || bytes > dst->global->dwLinearSize - out) return DDERR_INVALIDPARAMS;
+    if (!bytes) return DD_OK;
+    to = (BYTE *)dst->global->fpVidMem + out;
+    from = (const BYTE *)src->global->fpVidMem + at;
+    w = buffer_writes(c->display, dst->global);
+    if (w) {
+        w->memory = dst->global->fpVidMem;
+        w->write = next_buffer_write();
+    }
+    if (!++dp2Call) ++dp2Call;   /* another handle may refer to the same storage */
+    dst->scanCount = 0;
+    __try {
+        EngProbeForRead((PVOID)from, bytes, 1);
+        EngProbeForReadAndWrite(to, bytes, 1);
+        RtlMoveMemory(to, from, bytes);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return DDERR_INVALIDPARAMS; }
+    ++writeStats.blits;
+    return DD_OK;
+}
+
 /* The runtime registers a buffer again with a zero address when it goes. */
 static void register_buffer(DISPLAY *d, PDD_DIRECTDRAW_LOCAL local, PDD_SURFACE_LOCAL l)
 {
@@ -797,6 +959,7 @@ static void register_buffer(DISPLAY *d, PDD_DIRECTDRAW_LOCAL local, PDD_SURFACE_
     if (b && l->lpGbl->fpVidMem && b->host && b->display == d && b->hostBytes == l->lpGbl->dwLinearSize) {
         /* Registered again with memory of the same size: its copy on the host stays, and the
          * sums find what differs. */
+        b->checkedCall = b->checkedWrite = b->streamedCall = b->scanCount = 0;
         b->global = l->lpGbl;
         b->owner = EngGetCurrentProcessId();
         host_log(d, RB2K_HOST_LOG_REGISTER, handle, (ULONG)l->lpGbl->fpVidMem, l->lpGbl->dwLinearSize, 1, 0, 0, 0);
@@ -3664,7 +3827,7 @@ static BOOL stream_zero(D7_CONTEXT *c, LPD3DNTHAL_DRAWPRIMITIVES2DATA a, PRIMS *
  * the host has the buffers' bytes, and the draw names host buffers, the first vertex or index
  * and the count. The vertex program reads vertex attributes.
  *
- * The program writes its buffers without telling the driver, so each draw looks at what it
+ * For buffers the program can write without telling the driver, each draw looks at what it
  * reads. A buffer has a copy on the host, its mirror: the draw sums every BufferChunk bytes it
  * reads and uploads the chunks the host does not hold yet. The uploads go into the draw queue
  * before the draw.
@@ -3712,11 +3875,11 @@ static BOOL host_buffer(D7_CONTEXT *c, D8_BUFFER *b, ULONG kind)
     if (b->host) request(c->display, IOCTL_RB2K_D8_BUFFER_FREE, &b->host, sizeof(b->host), NULL, 0);
     b->host = 0;
     if (b->sums && b->hostBytes != bytes) { EngFreeMem(b->sums); b->sums = NULL; }
-    if (!b->sums) b->sums = EngAllocMem(0, chunks * 2 * sizeof(ULONG), 'h8bR');
+    if (!b->sums) b->sums = EngAllocMem(0, chunks * sizeof(*b->sums), 'h8bR');
     if (!b->sums) return FALSE;
-    RtlZeroMemory(b->sums, chunks * 2 * sizeof(ULONG));
+    RtlZeroMemory(b->sums, chunks * sizeof(*b->sums));
     b->scanCount = 0;
-    b->checkedCall = 0;
+    b->checkedCall = b->checkedWrite = 0;
     b->stale = FALSE;
     create.bytes = bytes;
     create.kind = kind;
@@ -3791,12 +3954,17 @@ static ULONG sync_buffer(D7_CONTEXT *c, ULONG target, D8_BUFFER *b, ULONG lo, UL
 {
     const BYTE *data = (const BYTE *)b->global->fpVidMem;
     ULONG first = lo / BufferChunk, last = (hi - 1) / BufferChunk, k, run = ~0UL, sum[2], result = SyncMirror;
+    BUFFER_WRITES *w = buffer_writes(c->display, b->global);
+    ULONG write = w && !w->locks && w->memory == b->global->fpVidMem ? w->write : 0;
+    BOOL same = b->checkedWrite == write && (write || b->checkedCall == dp2Call);
     if (b->rewrittenLeft) {
         --b->rewrittenLeft;
         return SyncStream;
     }
-    if (b->checkedCall == dp2Call && first >= b->checkedFirst && last <= b->checkedLast) {
-        ++c->display->d7draw.hostSumSkips;      /* summed earlier in this call */
+    if (same && first >= b->checkedFirst && last <= b->checkedLast) {
+        if (b->checkedCall != dp2Call) writeStats.cleanChunks += last - first + 1;
+        else ++c->display->d7draw.hostSumSkips;
+        b->checkedCall = dp2Call;
         return SyncMirror;
     }
     __try {
@@ -3804,17 +3972,22 @@ static ULONG sync_buffer(D7_CONTEXT *c, ULONG target, D8_BUFFER *b, ULONG lo, UL
         /* One step past the last chunk closes a run that reaches it. */
         for (k = first; k <= last + 1 && result == SyncMirror; ++k) {
             BOOL fresh = FALSE;     /* a changed chunk the host does not hold yet */
-            if (k <= last && !(b->checkedCall == dp2Call && k >= b->checkedFirst && k <= b->checkedLast)) {
+            if (k <= last && !(same && k >= b->checkedFirst && k <= b->checkedLast)) {
                 ULONG at = k * BufferChunk;
-                chunk_sums(data + at, min((ULONG)BufferChunk, b->hostBytes - at), sum);
-                ++c->display->d7draw.hostSummed;
-                if (sum[0] != b->sums[2 * k] || sum[1] != b->sums[2 * k + 1]) {
-                    if (b->sums[2 * k] || b->sums[2 * k + 1]) result = SyncStream;   /* held, and rewritten */
-                    else {
-                        fresh = TRUE;
-                        b->sums[2 * k] = sum[0];
-                        b->sums[2 * k + 1] = sum[1];
-                        if (run == ~0UL) run = k;
+                BUFFER_CHUNK *chunk = &b->sums[k];
+                if (write && chunk->write == write) ++writeStats.cleanChunks;
+                else {
+                    chunk_sums(data + at, min((ULONG)BufferChunk, b->hostBytes - at), sum);
+                    ++c->display->d7draw.hostSummed;
+                    chunk->write = write;
+                    if (sum[0] != chunk->sum[0] || sum[1] != chunk->sum[1]) {
+                        if (chunk->sum[0]) result = SyncStream;   /* held, and rewritten */
+                        else {
+                            fresh = TRUE;
+                            chunk->sum[0] = sum[0];
+                            chunk->sum[1] = sum[1];
+                            if (run == ~0UL) run = k;
+                        }
                     }
                 }
             }
@@ -3828,12 +4001,14 @@ static ULONG sync_buffer(D7_CONTEXT *c, ULONG target, D8_BUFFER *b, ULONG lo, UL
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         result = SyncFailed;
     }
-    if (result != SyncMirror) b->checkedCall = 0;
-    else if (b->checkedCall == dp2Call && first <= b->checkedLast + 1 && last + 1 >= b->checkedFirst) {
+    if (result != SyncMirror) b->checkedCall = b->checkedWrite = 0;
+    else if (same && first <= b->checkedLast + 1 && last + 1 >= b->checkedFirst) {
+        b->checkedCall = dp2Call;
         if (first < b->checkedFirst) b->checkedFirst = first;
         if (last > b->checkedLast) b->checkedLast = last;
     } else {
         b->checkedCall = dp2Call;
+        b->checkedWrite = write;
         b->checkedFirst = first;
         b->checkedLast = last;
     }
@@ -5498,7 +5673,12 @@ static HRESULT commands(D7_CONTEXT *c, LPD3DNTHAL_DRAWPRIMITIVES2DATA a, ULONG s
                         h->bCommand == RbDp2AddDirtyRect ? sizeof(RB_DP2_DIRTY_RECT) : sizeof(RB_DP2_DIRTY_BOX));
             if (used > remaining) return DDERR_INVALIDPARAMS;
             trace8(c, a, h->bCommand, n, p, remaining);
-            if (h->bCommand == RbDp2VolumeBlt) {
+            if (h->bCommand == RbDp2BufferBlt) {
+                const RB_DP2_BUFFER_BLT *b = (const RB_DP2_BUFFER_BLT *)p;
+                ULONG k;
+                for (k = 0; k < n; ++k)
+                    if (FAILED(buffer_blt(c, b + k))) return DDERR_INVALIDPARAMS;
+            } else if (h->bCommand == RbDp2VolumeBlt) {
                 const RB_DP2_VOLUME_BLT *b = (const RB_DP2_VOLUME_BLT *)p;
                 ULONG k;
                 for (k = 0; k < n; ++k) volume_blt(c, b + k);
@@ -5809,10 +5989,19 @@ static const D3DNTHAL_CALLBACKS cb = {
     .ContextDestroy = destroy_context
 };
 
-void rb_d7_caps(DD_HALINFO *info, BOOL depth)
+void rb_d7_caps(DD_HALINFO *info, BOOL depth, BOOL hostBuffers)
 {
     static D3DNTHAL_GLOBALDRIVERDATA withDepth;
+    static DD_D3DBUFCALLBACKS bufferCallbacks = {
+        .dwSize = sizeof(DD_D3DBUFCALLBACKS), .CanCreateD3DBuffer = can_create_buffer,
+        .CreateD3DBuffer = create_buffer, .DestroyD3DBuffer = destroy_buffer,
+        .LockD3DBuffer = lock_buffer, .UnlockD3DBuffer = unlock_buffer
+    };
     if (!registry) return;
+    if (hostBuffers && bufferWrites) {
+        info->lpD3DBufCallbacks = &bufferCallbacks;
+        info->ddCaps.ddsCaps.dwCaps |= DDSCAPS_EXECUTEBUFFER;
+    }
     info->ddCaps.dwCaps |= DDCAPS_3D;
     info->lpD3DGlobalDriverData = (PVOID)&global;
     if (depth) {
@@ -5903,6 +6092,8 @@ static void d8_caps(const DISPLAY *d, RB_D3DCAPS8 *c, const D3DNTHAL_D3DEXTENDED
     /* Not texturing from system memory: only video-memory textures are registered
      * and uploaded, so the runtime is to keep a video-memory copy of each. */
     c->devCaps = hw->dwDevCaps & ~(D3DDEVCAPS_FLOATTLVERTEX | D3DDEVCAPS_TEXTURESYSTEMMEMORY);
+    if (d->hostBuffers && bufferWrites)
+        c->devCaps |= 0x02000000UL | 0x04000000UL;   /* D3DDEVCAPS_HWVERTEXBUFFER, HWINDEXBUFFER */
     c->primitiveMiscCaps = tri->dwMiscCaps | 0x80;   /* D3DPMISCCAPS_COLORWRITEENABLE */
     c->rasterCaps = tri->dwRasterCaps & ~D3DPRASTERCAPS_SUBPIXEL;
     c->srcBlendCaps = tri->dwSrcBlendCaps;
@@ -6275,6 +6466,12 @@ ULONG rb_d7_skips(DISPLAY *d, ULONG bytes, PVOID out)
 
 ULONG rb_d7_drawstats(DISPLAY *d, ULONG bytes, PVOID out)
 {
+    if (registry && bytes == sizeof(writeStats)) {
+        EngAcquireSemaphore(registry);
+        RtlCopyMemory(out, &writeStats, bytes);
+        EngReleaseSemaphore(registry);
+        return 1;
+    }
     if (!registry || !d->ddLock || bytes != sizeof(RB2K_D7_DRAWSTATS)) return 0;
     EngAcquireSemaphore(registry);
     EngAcquireSemaphore(d->ddLock);

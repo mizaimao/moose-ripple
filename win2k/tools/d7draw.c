@@ -184,6 +184,12 @@ static int report(void)
     for (i = 0; i < 8; ++i) printf(" %lu", s.hostLeft[i]);
     printf("\n");
     {
+        RB2K_D8_WRITESTATS w;
+        if (ExtEscape(dc, RB2K_D3D7_DRAW_ESCAPE, 0, NULL, sizeof(w), (LPSTR)&w) > 0)
+            printf("D8WRITES created=%lu tracked=%lu locks=%lu unlocks=%lu blits=%lu clean_chunks=%lu\n",
+                   w.created, w.tracked, w.locks, w.unlocks, w.blits, w.cleanChunks);
+    }
+    {
         /* Vertex shaders with no program for host buffers: by the translator's reason (version, truncated,
          * opcode, register, modifier, overflow, other), then refused by the miniport or without elements. */
         ULONG k;
