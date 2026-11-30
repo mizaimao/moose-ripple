@@ -1710,11 +1710,15 @@ OpenGL buffer object, uploaded again only after a write; an indexed draw reads i
 the index buffer's object as they are. In the Dragothic run that is 12.7 MB uploaded in all, where
 the old path copied about 1.9 GB. `D3D8Buffers` = `"0"` (same key) turns it off.
 
-For draws with indices in guest memory, the HAL finds the referenced range once and passes it
-to Mesa with `glDrawRangeElements` when available. A contiguous 16-bit list starting at zero
-can be used in place. The HAL packs older flagged triangles and rebases nonzero indices.
-For a sparse 16-bit list of transformed vertices with fog off, it converts only the positions
-referenced by the list. Each position keeps its original slot alongside the other vertex attributes.
+For a sparse Direct3D 8/9 draw with 16-bit indices, screen-space vertices and fog off, the HAL
+can gather the vertices in index order and submit one contiguous array. It converts each
+position and copies its colours and texture coordinates together. The runtime's declared range
+helps select these draws. Each index is checked against the vertex stream before it is read.
+
+On the indexed path the HAL finds the referenced range once and passes it to Mesa with
+`glDrawRangeElements` when available. A contiguous 16-bit list starting at zero can be used in
+place. The HAL packs older flagged triangles and rebases nonzero indices. For sparse transformed
+lists with fog off, it converts each referenced position in its original slot.
 
 Traps: the callback table pointer in the HAL description is 16:16 like the other tables (a flat
 address made DirectDraw allocate execute buffers in video memory itself, and reading before such

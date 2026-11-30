@@ -1542,7 +1542,7 @@ typedef struct {
     TEXTURE *tex;                       /* by surface handle */
     DWORD ntex;
     DWORD ntextures;                    /* OpenGL textures made (see TEXTURE_BUDGET) */
-    float *pos;                         /* positions, 4 floats a vertex, then fog (convert) */
+    float *pos;                         /* converted positions and fog, or gathered vertices */
     DWORD npos;
     WORD *ibuf;                         /* indices of one command, rebased; grows as needed */
     DWORD nibuf;
@@ -3628,6 +3628,7 @@ typedef struct {
     BYTE *start;
     GLuint ibo;                         /* indices: the buffer object holding them, or 0 */
     GLenum itype;                       /* their type if not 16-bit ones (GL_UNSIGNED_INT), else 0 */
+    DWORD position_stride;              /* converted positions interleaved with their attributes */
     long first_vertex;                  /* the vertex of stream 0 that base is at, for the other
                                            streams of the draw; -1: not a whole vertex */
     int pos;                            /* the position's byte offset (0 but for a declaration) */
@@ -3849,17 +3850,11 @@ static __forceinline void convert_position(float *p, const float *f)
     p[3] = w;
 }
 
-/* With fog, positions are followed by texture coordinates (0.25 + fog factor / 2).
-   With specular too, its red, green and blue times the fog factor follow as floats. */
-static float *convert(RCTX *c, const VERTICES *v, DWORD first, DWORD count,
-                      const WORD *idx, DWORD nidx)
+static float *position_space(RCTX *c, DWORD need)
 {
-    int spec = fogged_specular(c, v);
-    DWORD i, need = count * (spec ? 8 : 5);
-    float *p;
-    BYTE *b;
-
     if (need > c->npos) {
+        if (need > 0x3fffffffUL - 1024)
+            return NULL;
         release(c->pos);
         c->npos = need + 1024;
         c->pos = (float *)alloc(c->npos * sizeof(float));
@@ -3868,7 +3863,67 @@ static float *convert(RCTX *c, const VERTICES *v, DWORD first, DWORD count,
             return NULL;
         }
     }
-    p = c->pos;
+    return c->pos;
+}
+
+/* Gather a sparse list of screen-space vertices in submission order. The other arrays
+   (colours and texture coordinates) keep their offsets in each vertex. Checking each
+   index against the stream also handles a loose vertex range from the runtime. */
+static int gather_tl(RCTX *c, VERTICES *v, long first, const WORD *idx, DWORD count)
+{
+    DWORD i, k, available, lowest = 0, offset = (DWORD)first, words = v->stride / 4;
+    const BYTE *base;
+    DWORD *out;
+
+    if (words < 4 || (v->stride & 3))
+        return 0;
+    if (first < 0) {                    /* first complete vertex at or beyond byte zero */
+        DWORD distance = 0UL - offset;
+        lowest = distance / v->stride;
+        offset = distance % v->stride;
+        if (offset) {
+            lowest++;
+            offset = v->stride - offset;
+        }
+    }
+    if (offset >= v->bytes)
+        return 0;
+    base = v->base + offset;
+    available = (v->bytes - offset) / v->stride;
+    if (available / 2 <= count)
+        return 0;
+    out = (DWORD *)position_space(c, count * words);
+    if (!out)
+        return 0;
+    for (i = 0; i < count; i++, out += words) {
+        DWORD j = (DWORD)idx[i] - lowest;
+        const DWORD *src;
+        if (j >= available)
+            return 0;
+        src = (const DWORD *)(base + j * v->stride);
+        convert_position((float *)out, (const float *)src);
+        for (k = 4; k < words; k++)
+            out[k] = src[k];
+    }
+    v->base = (BYTE *)c->pos;
+    v->count = count;
+    v->bytes = count * v->stride;
+    v->position_stride = v->stride;
+    return 1;
+}
+
+/* With fog, positions are followed by texture coordinates (0.25 + fog factor / 2).
+   With specular too, its red, green and blue times the fog factor follow as floats. */
+static float *convert(RCTX *c, const VERTICES *v, DWORD first, DWORD count,
+                      const WORD *idx, DWORD nidx)
+{
+    int spec = fogged_specular(c, v);
+    DWORD i;
+    float *p = position_space(c, count * (spec ? 8 : 5));
+    BYTE *b;
+
+    if (!p)
+        return NULL;
     b = v->base + first * v->stride;
     /* A sparse client list can reference a few dozen positions in a range of thousands.
        Keep their original slots so the other vertex arrays use the same indices. */
@@ -3912,7 +3967,7 @@ static void arrays(RCTX *c, const VERTICES *v, DWORD first, DWORD count)
 
     attribs_off(c);
     gl->EnableClientState(GL_VERTEX_ARRAY);
-    gl->VertexPointer(4, GL_FLOAT, 0, c->pos);
+    gl->VertexPointer(4, GL_FLOAT, v->position_stride, c->pos);
     if (v->diffuse >= 0) {
         gl->EnableClientState(GL_COLOR_ARRAY);
         gl->ColorPointer(GL_BGRA, GL_UNSIGNED_BYTE, v->stride, b + v->diffuse);
@@ -5471,7 +5526,7 @@ static void draw(RCTX *c, const VERTICES *v, GLenum mode, DWORD first, DWORD cou
     if (mode == GL_POINTS)
         point_state(c, 0);
     clip_state(c, 0);
-    if (!convert(c, v, first, n, idx, nidx))
+    if (!v->position_stride && !convert(c, v, first, n, idx, nidx))
         return;
     arrays(c, v, first, n);
     if (mode == GL_POINTS)
@@ -6754,7 +6809,7 @@ static int stream_from(VERTICES *v, long start)
    (a negative base vertex makes it negative); an indexed draw reads 16-bit indices from the
    index buffer at index_byte. */
 static void stream_draw(RCTX *c, LPD3DHAL_DRAWPRIMITIVES2DATA d, DWORD type, long first,
-                        DWORD prims, int indexed, DWORD index_byte)
+                        DWORD prims, int indexed, DWORD index_byte, DWORD vertex_range)
 {
     VERTICES v;
     DWORD verts, lo, span;
@@ -6808,6 +6863,12 @@ static void stream_draw(RCTX *c, LPD3DHAL_DRAWPRIMITIVES2DATA d, DWORD type, lon
             v.itype = isz == 4 ? GL_UNSIGNED_INT : 0;
             draw(c, &v, mode, 0, 0, v.ibo ? (const WORD *)index_byte : (const WORD *)(ib + index_byte),
                  verts, 0);
+            return;
+        }
+        if (isz == 2 && vertex_range / 2 > verts && !v.shader && !v.xyz && !v.vbo &&
+            mode != GL_POINTS && !c->rs[D3DRENDERSTATE_FOGENABLE] && !trace_on &&
+            gather_tl(c, &v, first, (const WORD *)(ib + index_byte), verts)) {
+            draw(c, &v, mode, 0, verts, NULL, 0, 0);
             return;
         }
         if (isz == 4) {
@@ -7345,7 +7406,7 @@ static DWORD WINAPI DrawPrimitives2(LPD3DHAL_DRAWPRIMITIVES2DATA d)
             if (data + n * sizeof *s > end)
                 goto bad;
             for (i = 0; i < n; i++)
-                stream_draw(c, d, s[i].type, (long)(s[i].start * c->stream_stride), s[i].count, 0, 0);
+                stream_draw(c, d, s[i].type, (long)(s[i].start * c->stream_stride), s[i].count, 0, 0, 0);
             cmd = data + n * sizeof *s;
             break;
         }
@@ -7354,7 +7415,7 @@ static DWORD WINAPI DrawPrimitives2(LPD3DHAL_DRAWPRIMITIVES2DATA d)
             if (data + n * sizeof *s > end)
                 goto bad;
             for (i = 0; i < n; i++)
-                stream_draw(c, d, s[i].type, (long)s[i].firstOffset, s[i].count, 0, 0);
+                stream_draw(c, d, s[i].type, (long)s[i].firstOffset, s[i].count, 0, 0, 0);
             cmd = data + n * sizeof *s;
             break;
         }
@@ -7363,7 +7424,7 @@ static DWORD WINAPI DrawPrimitives2(LPD3DHAL_DRAWPRIMITIVES2DATA d)
             if (data + n * sizeof *s > end)
                 goto bad;
             for (i = 0; i < n; i++)
-                stream_draw(c, d, RbTriangleFan, (long)s[i].firstOffset, s[i].count, 0, 0);
+                stream_draw(c, d, RbTriangleFan, (long)s[i].firstOffset, s[i].count, 0, 0, 0);
             cmd = data + n * sizeof *s;
             break;
         }
@@ -7373,7 +7434,7 @@ static DWORD WINAPI DrawPrimitives2(LPD3DHAL_DRAWPRIMITIVES2DATA d)
                 goto bad;
             for (i = 0; i < n; i++)
                 stream_draw(c, d, s[i].type, s[i].baseVertex * (long)c->stream_stride, s[i].count, 1,
-                            s[i].startIndex * c->index_stride);
+                            s[i].startIndex * c->index_stride, s[i].vertices);
             cmd = data + n * sizeof *s;
             break;
         }
@@ -7382,7 +7443,7 @@ static DWORD WINAPI DrawPrimitives2(LPD3DHAL_DRAWPRIMITIVES2DATA d)
             if (data + n * sizeof *s > end)
                 goto bad;
             for (i = 0; i < n; i++)
-                stream_draw(c, d, s[i].type, s[i].baseOffset, s[i].count, 1, s[i].startOffset);
+                stream_draw(c, d, s[i].type, s[i].baseOffset, s[i].count, 1, s[i].startOffset, s[i].vertices);
             cmd = data + n * sizeof *s;
             break;
         }

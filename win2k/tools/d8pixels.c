@@ -212,6 +212,48 @@ static void indexed(const char *name, UINT base, UINT step, DWORD color)
     IDirect3DVertexBuffer8_Release(vb);
 }
 
+/* The same texels on a sparse indexed list with a padded stride. The right corners'
+ * reciprocal W shifts the texture boundary past x=68. */
+static void sparse_texture(const TLTEXVERTEX *corners)
+{
+    static const SAMPLE s[] = { { 40, 40, 0xff0000 }, { 68, 40, 0xff0000 }, { 88, 40, 0x008000 },
+                                { 40, 88, 0x0000ff }, { 88, 88, 0xff80ff }, { 8, 8, CLEAR_COLOR } };
+    static const WORD indices[] = { 0, 0, 3, 19, 35, 35, 19, 51 };
+    struct { TLTEXVERTEX v; DWORD pad; } stream[64] = {{0}};
+    IDirect3DVertexBuffer8 *vb;
+    IDirect3DIndexBuffer8 *ib = NULL;
+    BYTE *p;
+    HRESULT hr;
+    UINT i;
+    for (i = 0; i < 4; i++) {
+        UINT at = 2 + 3 + 16 * i;
+        stream[at].v = corners[i];
+        stream[at].v.rhw = (i & 1) ? 0.5f : 1.0f;
+        stream[at].v.diffuse = 0xffff80ff;
+    }
+    vb = vertex_buffer(stream, sizeof(stream), TLTEXFVF);
+    if (!vb) { fail_hr("sparse_tex", "vertex buffer", E_FAIL); return; }
+    hr = IDirect3DDevice8_CreateIndexBuffer(device, sizeof(indices), D3DUSAGE_WRITEONLY, D3DFMT_INDEX16,
+                                            D3DPOOL_DEFAULT, &ib);
+    if (SUCCEEDED(hr)) hr = IDirect3DIndexBuffer8_Lock(ib, 0, 0, &p, 0);
+    if (SUCCEEDED(hr)) {
+        memcpy(p, indices, sizeof(indices));
+        hr = IDirect3DIndexBuffer8_Unlock(ib);
+    }
+    if (FAILED(hr)) fail_hr("sparse_tex", "index buffer", hr);
+    else if (begin("sparse_tex")) {
+        hr = IDirect3DDevice8_SetStreamSource(device, 0, vb, sizeof(stream[0]));
+        if (SUCCEEDED(hr)) hr = IDirect3DDevice8_SetIndices(device, ib, 2);
+        if (SUCCEEDED(hr)) hr = IDirect3DDevice8_DrawIndexedPrimitive(device, D3DPT_TRIANGLELIST, 0, 62, 2, 2);
+        if (FAILED(hr)) { fail_hr("sparse_tex", "draw", hr); IDirect3DDevice8_EndScene(device); }
+        else check("sparse_tex", s, 6);
+    }
+    IDirect3DDevice8_SetIndices(device, NULL, 0);
+    IDirect3DDevice8_SetStreamSource(device, 0, NULL, 0);
+    if (ib) IDirect3DIndexBuffer8_Release(ib);
+    IDirect3DVertexBuffer8_Release(vb);
+}
+
 /* A 2x2 managed texture with four colours, point sampled over a quad. */
 static void case_texture(void)
 {
@@ -241,7 +283,10 @@ static void case_texture(void)
         IDirect3DDevice8_SetVertexShader(device, TLTEXFVF);
         hr = IDirect3DDevice8_DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, v, sizeof(v[0]));
         if (FAILED(hr)) { fail_hr("texture", "draw", hr); IDirect3DDevice8_EndScene(device); }
-        else check("texture", s, 5);
+        else {
+            check("texture", s, 5);
+            sparse_texture(v);
+        }
         IDirect3DDevice8_SetTexture(device, 0, NULL);
     }
     IDirect3DTexture8_Release(t);
