@@ -190,6 +190,17 @@ static int report(void)
                    w.created, w.tracked, w.locks, w.unlocks, w.blits, w.cleanChunks);
     }
     {
+        RB2K_D7_BATCHSTATS b;
+        if (ExtEscape(dc, RB2K_D3D7_DRAW_ESCAPE, 0, NULL, sizeof(b), (LPSTR)&b) > 0) {
+            printf("D7BATCH full=%lu target=%lu request=%lu dp2_end=%lu bytes=%I64u fixed=%lu shader=%lu buffered=%lu uploads=%lu\n",
+                   b.flush[RbBatchFull], b.flush[RbBatchTarget], b.flush[RbBatchRequest], b.flush[RbBatchReturn],
+                   b.bytes, b.records7, b.records8, b.buffered, b.uploads);
+            printf("D8TL draws=%lu index16=%lu index32=%lu user_stream=%lu gathered=%lu sparse=%lu range=%I64u emitted=%I64u\n",
+                   b.tlDraws, b.indexed16, b.indexed32, b.userDraws, b.gatheredDraws, b.sparseDraws,
+                   b.rangeVertices, b.emittedVertices);
+        }
+    }
+    {
         /* Vertex shaders with no program for host buffers: by the translator's reason (version, truncated,
          * opcode, register, modifier, overflow, other), then refused by the miniport or without elements. */
         ULONG k;

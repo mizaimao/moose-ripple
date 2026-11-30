@@ -302,6 +302,9 @@ static D7_CONTEXT *owned_context(ULONG id)
 static BYTE *drawQueue;
 static ULONG drawQueueBytes;
 static DISPLAY *drawQueueDisplay;
+#if RB2K_DEVCHECKS
+static RB2K_D7_BATCHSTATS batchStats;
+#endif
 
 /* Time stamps in processor cycles: EngQueryPerformanceCounter reads the ACPI
  * power management timer on these HALs, an emulated port that QEMU answers
@@ -336,12 +339,18 @@ static LONGLONG cycle_rate(void)
     return rate;
 }
 
-static ULONG flush_draws(void)
+static ULONG flush_draws(ULONG reason)
 {
     DISPLAY *d = drawQueueDisplay;
     ULONG written = 0, error;
     LONGLONG start, end;
     if (!drawQueueBytes) return 0;
+#if RB2K_DEVCHECKS
+    ++batchStats.flush[reason];
+    batchStats.bytes += drawQueueBytes;
+#else
+    (void)reason;
+#endif
     start = cycles();
     error = EngDeviceIoControl(d->miniport, IOCTL_RB2K_D3D7_DRAWS, drawQueue, drawQueueBytes, NULL, 0, &written);
     end = cycles();
@@ -367,7 +376,7 @@ static ULONG flush_draws(void)
 /* Every other miniport request from this file goes through here. */
 static ULONG miniport(DISPLAY *d, ULONG code, PVOID in, ULONG inSize, PVOID out, ULONG outSize, ULONG *written)
 {
-    flush_draws();
+    flush_draws(RbBatchRequest);
     *written = 0;
     return EngDeviceIoControl(d->miniport, code, in, inSize, out, outSize, written);
 }
@@ -2111,7 +2120,8 @@ static HRESULT queue_record(D7_CONTEXT *c, const void *record, ULONG bytes, ULON
     }
     if (drawQueueBytes && (drawQueueDisplay != d || *(const ULONG *)drawQueue != target ||
                            drawQueueBytes + sizeof(ULONG) + bytes > sizeof(ULONG) + RB2K_D7_DRAWS_BYTES) &&
-        flush_draws()) return DDERR_GENERIC;
+        flush_draws(drawQueueDisplay == d && *(const ULONG *)drawQueue == target ? RbBatchFull : RbBatchTarget))
+        return DDERR_GENERIC;
     if (!drawQueueBytes) {
         *(ULONG *)drawQueue = target;
         drawQueueBytes = sizeof(ULONG);
@@ -2120,6 +2130,11 @@ static HRESULT queue_record(D7_CONTEXT *c, const void *record, ULONG bytes, ULON
     *(ULONG *)(drawQueue + drawQueueBytes) = bytes | kind;
     RtlCopyMemory(drawQueue + drawQueueBytes + sizeof(ULONG), record, bytes);
     drawQueueBytes += sizeof(ULONG) + bytes;
+#if RB2K_DEVCHECKS
+    if (!kind) ++batchStats.records7;
+    else if (((const RB2K_D3D8_DRAW *)record)->transform == 3) ++batchStats.buffered;
+    else ++batchStats.records8;
+#endif
     c->queued = TRUE;
     d->d7draw.drawn += triangles;
     ++useClock;
@@ -3201,6 +3216,19 @@ static HRESULT shader_triangles(D7_CONTEXT *c, const PRIMS *p)
         return DD_OK;
     }
     base = p->streamData + p->streamFirst;
+#if RB2K_DEVCHECKS
+    if (!objectSpace) {
+        ULONG range = high - low + 1, emitted = p->primitives * per;
+        ++batchStats.tlDraws;
+        batchStats.indexed16 += p->indices != NULL;
+        batchStats.indexed32 += p->indices32 != NULL;
+        batchStats.userDraws += c->streamUser != 0;
+        batchStats.gatheredDraws += p->gathered != 0;
+        batchStats.sparseDraws += range > emitted;
+        batchStats.rangeVertices += range;
+        batchStats.emittedVertices += emitted;
+    }
+#endif
     __try {
         if (!p->gathered) EngProbeForRead((PVOID)(base + low * stride), (high - low) * stride + offset, 1);
         for (t = 0; t < p->primitives; ++t) {
@@ -3934,7 +3962,8 @@ static BOOL queue_upload(D7_CONTEXT *c, ULONG target, ULONG host, ULONG at, cons
     }
     if (drawQueueBytes && (drawQueueDisplay != d || *(const ULONG *)drawQueue != target ||
                            drawQueueBytes + sizeof(ULONG) + size > sizeof(ULONG) + RB2K_D7_DRAWS_BYTES) &&
-        flush_draws()) return FALSE;
+        flush_draws(drawQueueDisplay == d && *(const ULONG *)drawQueue == target ? RbBatchFull : RbBatchTarget))
+        return FALSE;
     if (!drawQueueBytes) {
         *(ULONG *)drawQueue = target;
         drawQueueBytes = sizeof(ULONG);
@@ -3949,6 +3978,9 @@ static BOOL queue_upload(D7_CONTEXT *c, ULONG target, ULONG host, ULONG at, cons
     *(ULONG *)((BYTE *)(u + 1) + padded - sizeof(ULONG)) = 0;
     RtlCopyMemory(u + 1, data, bytes);
     drawQueueBytes += sizeof(ULONG) + size;
+#if RB2K_DEVCHECKS
+    ++batchStats.uploads;
+#endif
     c->queued = TRUE;
     ++d->d7draw.hostUploads;
     d->d7draw.hostUploadBytes += bytes;
@@ -5901,7 +5933,7 @@ static DWORD APIENTRY dp2(LPD3DNTHAL_DRAWPRIMITIVES2DATA a)
         if (!c->inScene) ++textureEpoch;
         if ((!c->inScene || FAILED(a->ddrval)) && FAILED(finish_scene(c)) && SUCCEEDED(a->ddrval))
             a->ddrval = DDERR_SURFACELOST;
-        if (flush_draws() && SUCCEEDED(a->ddrval)) a->ddrval = DDERR_GENERIC;
+        if (flush_draws(RbBatchReturn) && SUCCEEDED(a->ddrval)) a->ddrval = DDERR_GENERIC;
         /* A DirectX 9 runtime reads dwErrorOffset after success as the size of the driver's
          * responses, which this driver does not write. */
         if (SUCCEEDED(a->ddrval) && c->dx9Ddi) a->dwErrorOffset = 0;
@@ -6477,6 +6509,14 @@ ULONG rb_d7_skips(DISPLAY *d, ULONG bytes, PVOID out)
 
 ULONG rb_d7_drawstats(DISPLAY *d, ULONG bytes, PVOID out)
 {
+#if RB2K_DEVCHECKS
+    if (registry && bytes == sizeof(batchStats)) {
+        EngAcquireSemaphore(registry);
+        RtlCopyMemory(out, &batchStats, bytes);
+        EngReleaseSemaphore(registry);
+        return 1;
+    }
+#endif
     if (registry && bytes == sizeof(writeStats)) {
         EngAcquireSemaphore(registry);
         RtlCopyMemory(out, &writeStats, bytes);

@@ -93,6 +93,15 @@ typedef struct {
 typedef struct {
     ULONG created, tracked, locks, unlocks, blits, cleanChunks;
 } RB2K_D8_WRITESTATS;
+/* Development draw-queue and transformed-vertex counts across mode changes.
+ * Each nonempty queue contributes to exactly one flush reason. */
+enum { RbBatchFull, RbBatchTarget, RbBatchRequest, RbBatchReturn, RbBatchReasons };
+typedef struct {
+    ULONG flush[RbBatchReasons], records7, records8, buffered, uploads;
+    ULONGLONG bytes;
+    ULONG tlDraws, indexed16, indexed32, userDraws, gatheredDraws, sparseDraws;
+    ULONGLONG rangeVertices, emittedVertices;
+} RB2K_D7_BATCHSTATS;
 #define RB2K_D7_VERTEX_SITES 20
 enum { RB2K_D7_SKIP_FILL, RB2K_D7_SKIP_STENCIL, RB2K_D7_SKIP_STAGE1, RB2K_D7_SKIP_VERTEX,
        RB2K_D7_SKIP_TEXTURE, RB2K_D7_SKIP_COMBINER, RB2K_D7_SKIP_PRIMITIVE, RB2K_D7_SKIP_CLEAR,
