@@ -16,7 +16,7 @@ VxD, the test program and the winsys; this is version 2 of the interface.
 | `RVD_CONTEXT_DESTROY` | context ID | | the context and every buffer made for it |
 | `RVD_BUFFER_CREATE` | `struct rvd_buffer_create` | `struct rvd_buffer` | a host GPU object (a virgl resource: texture, vertex buffer, ...) with guest memory behind it |
 | `RVD_BUFFER_DESTROY` | handle | | |
-| `RVD_SUBMIT` | `struct rvd_submit`, commands | | a virgl command stream for a context |
+| `RVD_SUBMIT` | `struct rvd_submit`, commands | | submit a virgl command stream and wait for its renderer fence before the caller reuses the buffers |
 | `RVD_TRANSFER` | `struct rvd_transfer` | | copy between a buffer's memory and its GPU object, either way |
 | `RVD_PRESENT` | `struct rvd_present` | | show a scanout-capable GPU buffer owned by the caller's context and matching the current screen dimensions |
 | `RVD_PRESENT_WINDOW` | `struct rvd_window`, then 1 to `RVD_WINDOW_RECTS` `struct rvd_rect` | | copy an OpenGL window's image on the host into the desktop image, inside the given screen rectangles (GDI's visible region); `ERROR_NOT_READY` when the display shows something else (a full-screen image, DOS, a game flipping VGA pages): the frame then goes through GDI |
