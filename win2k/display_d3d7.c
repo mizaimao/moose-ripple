@@ -230,6 +230,13 @@ typedef struct D8_BUFFER {
     ULONG checkedCall, checkedFirst, checkedLast, checkedWrite;
     ULONG streamedCall, streamedFrom, streamedBytes, streamedPlace, streamedHost;
 } D8_BUFFER;
+/* Static meshes often draw several different ranges of the same index buffer.
+ * Each nonzero write serial identifies one lifetime of unchanged contents. */
+typedef struct {
+    ULONG write, at, count, width, low, high;
+} WRITTEN_INDEX_RANGE;
+enum { IndexRangeBits = 9 };
+static WRITTEN_INDEX_RANGE writtenRanges[1 << IndexRangeBits];
 /* Advanced when a buffer record comes or goes, for the contexts' bufferCache. */
 static ULONG bufferEpoch = 1;
 /* A DrawPrimitives2 call or a buffer copy starts a new interval for cached guest ranges. */
@@ -4344,12 +4351,23 @@ static ULONG stream_put(D7_CONTEXT *c, ULONG target, ULONG kind, D8_BUFFER *b, U
 static BOOL index_range(D7_CONTEXT *c, D8_BUFFER *b, ULONG at, ULONG count, ULONG width, BOOL fresh, BOOL keep,
                         ULONG *low, ULONG *high)
 {
+    WRITTEN_INDEX_RANGE *range = NULL;
     ULONG lo, hi;
     if (keep && !fresh && b->scanCount == count && b->scanAt == at && b->scanWidth == width) {
         *low = b->scanLow;
         *high = b->scanHigh;
         ++c->display->d7draw.hostScanHits;
         return TRUE;
+    }
+    if (keep && b->checkedWrite) {
+        ULONG hash = (at >> 1) * 2654435761UL ^ count * 2246822519UL ^ b->checkedWrite * 3266489917UL;
+        range = &writtenRanges[hash >> (32 - IndexRangeBits)];
+        if (!fresh && range->write == b->checkedWrite && range->at == at && range->count == count && range->width == width) {
+            *low = range->low;
+            *high = range->high;
+            ++c->display->d7draw.hostScanHits;
+            return TRUE;
+        }
     }
     b->scanCount = 0;
     __try {
@@ -4361,6 +4379,11 @@ static BOOL index_range(D7_CONTEXT *c, D8_BUFFER *b, ULONG at, ULONG count, ULON
     }
     ++c->display->d7draw.hostScans;
     if (keep) { b->scanAt = at; b->scanCount = count; b->scanWidth = width; b->scanLow = lo; b->scanHigh = hi; }
+    if (range) {
+        range->write = b->checkedWrite;
+        range->at = at; range->count = count; range->width = width;
+        range->low = lo; range->high = hi;
+    }
     *low = lo;
     *high = hi;
     return TRUE;
