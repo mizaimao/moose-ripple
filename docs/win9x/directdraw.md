@@ -1598,89 +1598,6 @@ the mode that lets QEMU's own screenshot see the picture), the same hosts and bu
 A result from that mode is not the driver's result: start a timed run from a prompt where the
 variable is not set.
 
-#### Guest CPU profile of Wings of Fury and CPU test 2 (2026-11-29)
-
-3DMark03 3.1.3 ran at its defaults on Windows 98 SE with the 0.6.1 code, one vCPU,
-256 MB, KVM and the Core i7-1160G7's Iris Xe. QEMU's monitor sampled the guest instruction
-pointer at intervals of 18–32 ms. The Direct3D context changes marked the scenes. The
-development driver's page-flip counter identified the rendering interval in each scene.
-The table uses the middle half of that interval, counting samples in seconds with at
-least five flips. Each percentage is a share of all samples in that column.
-
-| Where the guest instruction pointer was | Game test 1, Wings of Fury | CPU test 2 |
-|---|---:|---:|
-| Samples and time covered | 915 in 23.6 s | 1,643 in 42.7 s |
-| 3DMark03 executable | 20.8% | 6.0% |
-| Direct3D runtime (`d3d9.dll`) | 3.2% | 14.5% |
-| DirectDraw HAL (`rippledd.dll`) | 6.1% | 21.1% |
-| Guest Mesa (`ripplegl.dll`) | 18.6% | 7.3% |
-| GPU mini-VDD (`ripplevd.vxd`) | 18.4% | 15.1% |
-| Other kernel code | 17.6% | 9.9% |
-| Other loaded DLLs | 14.9% | 12.1% |
-| Outside the identified modules | 0.5% | 14.1% |
-
-Windows Tool Help supplied the modules' actual load addresses. The 9x link maps and the
-unstripped Mesa DLL supplied function names. Mesa's code section matched the stripped
-DLL on the test disc byte for byte. Two distinct instruction sequences in the mini-VDD matched the
-same loaded object, whose device descriptor named `RIPPLEVD`.
-
-In Wings of Fury, 139 samples (15.2%) landed in the mini-VDD's one-byte register read.
-The control queue reads the interrupt-status register after processing completions.
-The same read took 206 samples (12.5%) in CPU test 2. An instruction sampled immediately
-after a virtual device access can include time spent servicing the access in the host.
-An independent timed run is needed to measure the cost that can be recovered.
-
-The HAL's `index_list` accounted for 10 samples (1.1%) in Wings of Fury and 180 (11.0%)
-in CPU test 2. Converting already-transformed vertices took another 130 samples (7.9%)
-in CPU test 2, and Mesa's index-range scan took 37 (2.3%). In Wings of Fury, Mesa's
-ARB program constant setter alone accounted for 42 samples (4.6%).
-
-With the PCI INTx mask confirmed by readback, the mini-VDD can poll the used ring
-without acknowledging the interrupt-status register on every poll. Repeating the same
-profile with only this change gave 35 of 894 samples in the mini-VDD in Wings of Fury
-(3.9%) and 128 of 1,641 in CPU test 2 (7.8%). Neither window had a sample in the
-register-read function. In CPU test 2 the HAL still took 193 samples in `index_list`
-and 128 in vertex conversion. Mesa took 54 samples in its index-range scan.
-
-The HAL now scans a contiguous 16-bit index list once and passes the original indices
-through if they already start at zero. It still packs older triangle lists with flag
-words and rebases indices when the minimum is nonzero. For all client indices with
-a known range it passes that range to Mesa through `glDrawRangeElements`. Draws from
-GPU vertex buffers with an unknown range continue to use `glDrawElements`.
-
-In another untimed run with the index change, CPU test 2 spent 86 of 1,655 samples
-(5.2%) in the HAL index scan, down from 193 of 1,641 (11.8%) with the mini-VDD change
-alone. Mesa's redundant scan went from 54 samples to zero. The HAL's total share fell
-from 21.8% to 16.4%. Vertex conversion still accounted for 140 samples (8.5%).
-In Wings of Fury the index scan took one of 908 samples. Of the 28 samples in Mesa's
-single-constant setter, 22 were at instructions where the target register could be read.
-All 22 targeted the vertex program.
-
-The HAL can load a contiguous range of vertex shader constants in one call. It
-checks at context creation that Mesa accepts the full Direct3D constant range.
-It still applies the shader's `def` constants afterwards and keeps the single-register
-path for a context without the bulk operation or enough registers.
-[OpenGL EXT_gpu_program_parameters](https://registry.khronos.org/OpenGL/extensions/EXT/EXT_gpu_program_parameters.txt)
-
-A separate trace of the baseline counted commands in the guest Mesa command buffers.
-Each record covered 128 presented frames. The table includes only complete records in
-the middle half of each scene's active rendering interval, using the guest clock from
-both the trace and the flip counter.
-
-| Baseline trace | Wings of Fury | CPU test 2 |
-|---|---:|---:|
-| Presented frames counted | 5,632 | 1,024 |
-| Draw commands per frame | 168.93 | 932.59 |
-| `TRANSFER3D` commands per frame | 1.48 | 54.37 |
-| `COPY_TRANSFER3D` commands per frame | 0.0048 | 0.0068 |
-| Nonempty command submissions per frame | 1.00 | 3.56 |
-| Encoded transfer commands per draw | 0.0088 | 0.0583 |
-
-Both windows had zero standalone transfers to or from the host and zero inline resource
-writes. In CPU test 2 there was one encoded transfer per 17 draws on average. These counts
-cover all resource types. A copy within guest memory does not generate a transfer command
-by itself.
-
 ### Vertex processing on the GPU (2026-11-26, `D3D8` = `"2"`)
 
 With the registry value at `"2"` the Direct3D 8 and 9 devices report hardware transform and
@@ -1712,6 +1629,9 @@ each shader (one stream: registers, types and skips) becomes generic attribute a
 floats, D3DCOLOR as normalised bytes swapped from BGRA in the program, UBYTE4 and shorts as
 integers. c0..c255 live in `program.env`, with the shader's `def` constants loaded over them;
 `program.env` is shared with the fixed-function programs, so the HAL tracks whose state it holds.
+When the context supports `glProgramEnvParameters4fvEXT` and the full Direct3D constant file,
+the HAL sends consecutive dirty vertex constants together. Smaller contexts use the single-register
+setter. The shader's `def` values are reapplied after the runtime's values.
 a0 is kept as whole numbers in a temporary and loaded with ARL before each relative read (vs_2_0's
 a0 has four components). ARB lacks |x|, `_sat`, `lrp`, `nrm`, `sgn` and `mova`'s rounding to the
 nearest, so those are spelt out; `sincos` and flow control are refused. oPos becomes OpenGL's clip
@@ -1789,6 +1709,10 @@ the Locks that may write. A draw from a buffer marked static (`DDSCAPS2_HINTSTAT
 OpenGL buffer object, uploaded again only after a write; an indexed draw reads its indices from
 the index buffer's object as they are. In the Dragothic run that is 12.7 MB uploaded in all, where
 the old path copied about 1.9 GB. `D3D8Buffers` = `"0"` (same key) turns it off.
+
+For draws with indices in guest memory, the HAL finds the referenced range once and passes it
+to Mesa with `glDrawRangeElements` when available. A contiguous 16-bit list starting at zero
+can be used in place. The HAL packs older flagged triangles and rebases nonzero indices.
 
 Traps: the callback table pointer in the HAL description is 16:16 like the other tables (a flat
 address made DirectDraw allocate execute buffers in video memory itself, and reading before such
