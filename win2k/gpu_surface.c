@@ -197,8 +197,12 @@ static VP_STATUS present(RB2K_GPU *gpu, const RB2K_IMAGE *image, const RB2K_DD_P
         /* Windows presents each visible rectangle separately. Read the whole
          * image back once; the following rectangles copy from staging. */
         LONGLONG read = rb_counter_ticks(NULL);
-        if (!rb_gpu_transfer_box(gpu, &result, image->id, 0, 0,
-                                 image->width, image->height, NULL)) return command_error(gpu, &result);
+        ULONG page = RB2K_PRESENT_PAGES;
+        if (p->width == image->width && p->height == image->height &&
+            p->width == primary->width && p->height == primary->height &&
+            (p->dstY == 0 || p->dstY == primary->height)) page = p->dstY ? 1 : 0;
+        if (!rb_gpu_read_present(gpu, &result, image->id, image->width, image->height, page))
+            return command_error(gpu, &result);
         if (gpu->d7Measure) gpu->d7Measure->fenceTicks += rb_counter_ticks(NULL) - read;
         gpu->presentCache = image->id;
         ++gpu->presentReadbacks;
@@ -213,7 +217,7 @@ static VP_STATUS present(RB2K_GPU *gpu, const RB2K_IMAGE *image, const RB2K_DD_P
             ULONG count = sizeof(span) / sizeof(span[0]);
             if (!solid) {
                 ULONG inSegment = offset % segmentPixels;
-                src = (PULONG)gpu->staging[offset / segmentPixels].data + inSegment;
+                src = (PULONG)gpu->staging[gpu->presentFirstSegment + offset / segmentPixels].data + inSegment;
                 count = segmentPixels - inSegment;
             }
             if (count > remaining) count = remaining;

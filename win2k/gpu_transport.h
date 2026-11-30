@@ -99,6 +99,8 @@ typedef struct {
 
 #define RB2K_SEGMENT_BYTES 65536UL
 #define RB2K_MAX_SEGMENTS ((RB2K_DD_MAX_BYTES + RB2K_SEGMENT_BYTES - 1) / RB2K_SEGMENT_BYTES)
+#define RB2K_PRESENT_PAGES 2
+#define RB2K_PRESENT_SEGMENTS (RB2K_MAX_SEGMENTS / RB2K_PRESENT_PAGES)
 typedef struct {
     PUCHAR data;
     PHYSICAL_ADDRESS bus;
@@ -181,6 +183,8 @@ typedef struct {
     RB2K_TEXTURE textures[RB2K_D7_TEXTURES];
     ULONG textureCount, textureBytes, textureBudget;
     RB2K_DMA_SEGMENT staging[RB2K_MAX_SEGMENTS];
+    /* A full-screen target may keep its half of staging attached between flips. */
+    ULONG presentBacking[RB2K_PRESENT_PAGES], presentFirstSegment;
     /* The image whose whole readback staging holds for further presents;
      * zero once staging or any image may have changed. */
     ULONG presentCache;
@@ -251,6 +255,7 @@ VP_STATUS rb_gpu_submit_scene(RB2K_GPU *gpu, const ULONG *words, ULONG count, co
 VP_STATUS rb_gpu_poll_scenes(RB2K_GPU *gpu);
 VP_STATUS rb_gpu_wait_image(RB2K_GPU *gpu, const RB2K_IMAGE *image);
 VP_STATUS rb_gpu_reserve_staging(RB2K_GPU *gpu, ULONG bytes);
+VP_STATUS rb_gpu_alloc_staging(RB2K_GPU *gpu, ULONG first, ULONG bytes);
 VP_STATUS rb_gpu_start(RB2K_GPU *gpu, RB2K_GPU_RESULT *result);
 #define RB2K_CURSOR_DMA_PIXELS 12288
 VP_STATUS rb_gpu_cursor_command(RB2K_GPU *gpu, const void *data, ULONG bytes);
@@ -359,8 +364,8 @@ BOOLEAN rb_gpu_draw_image(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG id,
                           ULONG color, BOOLEAN createSurface, RB2K_IMAGE *frameTarget, ULONG depthView);
 BOOLEAN rb_gpu_transfer_image(RB2K_GPU *gpu, RB2K_GPU_RESULT *result,
                               const RB2K_IMAGE *image, PVOID pixels, BOOLEAN readback);
-BOOLEAN rb_gpu_transfer_box(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG resource,
-                            ULONG x, ULONG y, ULONG width, ULONG height, PVOID upload);
+BOOLEAN rb_gpu_read_present(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG resource,
+                            ULONG width, ULONG height, ULONG page);
 BOOLEAN rb_gpu_copy_rects(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG destination,
                           ULONG source, const RB2K_RECT *rects, ULONG count,
                           LONG originX, LONG originY, RB2K_GL_PROFILE *profile);

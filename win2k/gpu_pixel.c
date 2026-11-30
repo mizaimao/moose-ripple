@@ -430,40 +430,109 @@ static void copy_rows(RB2K_GPU *gpu, PUCHAR pixels, ULONG pitch, ULONG rowBytes,
     }
 }
 
+static BOOLEAN detach_backing(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG resource)
+{
+    PIXEL_REQUEST request;
+    begin_request(&request, VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING, 0);
+    request.detach.resource_id = resource;
+    if (send_request(gpu, result, &request, sizeof(request.detach), RB2K_STAGE_BACKING)) return TRUE;
+    /* Reusing these pages now would give two resources the same backing. */
+    gpu->ready = FALSE;
+    return FALSE;
+}
+
+static BOOLEAN release_present_page(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG page)
+{
+    ULONG resource = gpu->presentBacking[page];
+    if (resource && !detach_backing(gpu, result, resource)) return FALSE;
+    gpu->presentBacking[page] = 0;
+    return TRUE;
+}
+
+/* Ordinary transfers and inline uploads can reuse all of staging. Relinquish
+ * any persistent bindings before a caller writes into those pages. */
+VP_STATUS rb_gpu_reserve_staging(RB2K_GPU *gpu, ULONG bytes)
+{
+    RB2K_GPU_RESULT result;
+    ULONG page;
+    VP_STATUS status = rb_gpu_alloc_staging(gpu, 0, bytes);
+    if (status) return status;
+    for (page = 0; page < RB2K_PRESENT_PAGES; ++page)
+        if (!release_present_page(gpu, &result, page)) return result.status;
+    return NO_ERROR;
+}
+
+/* Full-screen flips alternate between two colour images. Each can keep a
+ * disjoint half of the existing staging pool. Larger images and allocation
+ * pressure use the ordinary transfer, with the whole pool available. */
+static BOOLEAN prepare_transfer(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG resource, ULONG bytes, PULONG page)
+{
+    result->stage = RB2K_STAGE_BACKING;
+    if (*page < RB2K_PRESENT_PAGES && bytes <= RB2K_PRESENT_SEGMENTS * RB2K_SEGMENT_BYTES) {
+        ULONG other = 1 - *page;
+        result->status = rb_gpu_alloc_staging(gpu, *page * RB2K_PRESENT_SEGMENTS, bytes);
+        if (!result->status) {
+            if (gpu->presentBacking[other] == resource && !release_present_page(gpu, result, other)) return FALSE;
+            return gpu->presentBacking[*page] == resource || release_present_page(gpu, result, *page);
+        }
+        if (result->status != ERROR_NOT_ENOUGH_MEMORY) return FALSE;
+    }
+    *page = RB2K_PRESENT_PAGES;
+    result->status = rb_gpu_reserve_staging(gpu, bytes);
+    return !result->status;
+}
+
+static BOOLEAN attach_staging(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG resource, ULONG first, ULONG bytes)
+{
+    BACKING_REQUEST backing;
+    ULONG count = (bytes + RB2K_SEGMENT_BYTES - 1) / RB2K_SEGMENT_BYTES;
+    ULONG i, used = sizeof(backing.attach) + count * sizeof(backing.entries[0]);
+    VideoPortZeroMemory(&backing, used);
+    backing.attach.hdr.type = VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING;
+    backing.attach.resource_id = resource;
+    backing.attach.nr_entries = count;
+    for (i = 0; i < count; ++i) {
+        ULONG length = bytes - i * RB2K_SEGMENT_BYTES;
+        backing.entries[i].addr = gpu->staging[first + i].bus.QuadPart;
+        backing.entries[i].length = length < RB2K_SEGMENT_BYTES ? length : RB2K_SEGMENT_BYTES;
+    }
+    if (send_request(gpu, result, &backing, used, RB2K_STAGE_BACKING)) return TRUE;
+    if (result->status == ERROR_INVALID_DATA) gpu->ready = FALSE; /* unknown attachment state */
+    return FALSE;
+}
+
 /* An ordered read is not fenced: the renderer copies the pixels before it
  * answers, after everything queued earlier in that context. */
 /* dataRows: rows of rowBytes in the upload; height texel rows, which differ
  * for 4x4 blocks. */
 static BOOLEAN transfer_rows(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG context, ULONG resource,
                              ULONG x, ULONG y, ULONG width, ULONG height, PVOID upload, ULONG pitch,
-                             ULONG rowBytes, BOOLEAN ordered, ULONG level, ULONG dataRows, ULONG layer)
+                             ULONG rowBytes, BOOLEAN ordered, ULONG level, ULONG dataRows, ULONG layer, ULONG page)
 {
     PIXEL_REQUEST request;
-    BACKING_REQUEST backing;
     ULONG bytes = rowBytes * dataRows;
     ULONG count = (bytes + RB2K_SEGMENT_BYTES - 1) / RB2K_SEGMENT_BYTES;
-    ULONG i, used = sizeof(backing.attach) + count * sizeof(backing.entries[0]);
-    result->stage = RB2K_STAGE_BACKING;
-    result->status = rb_gpu_reserve_staging(gpu, bytes);
-    if (result->status) return FALSE;
-    VideoPortZeroMemory(&backing, used);
-    backing.attach.hdr.type = VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING;
-    backing.attach.resource_id = resource;
-    backing.attach.nr_entries = count;
+    ULONG i, first;
+    BOOLEAN retained;
+    if (!prepare_transfer(gpu, result, resource, bytes, &page)) return FALSE;
+    retained = page < RB2K_PRESENT_PAGES;
+    first = retained ? page * RB2K_PRESENT_SEGMENTS : 0;
     for (i = 0; i < count; ++i) {
         ULONG offset = i * RB2K_SEGMENT_BYTES;
         ULONG length = bytes - offset;
+        PUCHAR data = gpu->staging[first + i].data;
         if (length > RB2K_SEGMENT_BYTES) length = RB2K_SEGMENT_BYTES;
-        backing.entries[i].addr = gpu->staging[i].bus.QuadPart;
-        backing.entries[i].length = length;
         /* A failed or short renderer write must never return another surface's bytes. */
-        if (!upload) VideoPortZeroMemory(gpu->staging[i].data, length);
+        if (!upload) VideoPortZeroMemory(data, length);
         else if (pitch == rowBytes)
-            VideoPortMoveMemory(gpu->staging[i].data, (PUCHAR)upload + offset, length);
+            VideoPortMoveMemory(data, (PUCHAR)upload + offset, length);
     }
     if (upload && pitch != rowBytes)
         copy_rows(gpu, upload, pitch, rowBytes, dataRows, FALSE);
-    if (!send_request(gpu, result, &backing, used, RB2K_STAGE_BACKING)) return FALSE;
+    if (!retained || !gpu->presentBacking[page]) {
+        if (!attach_staging(gpu, result, resource, first, bytes)) return FALSE;
+        if (retained) gpu->presentBacking[page] = resource;
+    }
     begin_request(&request, upload ? VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D :
         VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D, context);
     request.transfer.resource_id = resource;
@@ -476,25 +545,29 @@ static BOOLEAN transfer_rows(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG conte
     request.transfer.box.d = 1;
     request.transfer.stride = rowBytes;
     if (ordered && !upload ? !send_request(gpu, result, &request.hdr, sizeof(request.transfer), RB2K_STAGE_TRANSFER) :
-        !fenced(gpu, result, &request.hdr, sizeof(request.transfer), RB2K_STAGE_TRANSFER)) return FALSE;
-    begin_request(&request, VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING, 0);
-    request.detach.resource_id = resource;
-    return send_request(gpu, result, &request, sizeof(request.detach), RB2K_STAGE_BACKING);
+        !fenced(gpu, result, &request.hdr, sizeof(request.transfer), RB2K_STAGE_TRANSFER)) {
+        RB2K_GPU_RESULT cleanup;
+        if (!retained && gpu->ready) detach_backing(gpu, &cleanup, resource);
+        return FALSE;
+    }
+    if (ordered) gpu->presentFirstSegment = first;
+    return retained || detach_backing(gpu, result, resource);
 }
 
 static BOOLEAN transfer_box(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG context, ULONG resource,
                             ULONG x, ULONG y, ULONG width, ULONG height, PVOID upload, ULONG pitch,
-                            ULONG rowBytes, BOOLEAN ordered, ULONG level)
+                            ULONG rowBytes)
 {
-    return transfer_rows(gpu, result, context, resource, x, y, width, height, upload, pitch, rowBytes, ordered,
-                         level, height, 0);
+    return transfer_rows(gpu, result, context, resource, x, y, width, height, upload, pitch, rowBytes, FALSE,
+                         0, height, 0, RB2K_PRESENT_PAGES);
 }
 
-BOOLEAN rb_gpu_transfer_box(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG resource,
-                            ULONG x, ULONG y, ULONG width, ULONG height, PVOID upload)
+BOOLEAN rb_gpu_read_present(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG resource,
+                            ULONG width, ULONG height, ULONG page)
 {
     ULONG rowBytes = width * sizeof(ULONG);
-    return transfer_box(gpu, result, resource, resource, x, y, width, height, upload, rowBytes, rowBytes, TRUE, 0);
+    return transfer_rows(gpu, result, resource, resource, 0, 0, width, height, NULL, rowBytes, rowBytes,
+                         TRUE, 0, height, 0, page);
 }
 
 BOOLEAN rb_gl_record_time(RB2K_GPU *gpu, ULONG operation, LONGLONG start, BOOLEAN ok)
@@ -613,7 +686,7 @@ BOOLEAN rb_gpu_primary_transfer(RB2K_GPU *gpu, RB2K_GPU_RESULT *result,
     first = gpu->primary.pixels + rect->top * gpu->primary.pitchPixels + rect->left;
     start = rb_counter_ticks(NULL);
     if (!transfer_box(gpu, result, gpu->glDesktop.image.id, gpu->glDesktop.image.id, rect->left, rect->top,
-                      width, height, readback ? NULL : first, pitch, width * sizeof(ULONG), FALSE, 0))
+                      width, height, readback ? NULL : first, pitch, width * sizeof(ULONG)))
         return rb_gl_record_time(gpu, operation, start, FALSE);
     if (readback) copy_rows(gpu, (PUCHAR)first, pitch, width * sizeof(ULONG), height, TRUE);
     if (readback) {
@@ -665,7 +738,7 @@ BOOLEAN rb_gpu_transfer_image(RB2K_GPU *gpu, RB2K_GPU_RESULT *result,
     ULONG bytes = rowBytes * image->height;
     ULONG offset;
     if (!transfer_box(gpu, result, image->id, image->id, 0, 0, image->width, image->height,
-                      readback ? NULL : pixels, rowBytes, rowBytes, FALSE, 0)) return FALSE;
+                      readback ? NULL : pixels, rowBytes, rowBytes)) return FALSE;
     if (readback) {
         for (offset = 0; offset < bytes; offset += RB2K_SEGMENT_BYTES) {
             ULONG length = bytes - offset;
@@ -839,12 +912,16 @@ BOOLEAN rb_gpu_blit_rect(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG destinati
 BOOLEAN rb_gpu_destroy_image(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG id)
 {
     PIXEL_REQUEST request;
+    ULONG page;
     if (!context_resource(gpu, result, id, id, FALSE, RB2K_STAGE_CLEANUP)) return FALSE;
     begin_request(&request, VIRTIO_GPU_CMD_CTX_DESTROY, id);
     if (!send_request(gpu, result, &request, sizeof(request.hdr), RB2K_STAGE_CLEANUP)) return FALSE;
     begin_request(&request, VIRTIO_GPU_CMD_RESOURCE_UNREF, 0);
     request.unref.resource_id = id;
-    return send_request(gpu, result, &request, sizeof(request.unref), RB2K_STAGE_CLEANUP);
+    if (!send_request(gpu, result, &request, sizeof(request.unref), RB2K_STAGE_CLEANUP)) return FALSE;
+    for (page = 0; page < RB2K_PRESENT_PAGES; ++page)
+        if (gpu->presentBacking[page] == id) gpu->presentBacking[page] = 0;
+    return TRUE;
 }
 
 void rb_gpu_pixel(RB2K_GPU *gpu, RB2K_GPU_RESULT *result)
@@ -976,7 +1053,7 @@ BOOLEAN rb_gpu_texture_upload(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, const RB2K
                       texture->format == VIRGL_FORMAT_R8G8_SNORM ? 2 : 4;
         rowBytes = (width + side - 1) / side * block;
         return transfer_rows(gpu, result, image->id, texture->id, 0, y, width, rows, texels, rowBytes, rowBytes,
-                             FALSE, level, (rows + side - 1) / side, face);
+                             FALSE, level, (rows + side - 1) / side, face, RB2K_PRESENT_PAGES);
     }
     if (bytes <= 16384) {
         ULONG count;
@@ -990,7 +1067,7 @@ BOOLEAN rb_gpu_texture_upload(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, const RB2K
         return result->status == NO_ERROR;
     }
     return transfer_rows(gpu, result, image->id, texture->id, 0, y, width, rows,
-                        texels, rowBytes, rowBytes, FALSE, level, rows, face);
+                        texels, rowBytes, rowBytes, FALSE, level, rows, face, RB2K_PRESENT_PAGES);
 }
 
 /* flush: draws of the open frame may sample the texture (its view is made by commands that have
