@@ -882,8 +882,16 @@ static DWORD APIENTRY lock_buffer(PDD_LOCKDATA a)
     DISPLAY *d = (DISPLAY *)a->lpDD->dhpdev;
     PDD_SURFACE_GLOBAL g = a->lpDDSurface->lpGbl;
     BUFFER_WRITES *w;
+    /* CreateD3DBuffer requested a process mapping for this buffer. Letting
+     * DirectDraw finish the lock would add its full-screen framebuffer base
+     * to that address. The vertex/index runtime adds the byte-range offset. */
+    if (!g->fpVidMem || g->fpVidMem == DDHAL_PLEASEALLOC_USERMEM) {
+        a->ddRVal = DDERR_SURFACELOST;
+        return DDHAL_DRIVER_HANDLED;
+    }
+    a->lpSurfData = (PVOID)g->fpVidMem;
     a->ddRVal = DD_OK;
-    if (!g->dwReserved1) return DDHAL_DRIVER_NOTHANDLED;
+    if (!g->dwReserved1) return DDHAL_DRIVER_HANDLED;
     EngAcquireSemaphore(registry);
     w = buffer_writes(d, g);
     if (w) {
@@ -892,7 +900,7 @@ static DWORD APIENTRY lock_buffer(PDD_LOCKDATA a)
         if (!(a->dwFlags & DDLOCK_READONLY)) w->writable = TRUE;
     }
     EngReleaseSemaphore(registry);
-    return DDHAL_DRIVER_NOTHANDLED;
+    return DDHAL_DRIVER_HANDLED;
 }
 
 static DWORD APIENTRY unlock_buffer(PDD_UNLOCKDATA a)

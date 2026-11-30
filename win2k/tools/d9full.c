@@ -2,7 +2,9 @@
  * mode (one back buffer, flipped), cleared and drawn for a few frames, then
  * the front buffer read back. Tries X8R8G8B8 and A8R8G8B8 back buffers with
  * a D24S8 depth buffer; with "hold" each keeps its last frame on the screen
- * for ten seconds (for a picture from outside). Each also checks the back buffer's alpha:
+ * for ten seconds (for a picture from outside). With "buffers" a hardware vertex device draws
+ * the red half from offset vertex and index locks after two full-screen presents.
+ * Each also checks the back buffer's alpha:
  * white blended by the destination alpha after a clear with alpha 0x40, read from the back buffer.
  * Prints D9FS lines and D9FS end ... result=PASS or FAIL. */
 #define COBJMACROS
@@ -23,7 +25,50 @@ static BOOL near_rgb(DWORD got, DWORD want)
     return TRUE;
 }
 
-static void run(IDirect3D9 *d3d, HWND window, D3DFORMAT back, const char *name, BOOL hold)
+/* A bad full-screen mapping should appear in the report even when the
+ * program cannot write through the pointer its lock returned. */
+static HRESULT fill_lock(void *to, const void *from, SIZE_T bytes)
+{
+    MEMORY_BASIC_INFORMATION m;
+    if (!VirtualQuery(to, &m, sizeof(m)) || m.State != MEM_COMMIT ||
+        (m.Protect & PAGE_GUARD) || !(m.Protect & (PAGE_READWRITE | PAGE_WRITECOPY |
+                                                   PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) ||
+        bytes > m.RegionSize - ((const BYTE *)to - (const BYTE *)m.BaseAddress)) return E_FAIL;
+    memcpy(to, from, bytes);
+    return D3D_OK;
+}
+
+static HRESULT buffered_quad(IDirect3DDevice9 *device, const V *v, DWORD usage)
+{
+    static const WORD indices[] = { 0, 1, 2, 3 };
+    IDirect3DVertexBuffer9 *vb = NULL;
+    IDirect3DIndexBuffer9 *ib = NULL;
+    void *data;
+    HRESULT hr = IDirect3DDevice9_CreateVertexBuffer(device, 5 * sizeof(*v), usage,
+        D3DFVF_XYZRHW | D3DFVF_DIFFUSE, D3DPOOL_DEFAULT, &vb, NULL);
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_CreateIndexBuffer(device, 5 * sizeof(WORD), usage,
+        D3DFMT_INDEX16, D3DPOOL_DEFAULT, &ib, NULL);
+    if (SUCCEEDED(hr)) hr = IDirect3DVertexBuffer9_Lock(vb, sizeof(*v), 4 * sizeof(*v), &data, 0);
+    if (SUCCEEDED(hr)) {
+        hr = fill_lock(data, v, 4 * sizeof(*v));
+        IDirect3DVertexBuffer9_Unlock(vb);
+    }
+    if (SUCCEEDED(hr)) hr = IDirect3DIndexBuffer9_Lock(ib, sizeof(WORD), sizeof(indices), &data, 0);
+    if (SUCCEEDED(hr)) {
+        hr = fill_lock(data, indices, sizeof(indices));
+        IDirect3DIndexBuffer9_Unlock(ib);
+    }
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetStreamSource(device, 0, vb, 0, sizeof(*v));
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetIndices(device, ib);
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_DrawIndexedPrimitive(device, D3DPT_TRIANGLESTRIP, 1, 0, 4, 1, 2);
+    IDirect3DDevice9_SetIndices(device, NULL);
+    IDirect3DDevice9_SetStreamSource(device, 0, NULL, 0, 0);
+    if (ib) IDirect3DIndexBuffer9_Release(ib);
+    if (vb) IDirect3DVertexBuffer9_Release(vb);
+    return hr;
+}
+
+static void run(IDirect3D9 *d3d, HWND window, D3DFORMAT back, const char *name, BOOL hold, BOOL buffers)
 {
     D3DDISPLAYMODE mode;
     D3DPRESENT_PARAMETERS pp;
@@ -45,7 +90,8 @@ static void run(IDirect3D9 *d3d, HWND window, D3DFORMAT back, const char *name, 
     pp.hDeviceWindow = window;
     pp.EnableAutoDepthStencil = TRUE;
     pp.AutoDepthStencilFormat = D3DFMT_D24S8;
-    hr = IDirect3D9_CreateDevice(d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window, D3DCREATE_SOFTWARE_VERTEXPROCESSING,
+    hr = IDirect3D9_CreateDevice(d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window,
+                                 buffers ? D3DCREATE_HARDWARE_VERTEXPROCESSING : D3DCREATE_SOFTWARE_VERTEXPROCESSING,
                                  &pp, &device);
     printf("D9FS case=%s device hr=%08lx mode=%ux%u\n", name, (unsigned long)hr, mode.Width, mode.Height);
     if (FAILED(hr)) { ++failures; return; }
@@ -60,7 +106,15 @@ static void run(IDirect3D9 *d3d, HWND window, D3DFORMAT back, const char *name, 
         IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL,
                                frame ? 0xff00ff00 : 0xff0000ff, 1.0f, 0);
         IDirect3DDevice9_BeginScene(device);
-        if (frame == 2) IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, v, sizeof(v[0]));
+        if (frame == 2) {
+            if (buffers) {
+                DWORD usage = D3DUSAGE_WRITEONLY | (back == D3DFMT_A8R8G8B8 ? D3DUSAGE_DYNAMIC : 0);
+                hr = buffered_quad(device, v, usage);
+                printf("D9FS case=%s %s_buffers hr=%08lx\n", name,
+                       usage & D3DUSAGE_DYNAMIC ? "dynamic" : "static", (unsigned long)hr);
+                if (FAILED(hr)) ++failures;
+            } else IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, v, sizeof(v[0]));
+        }
         IDirect3DDevice9_EndScene(device);
         hr = IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL);
         if (FAILED(hr)) printf("D9FS case=%s frame=%d present hr=%08lx\n", name, frame, (unsigned long)hr);
@@ -160,13 +214,14 @@ int main(int argc, char **argv)
     IDirect3D9 *d3d;
     HWND window;
     BOOL hold = argc > 1 && !lstrcmpiA(argv[1], "hold");
+    BOOL buffers = argc > 1 && !lstrcmpiA(argv[1], "buffers");
     setvbuf(stdout, NULL, _IONBF, 0);
     create = lib ? (IDirect3D9 *(WINAPI *)(UINT))GetProcAddress(lib, "Direct3DCreate9") : NULL;
     d3d = create ? create(D3D_SDK_VERSION) : NULL;
     if (!d3d) { printf("D9FS no Direct3D 9\nD9FS end result=FAIL\n"); return 1; }
     window = CreateWindowA("STATIC", "d9full", WS_POPUP | WS_VISIBLE, 0, 0, 64, 64, NULL, NULL, NULL, NULL);
-    run(d3d, window, D3DFMT_X8R8G8B8, "x8r8g8b8", hold);
-    run(d3d, window, D3DFMT_A8R8G8B8, "a8r8g8b8", hold);
+    run(d3d, window, D3DFMT_X8R8G8B8, "x8r8g8b8", hold, buffers);
+    run(d3d, window, D3DFMT_A8R8G8B8, "a8r8g8b8", hold, buffers);
     IDirect3D9_Release(d3d);
     DestroyWindow(window);
     printf("D9FS end pass=%d fail=%d result=%s\n", passes, failures, failures ? "FAIL" : "PASS");
