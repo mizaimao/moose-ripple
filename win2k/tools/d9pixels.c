@@ -2047,6 +2047,7 @@ static void buffer_cases(int only, BOOL streamOffset)
     for (i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         const char *name = cases[i].name;
         int geometry = cases[i].geometry;
+        BOOL managed = cases[i].pool == D3DPOOL_MANAGED;
         DWORD usage = D3DUSAGE_WRITEONLY | (cases[i].dynamic ? D3DUSAGE_DYNAMIC : 0);
         DWORD writeLock = cases[i].dynamic ? D3DLOCK_DISCARD : 0;
         if (only && only != cases[i].number) continue;
@@ -2114,6 +2115,18 @@ static void buffer_cases(int only, BOOL streamOffset)
                     for (i = 0; i < 2 && SUCCEEDED(hr); ++i) {
                         hr = IDirect3DDevice9_EndScene(device);
                         if (SUCCEEDED(hr)) hr = IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL);
+                        if (i == 1 && SUCCEEDED(hr)) {
+                            /* Draw the left quad again on a clean target. The managed pair
+                             * first loses its video copy and must restore it on the next draw. */
+                            if (managed) {
+                                hr = IDirect3DDevice9_SetStreamSource(device, 0, NULL, 0, 0);
+                                if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetIndices(device, NULL);
+                                if (SUCCEEDED(hr)) hr = IDirect3DDevice9_EvictManagedResources(device);
+                                if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetStreamSource(device, 0, vb, 0, sizeof(v[0]));
+                                if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetIndices(device, ib);
+                            }
+                            if (SUCCEEDED(hr)) hr = IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, CLEAR_COLOR, 1, 0);
+                        }
                         if (SUCCEEDED(hr)) hr = IDirect3DDevice9_BeginScene(device);
                         if (SUCCEEDED(hr)) hr = IDirect3DDevice9_DrawIndexedPrimitive(device, D3DPT_TRIANGLELIST, 0, 0, 4, 0, 2);
                     }

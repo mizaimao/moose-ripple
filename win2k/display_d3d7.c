@@ -965,8 +965,11 @@ static void register_buffer(DISPLAY *d, PDD_DIRECTDRAW_LOCAL local, PDD_SURFACE_
     if (!buffers || !handle) return;
     b = find_buffer(local, handle);
     if (b && l->lpGbl->fpVidMem && b->host && b->display == d && b->hostBytes == l->lpGbl->dwLinearSize) {
-        /* Registered again with memory of the same size: its copy on the host stays, and the
-         * sums find what differs. */
+        BUFFER_WRITES *w = buffer_writes(d, l->lpGbl);
+        /* The host copy stays, but the runtime can replace its backing with
+         * another mapping of the same size and address. Recheck the chunks
+         * on first use, including those cached under a second handle. */
+        if (w && w->write) w->write = next_buffer_write();
         b->checkedCall = b->checkedWrite = b->streamedCall = b->scanCount = 0;
         b->global = l->lpGbl;
         b->owner = EngGetCurrentProcessId();
