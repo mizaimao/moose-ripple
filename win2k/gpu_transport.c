@@ -568,16 +568,14 @@ VP_STATUS rb_gpu_submit_extents(RB2K_GPU *gpu, const void *request, ULONG bytes,
     return status;
 }
 
-VP_STATUS rb_gpu_alloc_staging(RB2K_GPU *gpu, ULONG first, ULONG bytes)
+VP_STATUS rb_gpu_reserve_staging(RB2K_GPU *gpu, ULONG bytes)
 {
-    ULONG i, count;
+    ULONG i;
     if (!gpu->ready) return ERROR_NOT_READY;
     if (!bytes || bytes > RB2K_DD_MAX_BYTES) return ERROR_INVALID_PARAMETER;
-    count = (bytes + RB2K_SEGMENT_BYTES - 1) / RB2K_SEGMENT_BYTES;
-    if (first > RB2K_MAX_SEGMENTS - count) return ERROR_INVALID_PARAMETER;
     gpu->presentCache = 0;
-    for (i = 0; i < count; ++i) {
-        RB2K_DMA_SEGMENT *s = &gpu->staging[first + i];
+    for (i = 0; i * RB2K_SEGMENT_BYTES < bytes; ++i) {
+        RB2K_DMA_SEGMENT *s = &gpu->staging[i];
         if (!s->data) {
             s->data = VideoPortGetCommonBuffer(gpu->extension, RB2K_SEGMENT_BYTES, 4096,
                                                 &s->bus, &s->allocated, TRUE);
@@ -599,10 +597,7 @@ VP_STATUS rb_gpu_stop(RB2K_GPU *gpu)
     gpu->presentCache = 0;
     rb_gl_finish(gpu);
     cleanup = stop(gpu);
-    if (!cleanup) {
-        VideoPortZeroMemory(&gpu->glDesktop, sizeof(gpu->glDesktop));
-        VideoPortZeroMemory(gpu->presentBacking, sizeof(gpu->presentBacking));
-    }
+    if (!cleanup) VideoPortZeroMemory(&gpu->glDesktop, sizeof(gpu->glDesktop));
     /* A reset, including a failed attempt, invalidates all guest handles.
      * The pinned buffers survive an unacknowledged reset until a retry. */
     VideoPortZeroMemory(gpu->images, sizeof(gpu->images));
@@ -622,7 +617,7 @@ VP_STATUS rb_gpu_stop(RB2K_GPU *gpu)
     if (!cleanup) {
         for (i = 0; i < RB2K_MAX_SEGMENTS; ++i) {
             RB2K_DMA_SEGMENT *s = &gpu->staging[i];
-            if (!s->data) continue;
+            if (!s->data) break;
             VideoPortFreeCommonBuffer(gpu->extension, s->allocated, s->data, s->bus, TRUE);
             s->data = NULL;
         }

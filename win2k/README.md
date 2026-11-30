@@ -194,6 +194,10 @@ Direct3D 8 test program uses the DirectX headers of the Windows 7 WDK. Set
   and two of blending after shaders.
   `d7draw.exe` also reports the Direct3D 8 interface requests and the
   first DirectX 8 commands.
+- In a source build, `d9full.exe buffers` checks fullscreen vertex and index
+  buffer locks across a flip. `d9full.exe readback` checks whole changing frames
+  and interleaves an offscreen read. The test takes the foreground and restores
+  the pointer when it finishes. [Buffer handling and diagnostic counters](../docs/win2k/development.md#tracking-static-writes-and-reusing-index-ranges)
 
 ## Known limits
 
