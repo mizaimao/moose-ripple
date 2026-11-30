@@ -3839,11 +3839,20 @@ static int fogged_specular(RCTX *c, const VERTICES *v)
            v->specular >= 0;
 }
 
-/* Positions as OpenGL wants them for perspective-correct interpolation: x, y, z times w, and
-   w, from the screen coordinates and 1/w. With fog, the fog unit's texture coordinates follow
-   (the fog factor f, between the ramp's two texel centres: 0.25 + f / 2), and with specular
-   too its red, green and blue times f, as floats (fogged_specular). */
-static float *convert(RCTX *c, const VERTICES *v, DWORD first, DWORD count)
+/* Screen coordinates and 1/w become x*w, y*w, z*w and w for perspective interpolation. */
+static __forceinline void convert_position(float *p, const float *f)
+{
+    float w = f[3] > 0.0f ? 1.0f / f[3] : 1.0f;
+    p[0] = f[0] * w;
+    p[1] = f[1] * w;
+    p[2] = f[2] * w;
+    p[3] = w;
+}
+
+/* With fog, positions are followed by texture coordinates (0.25 + fog factor / 2).
+   With specular too, its red, green and blue times the fog factor follow as floats. */
+static float *convert(RCTX *c, const VERTICES *v, DWORD first, DWORD count,
+                      const WORD *idx, DWORD nidx)
 {
     int spec = fogged_specular(c, v);
     DWORD i, need = count * (spec ? 8 : 5);
@@ -3861,14 +3870,18 @@ static float *convert(RCTX *c, const VERTICES *v, DWORD first, DWORD count)
     }
     p = c->pos;
     b = v->base + first * v->stride;
-    for (i = 0; i < count; i++, p += 4, b += v->stride) {
-        float *f = (float *)b;
-        float w = f[3] > 0.0f ? 1.0f / f[3] : 1.0f;
-        p[0] = f[0] * w;
-        p[1] = f[1] * w;
-        p[2] = f[2] * w;
-        p[3] = w;
+    /* A sparse client list can reference a few dozen positions in a range of thousands.
+       Keep their original slots so the other vertex arrays use the same indices. */
+    if (nidx && count / 2 > nidx && idx && !v->ibo && !v->itype &&
+        !c->rs[D3DRENDERSTATE_FOGENABLE]) {
+        for (i = 0; i < nidx; i++) {
+            DWORD j = idx[i];
+            convert_position(p + j * 4, (const float *)(b + j * v->stride));
+        }
+        return c->pos;
     }
+    for (i = 0; i < count; i++, p += 4, b += v->stride)
+        convert_position(p, (const float *)b);
     if (c->rs[D3DRENDERSTATE_FOGENABLE]) {
         float *fog = c->pos + count * 4;     /* after the positions */
         float *s = fog + count;              /* then the specular colours */
@@ -5458,7 +5471,7 @@ static void draw(RCTX *c, const VERTICES *v, GLenum mode, DWORD first, DWORD cou
     if (mode == GL_POINTS)
         point_state(c, 0);
     clip_state(c, 0);
-    if (!convert(c, v, first, n))
+    if (!convert(c, v, first, n, idx, nidx))
         return;
     arrays(c, v, first, n);
     if (mode == GL_POINTS)

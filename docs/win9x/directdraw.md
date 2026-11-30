@@ -1713,6 +1713,8 @@ the old path copied about 1.9 GB. `D3D8Buffers` = `"0"` (same key) turns it off.
 For draws with indices in guest memory, the HAL finds the referenced range once and passes it
 to Mesa with `glDrawRangeElements` when available. A contiguous 16-bit list starting at zero
 can be used in place. The HAL packs older flagged triangles and rebases nonzero indices.
+For a sparse 16-bit list of transformed vertices with fog off, it converts only the positions
+referenced by the list. Each position keeps its original slot alongside the other vertex attributes.
 
 Traps: the callback table pointer in the HAL description is 16:16 like the other tables (a flat
 address made DirectDraw allocate execute buffers in video memory itself, and reading before such
