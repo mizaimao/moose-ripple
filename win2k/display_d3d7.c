@@ -138,6 +138,7 @@ typedef struct {
      * miniport's buffer and the bytes used. They go with the context, before the transport can
      * be reset under them. */
     struct { ULONG host, used; } arenas[RB2K_D8_BUFFER_KINDS];
+    ULONG tlPrograms[RB2K_D8_STAGES + 1], *tlScratch, tlScratchBytes;
     BOOL inScene, queued;
     ULONG minStart, maxEnd;     /* diagnostics for one command buffer */
     RB2K_D3D7_DRAW draw;        /* the batch being filled */
@@ -2732,6 +2733,13 @@ static D8_VSHADER *new_vshader(D7_CONTEXT *c)
 static void release_shaders(D7_CONTEXT *c)
 {
     ULONG i;
+    for (i = 0; i <= RB2K_D8_STAGES; ++i)
+        if (c->tlPrograms[i])
+            request(c->display, IOCTL_RB2K_D3D8_PROGRAM_FREE, &c->tlPrograms[i], sizeof(ULONG), NULL, 0);
+    RtlZeroMemory(c->tlPrograms, sizeof(c->tlPrograms));
+    if (c->tlScratch) EngFreeMem(c->tlScratch);
+    c->tlScratch = NULL;
+    c->tlScratchBytes = 0;
     for (i = 0; i < c->shaderCount; ++i) if (c->shaders[i].handle) release_shader(c, &c->shaders[i]);
     for (i = 0; i < c->vshaderCount; ++i) if (c->vshaders[i].handle) release_vshader(c, &c->vshaders[i]);
     if (c->shaders) EngFreeMem(c->shaders);
@@ -3134,6 +3142,15 @@ static void bump_constants(const D7_CONTEXT *c, RB2K_D3D8_DRAW *draw)
     }
 }
 
+typedef struct {
+    ULONG diffuse, specular, fog;
+    const ULONG *coordOffsets, *coordSizes;
+    BOOL fixed;
+} TL_SOURCE;
+
+static BOOL stream_tl(D7_CONTEXT *c, const PRIMS *p, const BYTE *base, const DD_SLOT *target,
+                      const TL_SOURCE *src, HRESULT *hr);
+
 static HRESULT shader_triangles(D7_CONTEXT *c, const PRIMS *p)
 {
     ULONG per = prim_per(p);   /* vertices a primitive has: 3, 2 for lines, 1 for points */
@@ -3289,6 +3306,12 @@ static HRESULT shader_triangles(D7_CONTEXT *c, const PRIMS *p)
 #endif
     __try {
         if (!p->gathered) EngProbeForRead((PVOID)(base + low * stride), (high - low) * stride + offset, 1);
+        if (!objectSpace && d->hostBuffers && per == 3 && c->shade != D3DSHADE_FLAT) {
+            TL_SOURCE src;
+            src.diffuse = diffuse; src.specular = specular; src.fog = fogAt;
+            src.coordOffsets = coordOffset; src.coordSizes = coordFloats; src.fixed = fixed;
+            if (stream_tl(c, p, base, s, &src, &hr)) return hr;
+        }
         for (t = 0; t < p->primitives; ++t) {
             ULONG *out = draw->vertices + count * words;
             ULONG flat;
@@ -4134,26 +4157,162 @@ static BOOL arena_room(D7_CONTEXT *c, ULONG kind, ULONG need)
     return TRUE;
 }
 
-/* bytes at data (the program's memory) into the stream arena of a kind, after what it holds, at
- * a multiple of align. Returns where they are, or ~0 when the memory cannot be read or the
- * queue failed. */
-static ULONG arena_put(D7_CONTEXT *c, ULONG target, ULONG kind, const BYTE *data, ULONG bytes, ULONG align)
+/* Append to an arena. A caller supplying process memory must guard the copy. */
+static ULONG arena_copy(D7_CONTEXT *c, ULONG target, ULONG kind, const BYTE *data, ULONG bytes, ULONG align)
 {
     ULONG at = (c->arenas[kind].used + align - 1) / align * align, done, piece;
-    BOOL ok = c->arenas[kind].host && at <= ArenaBytes && bytes <= ArenaBytes - at;
-    if (!ok) return ~0UL;
+    if (!c->arenas[kind].host || at > ArenaBytes || bytes > ArenaBytes - at) return ~0UL;
     c->arenas[kind].used = at + bytes;
+    for (done = 0; done < bytes; done += piece) {
+        piece = min(bytes - done, (ULONG)UploadBytes);
+        if (!c->arenas[kind].host || !queue_upload(c, target, c->arenas[kind].host, at + done, data + done, piece))
+            return ~0UL;
+    }
+    return c->arenas[kind].host ? at : ~0UL;
+}
+
+static ULONG arena_put(D7_CONTEXT *c, ULONG target, ULONG kind, const BYTE *data, ULONG bytes, ULONG align)
+{
+    ULONG at;
     __try {
         EngProbeForRead((PVOID)data, bytes, 1);
-        for (done = 0; done < bytes && ok; done += piece) {
-            piece = min(bytes - done, (ULONG)UploadBytes);
-            /* A failed flush on the way drops the arena. */
-            ok = c->arenas[kind].host && queue_upload(c, target, c->arenas[kind].host, at + done, data + done, piece);
-        }
+        at = arena_copy(c, target, kind, data, bytes, align);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        ok = FALSE;
+        at = ~0UL;
     }
-    return ok && c->arenas[kind].host ? at : ~0UL;
+    return at;
+}
+
+/* The same half-pixel offset and reciprocal W as the transformed shader in
+ * gpu_triangle.c, with attributes in place of per-vertex shader constants. */
+static ULONG tl_program(D7_CONTEXT *c, ULONG sets)
+{
+    static const char text[] =
+        "VERT\nDCL IN[0..10]\nDCL CONST[0]\nDCL TEMP[0..1]\nDCL OUT[0], POSITION\n"
+        "DCL OUT[1], GENERIC[0]\nDCL OUT[2], GENERIC[1]\nDCL OUT[3], GENERIC[2]\n"
+        "DCL OUT[4], GENERIC[3]\nDCL OUT[5], GENERIC[4]\nDCL OUT[6], GENERIC[5]\n"
+        "DCL OUT[7], GENERIC[6]\nDCL OUT[8], GENERIC[7]\nDCL OUT[9], GENERIC[8]\nDCL OUT[10], GENERIC[9]\n"
+        "IMM[0] FLT32 {0x3f000000, 0x3f800000, 0x40000000, 0x00000000}\n"
+        "0: MOV TEMP[0], IN[0]\n1: RCP TEMP[1].x, CONST[0].xxxx\n2: RCP TEMP[1].y, CONST[0].yyyy\n"
+        "3: ADD TEMP[0].xy, TEMP[0], IMM[0].xxxx\n4: MUL TEMP[0].xy, TEMP[0], TEMP[1]\n"
+        "5: MAD TEMP[0].xyz, TEMP[0], IMM[0].zzzz, -IMM[0].yyyy\n6: RCP TEMP[1].w, TEMP[0].wwww\n"
+        "7: MUL OUT[0].xyz, TEMP[0], TEMP[1].wwww\n8: MOV OUT[0].w, TEMP[1].wwww\n"
+        "9: MOV OUT[1], IN[1].zyxw\n10: MOV OUT[2], IN[2].zyxw\n11: MOV OUT[3], IN[3]\n"
+        "12: MOV OUT[4], IN[4]\n13: MOV OUT[5], IN[5]\n14: MOV OUT[6], IN[6]\n15: MOV OUT[7], IN[7]\n"
+        "16: MOV OUT[8], IN[8]\n17: MOV OUT[9], IN[9]\n18: MOV OUT[10], IN[10]\n19: END\n";
+    ULONG k, id, written;
+    if (c->tlPrograms[sets]) return c->tlPrograms[sets];
+    if (!vprogramScratch) return 0;
+    vprogramScratch->elementCount = 3 + RB2K_D8_STAGES;
+    RtlZeroMemory(vprogramScratch->elements, sizeof(vprogramScratch->elements));
+    vprogramScratch->elements[0] = RB_VS_ELEMENT(3, 0, 0);
+    vprogramScratch->elements[1] = RB_VS_ELEMENT(4, 0, 16);
+    vprogramScratch->elements[2] = RB_VS_ELEMENT(4, 0, 20);
+    for (k = 0; k < RB2K_D8_STAGES; ++k)
+        vprogramScratch->elements[3 + k] = RB_VS_ELEMENT(3, 0, (k < sets ? 24 + k * 16 : 0));
+    RtlCopyMemory(vprogramScratch->text, text, sizeof(text));
+    if (miniport(c->display, IOCTL_RB2K_D3D8_VPROGRAM, vprogramScratch,
+                 FIELD_OFFSET(RB2K_D3D8_VPROGRAM, text) + sizeof(text), &id, sizeof(id), &written) ||
+        written != sizeof(id)) return 0;
+    c->tlPrograms[sets] = id;
+    return id;
+}
+
+/* Only the referenced positions are read. The small lookup is per draw and
+ * shared under the registry semaphore. A collision just emits a vertex again. */
+enum { TlCacheSlots = 512, TlScratchLimit = 2 << 20 };
+static struct { ULONG draw, source, slot; } tlCache[TlCacheSlots];
+static ULONG tlDraw;
+
+static BOOL stream_tl(D7_CONTEXT *c, const PRIMS *p, const BYTE *base, const DD_SLOT *target,
+                      const TL_SOURCE *src, HRESULT *hr)
+{
+    RB2K_D3D8_DRAW *draw = &c->draw8;
+    RB2K_D8_BUFFER_DRAW bd;
+    ULONG sets = draw->coordSets, words = 6 + 4 * sets, input, size, k, i, n = 0, program, vertexAt, indexAt = 0;
+    BOOL indexed = p->indices || p->indices32;
+    WORD *indices;
+    if (p->primitives > 0xffff) return FALSE;
+    input = p->kind == List ? 3 * p->primitives : p->primitives + 2;
+    if (input > 0xffff) return FALSE;
+    size = input * (words * sizeof(ULONG) + (indexed ? sizeof(WORD) : 0));
+    if (size > TlScratchLimit) return FALSE;
+    if (size > c->tlScratchBytes) {
+        ULONG room = (size + 4095) & ~4095UL;
+        ULONG *mem = EngAllocMem(0, room, 'vTbR');
+        if (!mem) return FALSE;
+        if (c->tlScratch) EngFreeMem(c->tlScratch);
+        c->tlScratch = mem;
+        c->tlScratchBytes = room;
+    }
+    indices = (WORD *)(c->tlScratch + input * words);
+    if (++tlDraw == 0) { RtlZeroMemory(tlCache, sizeof(tlCache)); ++tlDraw; }
+    for (i = 0; i < input; ++i) {
+        ULONG key = p->indices ? p->indices[i] : p->indices32 ? p->indices32[i] : i;
+        ULONG slot = key % TlCacheSlots, *out;
+        const BYTE *v;
+        if (indexed) {
+            if (tlCache[slot].draw == tlDraw && tlCache[slot].source == key) {
+                indices[i] = (WORD)tlCache[slot].slot;
+                continue;
+            }
+            tlCache[slot].draw = tlDraw;
+            tlCache[slot].source = key;
+            tlCache[slot].slot = n;
+            indices[i] = (WORD)n;
+        }
+        v = base + key * p->streamStride;
+        out = c->tlScratch + n++ * words;
+        RtlCopyMemory(out, v, 16);
+        if (bad_position((const RB2K_D3D7_VERTEX *)out)) return FALSE;
+        out[4] = src->diffuse ? *(const ULONG *)(v + src->diffuse) : 0xffffffff;
+        out[5] = src->specular ? *(const ULONG *)(v + src->specular) : 0;
+        if (src->fog) out[5] = fog_alpha(out[5], *(const ULONG *)(v + src->fog));
+        for (k = 0; k < sets; ++k) {
+            ULONG *tc = out + 6 + k * 4, used = src->coordSizes[k], j;
+            for (j = 0; j < used; ++j) tc[j] = *(const ULONG *)(v + src->coordOffsets[k] + j * 4);
+            for (; j < 4; ++j)
+                tc[j] = (src->fixed && (c->stages[k].transform & 255) ? j == used : j == 3) ? 0x3f800000 : 0;
+        }
+    }
+    /* If every lookup missed, the vertices already follow the original topology. */
+    indexed = n != input;
+    program = tl_program(c, sets);
+    size = n * words * sizeof(ULONG);
+    if (!program || !arena_room(c, RB2K_D8_BUFFER_VERTEX, size + 3) ||
+        (indexed && !arena_room(c, RB2K_D8_BUFFER_INDEX, input * sizeof(WORD) + 1))) return FALSE;
+    vertexAt = arena_copy(c, draw->target, RB2K_D8_BUFFER_VERTEX, (const BYTE *)c->tlScratch, size, 4);
+    if (indexed) indexAt = arena_copy(c, draw->target, RB2K_D8_BUFFER_INDEX, (const BYTE *)indices, input * sizeof(WORD), 2);
+    if (vertexAt == ~0UL || indexAt == ~0UL) { *hr = DDERR_GENERIC; return TRUE; }
+    RtlZeroMemory(&bd, sizeof(bd));
+    bd.mode = p->kind == Strip ? RbTriangleStrip : p->kind == Fan ? RbTriangleFan : RbTriangleList;
+    bd.count = input;
+    bd.streams = 1;
+    bd.stream[0].buffer = c->arenas[RB2K_D8_BUFFER_VERTEX].host;
+    bd.stream[0].stride = words * sizeof(ULONG);
+    bd.stream[0].offset = vertexAt;
+    if (indexed) {
+        bd.indexBuffer = c->arenas[RB2K_D8_BUFFER_INDEX].host;
+        bd.indexOffset = indexAt;
+        bd.indexSize = sizeof(WORD);
+        bd.maxIndex = n - 1;
+    }
+    draw->transform = 3;
+    draw->vertexProgram = program;
+    draw->viewport[2] = target->width;
+    draw->viewport[3] = target->height;
+    draw->viewport[5] = 0x3f800000;
+    draw->count = input;
+    RtlCopyMemory(draw->vertices, &bd, sizeof(bd));
+    ++c->display->d7draw.hostDraws;
+    ++c->display->d7draw.psDraws;
+#if RB2K_DEVCHECKS
+    ++batchStats.gpuDraws;
+    batchStats.inputVertices += input;
+    batchStats.packedVertices += n;
+#endif
+    *hr = queue_record(c, draw, FIELD_OFFSET(RB2K_D3D8_DRAW, vertices) + sizeof(bd), RB2K_D8_RECORD, p->primitives);
+    return TRUE;
 }
 
 /* bytes from byte from of a rewritten buffer into the context's stream arena, at a multiple of
@@ -6540,7 +6699,7 @@ ULONG rb_d7_skips(DISPLAY *d, ULONG bytes, PVOID out)
 ULONG rb_d7_drawstats(DISPLAY *d, ULONG bytes, PVOID out)
 {
 #if RB2K_DEVCHECKS
-    if (registry && bytes == sizeof(batchStats)) {
+    if (registry && (bytes == sizeof(batchStats) || bytes == FIELD_OFFSET(RB2K_D7_BATCHSTATS, gpuDraws))) {
         EngAcquireSemaphore(registry);
         RtlCopyMemory(out, &batchStats, bytes);
         EngReleaseSemaphore(registry);

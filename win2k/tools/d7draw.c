@@ -190,14 +190,16 @@ static int report(void)
                    w.created, w.tracked, w.locks, w.unlocks, w.blits, w.cleanChunks);
     }
     {
-        RB2K_D7_BATCHSTATS b;
-        if (ExtEscape(dc, RB2K_D3D7_DRAW_ESCAPE, 0, NULL, sizeof(b), (LPSTR)&b) > 0) {
+        RB2K_D7_BATCHSTATS b = { 0 };
+        BOOL hasGpu = ExtEscape(dc, RB2K_D3D7_DRAW_ESCAPE, 0, NULL, sizeof(b), (LPSTR)&b) > 0;
+        if (hasGpu || ExtEscape(dc, RB2K_D3D7_DRAW_ESCAPE, 0, NULL, FIELD_OFFSET(RB2K_D7_BATCHSTATS, gpuDraws), (LPSTR)&b) > 0) {
             printf("D7BATCH full=%lu target=%lu request=%lu dp2_end=%lu bytes=%I64u fixed=%lu shader=%lu buffered=%lu uploads=%lu\n",
                    b.flush[RbBatchFull], b.flush[RbBatchTarget], b.flush[RbBatchRequest], b.flush[RbBatchReturn],
                    b.bytes, b.records7, b.records8, b.buffered, b.uploads);
             printf("D8TL draws=%lu index16=%lu index32=%lu user_stream=%lu gathered=%lu sparse=%lu range=%I64u emitted=%I64u\n",
                    b.tlDraws, b.indexed16, b.indexed32, b.userDraws, b.gatheredDraws, b.sparseDraws,
                    b.rangeVertices, b.emittedVertices);
+            if (hasGpu) printf("D8TLGPU draws=%I64u input=%I64u packed=%I64u\n", b.gpuDraws, b.inputVertices, b.packedVertices);
         }
     }
     {
