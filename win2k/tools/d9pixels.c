@@ -1995,6 +1995,59 @@ static void four_corners(VSVERTEX *v, float x0, float y0, float x1, float y1, DW
     for (i = 0; i < 4; ++i) { v[i].x = xs[i]; v[i].y = ys[i]; v[i].z = 0.5f; v[i].color = color; }
 }
 
+/* A transformed strip with a nonzero base and start index. The repeated first
+ * corner is degenerate. Most entries between the four live vertices are unused. */
+static void sparse_tl_strip(int only)
+{
+    static const char name[] = "sparse_tl_strip";
+    static const DWORD ps[] = { 0xffff0200, P2DCL_V(0), P2I(OMov, 2), P2D(8, 0, 15), P2SRC(RV, 0), PSEND };
+    static const WORD indices[] = { 65535, 11, 11, 37, 82, 132, 65535 };
+    static const SAMPLE samples[] = { { 36, 36, 0x30cc80 }, { 92, 92, 0x30cc80 },
+                                      { 42, 85, 0x30cc80 }, { 12, 64, CLEAR_COLOR } };
+    enum { Base = 3 };
+    TLVERTEX vertices[136] = { 0 };
+    IDirect3DVertexBuffer9 *vb;
+    IDirect3DIndexBuffer9 *ib = NULL;
+    IDirect3DPixelShader9 *shader = NULL;
+    WORD *data;
+    HRESULT hr;
+    int i;
+    if (only && only != 128) return;
+    for (i = 0; i < 4; ++i) {
+        TLVERTEX *v = &vertices[Base + indices[2 + i]];
+        v->x = i & 1 ? 96.0f : 32.0f;
+        v->y = i & 2 ? 96.0f : 32.0f;
+        v->z = 0.5f; v->rhw = 1.0f; v->diffuse = 0xff30cc80;
+    }
+    vb = vertex_buffer(vertices, sizeof(vertices), TLFVF);
+    if (!vb) { fail_hr(name, "vertex buffer", E_FAIL); return; }
+    hr = IDirect3DDevice9_CreateIndexBuffer(device, sizeof(indices), D3DUSAGE_WRITEONLY, D3DFMT_INDEX16,
+                                             D3DPOOL_DEFAULT, &ib, NULL);
+    if (SUCCEEDED(hr)) hr = IDirect3DIndexBuffer9_Lock(ib, 0, 0, (void **)&data, 0);
+    if (SUCCEEDED(hr)) {
+        memcpy(data, indices, sizeof(indices));
+        hr = IDirect3DIndexBuffer9_Unlock(ib);
+    }
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_CreatePixelShader(device, ps, &shader);
+    if (FAILED(hr)) fail_hr(name, "setup", hr);
+    else if (begin(name)) {
+        IDirect3DDevice9_SetVertexShader(device, NULL);
+        IDirect3DDevice9_SetFVF(device, TLFVF);
+        IDirect3DDevice9_SetPixelShader(device, shader);
+        IDirect3DDevice9_SetStreamSource(device, 0, vb, 0, sizeof(vertices[0]));
+        IDirect3DDevice9_SetIndices(device, ib);
+        hr = IDirect3DDevice9_DrawIndexedPrimitive(device, D3DPT_TRIANGLESTRIP, Base, 11, 122, 1, 3);
+        if (FAILED(hr)) { fail_hr(name, "draw", hr); IDirect3DDevice9_EndScene(device); }
+        else check(name, samples, sizeof(samples) / sizeof(samples[0]));
+        IDirect3DDevice9_SetIndices(device, NULL);
+        IDirect3DDevice9_SetStreamSource(device, 0, NULL, 0, 0);
+        IDirect3DDevice9_SetPixelShader(device, NULL);
+    }
+    if (shader) IDirect3DPixelShader9_Release(shader);
+    if (ib) IDirect3DIndexBuffer9_Release(ib);
+    IDirect3DVertexBuffer9_Release(vb);
+}
+
 static void buffer_cases(int only, BOOL streamOffset)
 {
     static const D3DVERTEXELEMENT9 colored[] = {
@@ -4076,6 +4129,7 @@ int main(int argc, char **argv)
     managed_update_dxt_case(only);
     lines_points_case(only);
     index32_case(only, caps.MaxVertexIndex > 0xffff);
+    if (caps.PixelShaderVersion >= D3DPS_VERSION(2, 0)) sparse_tl_strip(only);
     printf("D9PIX max_point_size=%d\n", (int)caps.MaxPointSize);
     point_case(only);
     program_point_case(only, caps.VertexShaderVersion >= D3DVS_VERSION(1, 1));

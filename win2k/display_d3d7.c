@@ -2010,6 +2010,60 @@ static void point_state(const D7_CONTEXT *c, ULONG per, ULONG *size, ULONG *flag
 /* Vertices per primitive: three for triangles, two for lines, one for points. */
 static ULONG prim_per(const PRIMS *p) { return p->kind == Points ? 1 : p->kind == LineList || p->kind == LineStrip ? 2 : 3; }
 
+static void packed_bounds(const WORD *indices, const ULONG *wide, ULONG count, ULONG *low, ULONG *high)
+{
+    ULONG i, lo = ~0UL, hi = 0;
+    if (indices) {
+        for (i = 0; i < count; ++i) {
+            ULONG v = indices[i];
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+        }
+    } else {
+        for (i = 0; i < count; ++i) {
+            ULONG v = wide[i];
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+        }
+    }
+    *low = lo;
+    *high = hi;
+}
+
+/* The span to validate before drawing. Strip winding, shared fan vertices and
+ * the flat shading source affect emission, but all use entries in this span. */
+static void prim_bounds(const PRIMS *p, ULONG *low, ULONG *high)
+{
+    ULONGLONG count = p->primitives;
+    if (p->gathered) {
+        *low = 0;
+        *high = p->streamBytes / p->streamStride - 1;
+        return;
+    }
+    switch (p->kind) {
+    case Strip: case Fan: count += 2; break;
+    case LineStrip: ++count; break;
+    default: count *= prim_per(p); break;
+    }
+    if (!p->indices && !p->indices32) {
+        *low = 0;
+        *high = count - 1 > 0xffffffffULL ? ~0UL : (ULONG)(count - 1);
+    } else if (p->indexStride == 4) {
+        ULONG t, i, lo = ~0UL, hi = 0;
+        for (t = 0; t < p->primitives; ++t)
+            for (i = 0; i < 3; ++i) {   /* the fourth WORD is edge flags */
+                ULONG v = p->indices[4 * t + i];
+                if (v < lo) lo = v;
+                if (v > hi) hi = v;
+            }
+        *low = lo;
+        *high = hi;
+    } else {
+        /* The command or index-buffer snapshot already bounds count. */
+        packed_bounds(p->indices, p->indices32, (ULONG)count, low, high);
+    }
+}
+
 static ULONG prim_vertex(const PRIMS *p, ULONG t, ULONG corner, ULONG *flat)
 {
     ULONG n;
@@ -2291,7 +2345,7 @@ static HRESULT triangles(D7_CONTEXT *c, LPD3DNTHAL_DRAWPRIMITIVES2DATA a, ULONG 
     D7_TEXTURE *tex = NULL, *tex1 = NULL;
     ULONG fvf = p->stream ? p->fvf : a->dwVertexType, offset = 16, diffuse = 0, specular = 0, coord = 0, coordFloats = 0, normal = 0;
     ULONG coord1 = 0, coord1Floats = 0, fogAt = 0;
-    ULONG sets, i, t, low = 0xffffffff, high = 0, address = 0, count = 0, flatSource = 0;
+    ULONG sets, i, t, low, high, address = 0, count = 0;
     ULONG limit = 0xffffffff;              /* highest index inside the runtime's window */
     ULONG position;
     BOOL texture, needTexture, needTexture1 = FALSE, objectSpace;
@@ -2438,13 +2492,7 @@ static HRESULT triangles(D7_CONTEXT *c, LPD3DNTHAL_DRAWPRIMITIVES2DATA a, ULONG 
     }
 
     /* Check the whole vertex window before the first host draw. */
-    for (t = 0; t < p->primitives; ++t) {
-        for (i = 0; i < per; ++i) {
-            ULONG v = prim_vertex(p, t, i, &flatSource);
-            if (v < low) low = v;
-            if (v > high) high = v;
-        }
-    }
+    prim_bounds(p, &low, &high);
     record_state(c, draw, fvf, tex ? tex->format : 0, p->primitives);
     if (!p->inline_ && !p->stream) {
         if (p->first < c->minStart) c->minStart = p->first;
@@ -3086,7 +3134,7 @@ static HRESULT shader_triangles(D7_CONTEXT *c, const PRIMS *p)
     ULONG used = 0, words, psize = 0, carrier = 0, rawSize = 0, fogAt = 0;
     BOOL sized = FALSE;
     ULONG coordOffset[RB2K_D8_STAGES], coordFloats[RB2K_D8_STAGES];
-    ULONG low = 0xffffffff, high = 0, count = 0, flatSource = 0;
+    ULONG low, high, count = 0;
     BOOL objectSpace;
     const BYTE *base;
     LONGLONG lo, hi;
@@ -3201,12 +3249,7 @@ static HRESULT shader_triangles(D7_CONTEXT *c, const PRIMS *p)
             RtlCopyMemory(draw->lights, lit->lights, sizeof(draw->lights));
         }
     }
-    for (t = 0; t < p->primitives; ++t)
-        for (i = 0; i < per; ++i) {
-            ULONG v = prim_vertex(p, t, i, &flatSource);
-            if (v < low) low = v;
-            if (v > high) high = v;
-        }
+    prim_bounds(p, &low, &high);
     lo = p->streamFirst + (LONGLONG)low * stride;
     hi = p->streamFirst + (LONGLONG)high * stride + offset;
     if (lo < 0 || hi > p->streamBytes) {
@@ -3299,7 +3342,7 @@ static HRESULT program_triangles(D7_CONTEXT *c, const PRIMS *p)
     D8_SHADER *sh = find_shader(c, c->pixelShader), stages;
     DD_SLOT *s, *z;
     ULONG program = 0, vprogram = 0, fog = 0, flags = 0, stride = p->streamStride, words, i, t, count = 0;
-    ULONG low = 0xffffffff, high = 0, flat, n, total = 0, mask = vs ? vs->streams : 1;
+    ULONG low, high, flat, n, total = 0, mask = vs ? vs->streams : 1;
     ULONG *out;
     /* Each stream the declaration reads: its data from vertex zero on, its
      * size from there, stride, and the word of the record it starts at. */
@@ -3399,12 +3442,7 @@ static HRESULT program_triangles(D7_CONTEXT *c, const PRIMS *p)
     draw->viewport[5] = c->zRange[1];
     RtlCopyMemory(draw->vertices, c->vsConst, vs->constants * 16);
     out = draw->vertices + 4 * vs->constants;
-    for (t = 0; t < p->primitives; ++t)
-        for (i = 0; i < per; ++i) {
-            ULONG v = prim_vertex(p, t, i, &flat);
-            if (v < low) low = v;
-            if (v > high) high = v;
-        }
+    prim_bounds(p, &low, &high);
     for (n = 0; n < RB_VS_STREAMS; ++n) {
         if (!(mask & (1UL << n))) continue;
         lo = (LONGLONG)low * strides[n] + (n ? 0 : p->streamFirst);
@@ -4144,7 +4182,7 @@ static ULONG stream_put(D7_CONTEXT *c, ULONG target, ULONG kind, D8_BUFFER *b, U
 static BOOL index_range(D7_CONTEXT *c, D8_BUFFER *b, ULONG at, ULONG count, ULONG width, BOOL fresh, BOOL keep,
                         ULONG *low, ULONG *high)
 {
-    ULONG lo = 0xffffffff, hi = 0, i;
+    ULONG lo, hi;
     if (keep && !fresh && b->scanCount == count && b->scanAt == at && b->scanWidth == width) {
         *low = b->scanLow;
         *high = b->scanHigh;
@@ -4155,13 +4193,7 @@ static BOOL index_range(D7_CONTEXT *c, D8_BUFFER *b, ULONG at, ULONG count, ULON
     __try {
         const BYTE *from = (const BYTE *)b->global->fpVidMem + at;
         EngProbeForRead((PVOID)from, count * width, 1);
-        if (width == 2) {
-            const WORD *x = (const WORD *)from;
-            for (i = 0; i < count; ++i) { if (x[i] < lo) lo = x[i]; if (x[i] > hi) hi = x[i]; }
-        } else {
-            const ULONG *x = (const ULONG *)from;
-            for (i = 0; i < count; ++i) { if (x[i] < lo) lo = x[i]; if (x[i] > hi) hi = x[i]; }
-        }
+        packed_bounds(width == 2 ? (const WORD *)from : NULL, (const ULONG *)from, count, &lo, &hi);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return FALSE;
     }
@@ -4585,12 +4617,7 @@ static HRESULT stream_draw(D7_CONTEXT *c, LPD3DNTHAL_DRAWPRIMITIVES2DATA a, ULON
         BYTE *vertices;
         HRESULT hr;
         if (indexed) {      /* the vertices the indices name, and the indices counted from the first of them */
-            lo = 0xffffffff; hi = 0;
-            for (k = 0; k < indices; ++k) {
-                ULONG v = width == 4 ? ((const ULONG *)indexScratch)[k] : ((const WORD *)indexScratch)[k];
-                if (v < lo) lo = v;
-                if (v > hi) hi = v;
-            }
+            packed_bounds(prims.indices, prims.indices32, indices, &lo, &hi);
             for (k = 0; k < indices; ++k)
                 if (width == 4) ((ULONG *)indexScratch)[k] -= lo;
                 else ((WORD *)indexScratch)[k] = (WORD)(((WORD *)indexScratch)[k] - lo);
