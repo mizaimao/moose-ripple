@@ -354,6 +354,7 @@ DWORD WINAPI RippleSkips(DWORD *out, DWORD count)
 #define GL_FRAGMENT_PROGRAM_ARB         0x8804
 #define GL_PROGRAM_FORMAT_ASCII_ARB     0x8875
 #define GL_PROGRAM_ERROR_STRING_ARB     0x8874
+#define GL_MAX_PROGRAM_ENV_PARAMETERS_ARB 0x88B5
 #define GL_MAX_TEXTURE_IMAGE_UNITS_ARB  0x8872
 #define GL_POLYGON_OFFSET_FILL          0x8037
 #define GL_FUNC_ADD                     0x8006
@@ -517,6 +518,9 @@ typedef struct {
     /* depth bias and blend operations (optional, apply_depth_bias and apply_blend_op) */
     void (APIENTRY *PolygonOffset)(GLfloat, GLfloat);
     void (APIENTRY *BlendEquation)(GLenum);
+    void (APIENTRY *DrawRangeElements)(GLenum, GLuint, GLuint, GLsizei, GLenum, const GLvoid *);
+    void (APIENTRY *GetProgramivARB)(GLenum, GLenum, GLint *);
+    void (APIENTRY *ProgramEnvParameters4fvEXT)(GLenum, GLuint, GLsizei, const GLfloat *);
 } GLF;
 
 #define GL_CORE_COUNT 53            /* entries up to DrvGetProcAddress */
@@ -551,6 +555,8 @@ static const char *const gl_names[] = {
     "glClipPlane",
     "glGetIntegerv",
     "glPolygonOffset", "glBlendEquation",
+    "glDrawRangeElements",
+    "glGetProgramivARB", "glProgramEnvParameters4fvEXT",
 };
 #define GL_ALL_COUNT (sizeof gl_names / sizeof gl_names[0])
 typedef char c_gl_names[sizeof(GLF) == GL_ALL_COUNT * sizeof(PROC) ? 1 : -1];
@@ -1630,6 +1636,7 @@ typedef struct {
     int vsc_dirty;
     DWORD vsc_lo, vsc_hi;               /* the constants the program set since the last load */
     DWORD vs_limit;                     /* how many it has: 96 (Direct3D 8) or 256 (9) */
+    int vs_bulk;                        /* Mesa accepts that many constants in one call */
     int env_owner;
     DWORD vs_loaded;                    /* the shader whose def constants program.env holds */
     DWORD attribs_on;                   /* generic attribute arrays enabled (bits) */
@@ -3832,11 +3839,20 @@ static int fogged_specular(RCTX *c, const VERTICES *v)
            v->specular >= 0;
 }
 
-/* Positions as OpenGL wants them for perspective-correct interpolation: x, y, z times w, and
-   w, from the screen coordinates and 1/w. With fog, the fog unit's texture coordinates follow
-   (the fog factor f, between the ramp's two texel centres: 0.25 + f / 2), and with specular
-   too its red, green and blue times f, as floats (fogged_specular). */
-static float *convert(RCTX *c, const VERTICES *v, DWORD first, DWORD count)
+/* Screen coordinates and 1/w become x*w, y*w, z*w and w for perspective interpolation. */
+static __forceinline void convert_position(float *p, const float *f)
+{
+    float w = f[3] > 0.0f ? 1.0f / f[3] : 1.0f;
+    p[0] = f[0] * w;
+    p[1] = f[1] * w;
+    p[2] = f[2] * w;
+    p[3] = w;
+}
+
+/* With fog, positions are followed by texture coordinates (0.25 + fog factor / 2).
+   With specular too, its red, green and blue times the fog factor follow as floats. */
+static float *convert(RCTX *c, const VERTICES *v, DWORD first, DWORD count,
+                      const WORD *idx, DWORD nidx)
 {
     int spec = fogged_specular(c, v);
     DWORD i, need = count * (spec ? 8 : 5);
@@ -3854,14 +3870,18 @@ static float *convert(RCTX *c, const VERTICES *v, DWORD first, DWORD count)
     }
     p = c->pos;
     b = v->base + first * v->stride;
-    for (i = 0; i < count; i++, p += 4, b += v->stride) {
-        float *f = (float *)b;
-        float w = f[3] > 0.0f ? 1.0f / f[3] : 1.0f;
-        p[0] = f[0] * w;
-        p[1] = f[1] * w;
-        p[2] = f[2] * w;
-        p[3] = w;
+    /* A sparse client list can reference a few dozen positions in a range of thousands.
+       Keep their original slots so the other vertex arrays use the same indices. */
+    if (nidx && count / 2 > nidx && idx && !v->ibo && !v->itype &&
+        !c->rs[D3DRENDERSTATE_FOGENABLE]) {
+        for (i = 0; i < nidx; i++) {
+            DWORD j = idx[i];
+            convert_position(p + j * 4, (const float *)(b + j * v->stride));
+        }
+        return c->pos;
     }
+    for (i = 0; i < count; i++, p += 4, b += v->stride)
+        convert_position(p, (const float *)b);
     if (c->rs[D3DRENDERSTATE_FOGENABLE]) {
         float *fog = c->pos + count * 4;     /* after the positions */
         float *s = fog + count;              /* then the specular colours */
@@ -5025,8 +5045,11 @@ static int vs_begin(RCTX *c)
         hi = c->vsc_hi < c->vs_limit ? c->vsc_hi : c->vs_limit;
     }
     if (lo < hi) {
-        for (i = lo; i < hi; i++)
-            gl->ProgramEnvParameter4fvARB(GL_VERTEX_PROGRAM_ARB, i, c->vsc[i]);
+        if (c->vs_bulk)
+            gl->ProgramEnvParameters4fvEXT(GL_VERTEX_PROGRAM_ARB, lo, hi - lo, c->vsc[lo]);
+        else
+            for (i = lo; i < hi; i++)
+                gl->ProgramEnvParameter4fvARB(GL_VERTEX_PROGRAM_ARB, i, c->vsc[i]);
         for (i = 0; i < s->info.defs; i++)
             if (s->info.def[i].reg >= lo && s->info.def[i].reg < hi)
                 gl->ProgramEnvParameter4fvARB(GL_VERTEX_PROGRAM_ARB, s->info.def[i].reg, s->info.def[i].v);
@@ -5328,6 +5351,20 @@ static void sized_points(RCTX *c, const VERTICES *v, DWORD first, DWORD count)
 }
 
 
+/* Client indices have already been measured and rebased. Pass their range to Mesa
+   so it can upload the vertex arrays without scanning the same indices again. */
+static void draw_elements(RCTX *c, const VERTICES *v, GLenum mode, const WORD *idx,
+                          DWORD count, DWORD span)
+{
+    GLF *gl = gl_of(c);
+    GLenum type = v->itype ? v->itype : GL_UNSIGNED_SHORT;
+    bind_buffer(c, GL_ELEMENT_ARRAY_BUFFER_ARB, v->ibo);
+    if (span && gl->DrawRangeElements)
+        gl->DrawRangeElements(mode, 0, span - 1, count, type, idx);
+    else
+        gl->DrawElements(mode, count, type, idx);
+}
+
 /* Draw vertices first..first+count (all of them converted), or count indices into them. */
 static void draw(RCTX *c, const VERTICES *v, GLenum mode, DWORD first, DWORD count,
                  const WORD *idx, DWORD nidx, DWORD span)
@@ -5401,10 +5438,8 @@ static void draw(RCTX *c, const VERTICES *v, GLenum mode, DWORD first, DWORD cou
         clip_state(c, 2);
         if (!nidx)
             gl->DrawArrays(mode, 0, count);
-        else {
-            bind_buffer(c, GL_ELEMENT_ARRAY_BUFFER_ARB, v->ibo);
-            gl->DrawElements(mode, nidx, v->itype ? v->itype : GL_UNSIGNED_SHORT, idx);
-        }
+        else
+            draw_elements(c, v, mode, idx, nidx, span);
         c->dirty = 1;
         return;
     }
@@ -5427,10 +5462,8 @@ static void draw(RCTX *c, const VERTICES *v, GLenum mode, DWORD first, DWORD cou
         tnl_arrays(c, v, first);
         if (!nidx)
             gl->DrawArrays(mode, 0, count);
-        else {
-            bind_buffer(c, GL_ELEMENT_ARRAY_BUFFER_ARB, v->ibo);
-            gl->DrawElements(mode, nidx, v->itype ? v->itype : GL_UNSIGNED_SHORT, idx);
-        }
+        else
+            draw_elements(c, v, mode, idx, nidx, span);
         c->dirty = 1;
         return;
     }
@@ -5438,7 +5471,7 @@ static void draw(RCTX *c, const VERTICES *v, GLenum mode, DWORD first, DWORD cou
     if (mode == GL_POINTS)
         point_state(c, 0);
     clip_state(c, 0);
-    if (!convert(c, v, first, n))
+    if (!convert(c, v, first, n, idx, nidx))
         return;
     arrays(c, v, first, n);
     if (mode == GL_POINTS)
@@ -5448,45 +5481,57 @@ static void draw(RCTX *c, const VERTICES *v, GLenum mode, DWORD first, DWORD cou
             sized_points(c, v, first, count);
         else
             gl->DrawArrays(mode, 0, count);
-    } else {
-        bind_buffer(c, GL_ELEMENT_ARRAY_BUFFER_ARB, v->ibo);
-        gl->DrawElements(mode, nidx, v->itype ? v->itype : GL_UNSIGNED_SHORT, idx);
-    }
+    } else
+        draw_elements(c, v, mode, idx, nidx, span);
     if (mode == GL_POINTS)
         point_ortho(c, 0);
     c->dirty = 1;
 }
 
-/* Indices of a command, made relative to their smallest one, in the context's index buffer
-   (grown as needed: one command may hold any number of them); the span they cover. NULL
-   without memory. */
-static WORD *index_list(RCTX *c, const WORD *src, DWORD n, DWORD step, DWORD keep,
-                        DWORD *lo, DWORD *span)
+/* Scratch space only for indices that need repacking or rebasing. */
+static WORD *index_space(RCTX *c, DWORD words)
 {
-    DWORD i, j, k = 0, mn = 0xFFFF, mx = 0;
+    if (!c->ibuf || words > c->nibuf) {
+        if (words > 0x7FFFFFFFUL - 1024)
+            return NULL;
+        release(c->ibuf);
+        c->nibuf = words + 1024;
+        c->ibuf = (WORD *)alloc(c->nibuf * sizeof(WORD));
+        if (!c->ibuf)
+            c->nibuf = 0;
+    }
+    return c->ibuf;
+}
+
+static const WORD *index_list(RCTX *c, const WORD *src, DWORD n, DWORD step, DWORD keep,
+                              DWORD *lo, DWORD *span)
+{
+    DWORD i, j, words = n * keep, mn = 0xffff, mx = 0;
     WORD *buf;
 
-    if (!c->ibuf || n * keep > c->nibuf) {
-        release(c->ibuf);
-        c->nibuf = n * keep + 1024;
-        c->ibuf = (WORD *)alloc(c->nibuf * sizeof(WORD));
-        if (!c->ibuf) {
-            c->nibuf = 0;
+    if (step != keep) {                 /* old triangle lists include a flags word per triangle */
+        buf = index_space(c, words);
+        if (!buf)
             return NULL;
-        }
+        for (i = 0; i < n; i++)
+            for (j = 0; j < keep; j++)
+                buf[i * keep + j] = src[i * step + j];
+        src = buf;
     }
-    buf = c->ibuf;
-    for (i = 0; i < n; i++)
-        for (j = 0; j < keep; j++) {
-            WORD x = src[i * step + j];
-            if (x < mn) mn = x;
-            if (x > mx) mx = x;
-        }
-    for (i = 0; i < n; i++)
-        for (j = 0; j < keep; j++)
-            buf[k++] = (WORD)(src[i * step + j] - mn);
-    *lo = n ? mn : 0;
-    *span = n ? mx - mn + 1 : 0;
+    for (i = 0; i < words; i++) {
+        WORD x = src[i];
+        if (x < mn) mn = x;
+        if (x > mx) mx = x;
+    }
+    *lo = words ? mn : 0;
+    *span = words ? mx - mn + 1 : 0;
+    if (!*lo)
+        return src;
+    buf = index_space(c, words);
+    if (!buf)
+        return NULL;
+    for (i = 0; i < words; i++)
+        buf[i] = (WORD)(src[i] - mn);
     return buf;
 }
 
@@ -5497,15 +5542,8 @@ static void *index_list32(RCTX *c, const DWORD *src, DWORD n, DWORD *lo, DWORD *
 {
     DWORD i, mn = 0xFFFFFFFFUL, mx = 0;
 
-    if (!c->ibuf || n * 2 > c->nibuf) {
-        release(c->ibuf);
-        c->nibuf = n * 2 + 1024;
-        c->ibuf = (WORD *)alloc(c->nibuf * sizeof(WORD));
-        if (!c->ibuf) {
-            c->nibuf = 0;
-            return NULL;
-        }
-    }
+    if (n > 0x7FFFFFFFUL || !index_space(c, n * 2))
+        return NULL;
     for (i = 0; i < n; i++) {
         if (src[i] < mn) mn = src[i];
         if (src[i] > mx) mx = src[i];
@@ -5720,6 +5758,11 @@ static DWORD WINAPI ContextCreate(LPD3DHAL_CONTEXTCREATEDATA d)
     if (!gl_load_ext(p)) {
         context_free(c);
         return DDHAL_DRIVER_HANDLED;
+    }
+    if (c->dx8 && p->gl.ProgramEnvParameters4fvEXT && p->gl.GetProgramivARB) {
+        GLint limit = 0;
+        p->gl.GetProgramivARB(GL_VERTEX_PROGRAM_ARB, GL_MAX_PROGRAM_ENV_PARAMETERS_ARB, &limit);
+        c->vs_bulk = limit >= (GLint)c->vs_limit;
     }
     if (p->gl.ProvokingVertex)
         p->gl.ProvokingVertex(GL_FIRST_VERTEX_CONVENTION);  /* flat shading: Direct3D's vertex */
@@ -6747,7 +6790,7 @@ static void stream_draw(RCTX *c, LPD3DHAL_DRAWPRIMITIVES2DATA d, DWORD type, lon
     } else {
         DWORD size = 0;
         BYTE *ib = buffer_get(c->ddl, c->index_handle, &size);
-        WORD *idx;
+        const WORD *idx;
         DWORD isz = c->index_stride;    /* 16-bit indices, or 32-bit ones */
         int wide = 0;
         if (!ib || (isz != 2 && isz != 4)) {
@@ -7184,7 +7227,7 @@ static DWORD WINAPI DrawPrimitives2(LPD3DHAL_DRAWPRIMITIVES2DATA d)
         case D3DDP2OP_INDEXEDTRIANGLEFAN: {
             DWORD base = 0, lo, span, step, keep, count, size;
             GLenum mode;
-            WORD *src, *idx;
+            const WORD *src, *idx;
             switch (k->bCommand) {
             case D3DDP2OP_INDEXEDLINELIST:      mode = GL_LINES; step = 2; keep = 2; count = n; size = 4; break;
             case D3DDP2OP_INDEXEDTRIANGLELIST:  mode = GL_TRIANGLES; step = 4; keep = 3; count = n; size = 8; break;
