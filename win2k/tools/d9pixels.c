@@ -1983,7 +1983,7 @@ static void clip_cases(int only, BOOL offered, BOOL shaders)
     }
 }
 
-/* ---- vertex and index buffers through a vertex shader (84 to 89, 120 to 125) ----
+/* ---- vertex and index buffers through a vertex shader (84 to 89, 120 to 127) ----
  * What a driver that keeps the buffers on the GPU has to get right: a buffer rewritten between
  * two draws of one scene (each draw shows what the buffer held when it was drawn), vertices
  * appended without overwriting, indices rewritten, a base vertex (also a negative one) with a
@@ -2015,7 +2015,7 @@ static void buffer_cases(int only, BOOL streamOffset)
     WORD *x;
     DWORD cull = D3DCULL_CCW;
     HRESULT hr = IDirect3DDevice9_CreateVertexDeclaration(device, colored, &decl);
-    enum { RewriteVertices, AppendVertices, RewriteIndices, BaseVertex, StripFan, StreamOffset };
+    enum { RewriteVertices, AppendVertices, RewriteIndices, BaseVertex, StripFan, StreamOffset, ReusedPair };
     static const struct {
         int number, geometry;
         const char *name;
@@ -2033,7 +2033,9 @@ static void buffer_cases(int only, BOOL streamOffset)
         { 122, RewriteIndices, "static_ib_rewrite", FALSE, D3DPOOL_DEFAULT },
         { 123, RewriteVertices, "managed_vb_rewrite", FALSE, D3DPOOL_MANAGED },
         { 124, AppendVertices, "managed_vb_append", FALSE, D3DPOOL_MANAGED },
-        { 125, RewriteIndices, "managed_ib_rewrite", FALSE, D3DPOOL_MANAGED }
+        { 125, RewriteIndices, "managed_ib_rewrite", FALSE, D3DPOOL_MANAGED },
+        { 126, ReusedPair, "static_pair_reuse", FALSE, D3DPOOL_DEFAULT },
+        { 127, ReusedPair, "managed_pair_reuse", FALSE, D3DPOOL_MANAGED }
     };
     unsigned int i;
     int k;
@@ -2051,7 +2053,7 @@ static void buffer_cases(int only, BOOL streamOffset)
         if (geometry == StreamOffset && !streamOffset) { printf("D9PIX stream offsets not offered\n"); continue; }
         vb = NULL; ib = NULL;
         hr = IDirect3DDevice9_CreateVertexBuffer(device, sizeof(v), usage, 0, cases[i].pool, &vb, NULL);
-        if (SUCCEEDED(hr) && (geometry == RewriteIndices || geometry == BaseVertex))
+        if (SUCCEEDED(hr) && (geometry == RewriteIndices || geometry == BaseVertex || geometry == ReusedPair))
             hr = IDirect3DDevice9_CreateIndexBuffer(device, 12 * sizeof(WORD), usage, D3DFMT_INDEX16, cases[i].pool, &ib, NULL);
         if (FAILED(hr)) { fail_hr(name, "buffer", hr); goto next; }
         if (!begin(name)) goto next;
@@ -2083,20 +2085,39 @@ static void buffer_cases(int only, BOOL streamOffset)
             }
             break;
         case RewriteIndices:
+        case ReusedPair:
             /* Eight corners that stay; the six indices name the left quad, then the right one. */
             four_corners(v, -0.5f, 0.5f, 0, -0.5f, 0xffff0000, FALSE);
-            four_corners(v + 4, 0, 0.5f, 0.5f, -0.5f, 0xff00ff00, FALSE);
+            four_corners(v + 4, 0, 0.5f, 0.5f, -0.5f, geometry == ReusedPair ? 0xff0000ff : 0xff00ff00, FALSE);
             hr = IDirect3DVertexBuffer9_Lock(vb, 0, 0, (void **)&p, writeLock);
             if (FAILED(hr)) break;
             memcpy(p, v, 8 * sizeof(v[0]));
             IDirect3DVertexBuffer9_Unlock(vb);
             for (k = 0; k < 2 && SUCCEEDED(hr); ++k) {
                 int i;
+                if (k && geometry == ReusedPair) {
+                    /* A partial vertex write and a new index range. Stale vertices would
+                     * leave the right quad blue; stale indices would leave it clear. */
+                    hr = IDirect3DVertexBuffer9_Lock(vb, 4 * sizeof(*p), 4 * sizeof(*p), (void **)&p, 0);
+                    if (FAILED(hr)) break;
+                    four_corners(p, 0, 0.5f, 0.5f, -0.5f, 0xff00ff00, FALSE);
+                    IDirect3DVertexBuffer9_Unlock(vb);
+                }
                 hr = IDirect3DIndexBuffer9_Lock(ib, 0, 0, (void **)&x, writeLock);
                 if (FAILED(hr)) break;
                 for (i = 0; i < 6; ++i) x[i] = (WORD)(list[i] + 4 * k);
                 IDirect3DIndexBuffer9_Unlock(ib);
                 hr = IDirect3DDevice9_DrawIndexedPrimitive(device, D3DPT_TRIANGLELIST, 0, 4 * k, 4, 0, 2);
+                if (!k && geometry == ReusedPair) {
+                    /* Present separates command batches. Both GPU copies can be reused
+                     * for the left quad before the program changes either buffer. */
+                    for (i = 0; i < 2 && SUCCEEDED(hr); ++i) {
+                        hr = IDirect3DDevice9_EndScene(device);
+                        if (SUCCEEDED(hr)) hr = IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL);
+                        if (SUCCEEDED(hr)) hr = IDirect3DDevice9_BeginScene(device);
+                        if (SUCCEEDED(hr)) hr = IDirect3DDevice9_DrawIndexedPrimitive(device, D3DPT_TRIANGLELIST, 0, 0, 4, 0, 2);
+                    }
+                }
             }
             break;
         case BaseVertex:
