@@ -170,24 +170,26 @@ static void case_strip(void)
     IDirect3DVertexBuffer8_Release(vb);
 }
 
-/* Four corners after base unused vertices, drawn through 16-bit indices. */
-static void indexed(const char *name, UINT base, DWORD color)
+/* Four corners after base unused vertices. The sparse case leaves gaps between corners. */
+static void indexed(const char *name, UINT base, UINT step, DWORD color)
 {
     SAMPLE s[] = { { 64, 64, 0 }, { 36, 92, 0 }, { 120, 120, CLEAR_COLOR } };
-    TLVERTEX v[8];
-    static const WORD idx[6] = { 0, 1, 2, 2, 1, 3 };
+    TLVERTEX v[64] = {{0}};
+    WORD idx[6] = { 0, 1, 2, 2, 1, 3 };
     IDirect3DVertexBuffer8 *vb;
     IDirect3DIndexBuffer8 *ib = NULL;
     BYTE *p;
     HRESULT hr;
     UINT i;
     s[0].rgb = s[1].rgb = color;
-    for (i = 0; i < 8; ++i) {
-        UINT k = i >= base ? i - base : 0;
-        v[i].x = (k & 1) ? 96.0f : 32.0f; v[i].y = (k & 2) ? 96.0f : 32.0f;
-        v[i].z = 0.5f; v[i].rhw = 1.0f; v[i].diffuse = i >= base ? (0xff000000 | color) : 0xffffffff;
+    for (i = 0; i < 4; ++i) {
+        TLVERTEX *corner = &v[base + i * step];
+        corner->x = (i & 1) ? 96.0f : 32.0f; corner->y = (i & 2) ? 96.0f : 32.0f;
+        corner->z = 0.5f; corner->rhw = step == 1 ? 1.0f : 1.0f / (float)(i + 1);
+        corner->diffuse = 0xff000000 | color;
     }
-    vb = vertex_buffer(v, sizeof(v), TLFVF);
+    for (i = 0; i < 6; ++i) idx[i] = (WORD)(idx[i] * step);
+    vb = vertex_buffer(v, (base + 3 * step + 1) * sizeof(v[0]), TLFVF);
     if (!vb) { fail_hr(name, "create", E_FAIL); return; }
     hr = IDirect3DDevice8_CreateIndexBuffer(device, sizeof(idx), D3DUSAGE_WRITEONLY, D3DFMT_INDEX16,
                                             D3DPOOL_DEFAULT, &ib);
@@ -200,7 +202,7 @@ static void indexed(const char *name, UINT base, DWORD color)
         IDirect3DDevice8_SetVertexShader(device, TLFVF);
         IDirect3DDevice8_SetStreamSource(device, 0, vb, sizeof(v[0]));
         IDirect3DDevice8_SetIndices(device, ib, base);
-        hr = IDirect3DDevice8_DrawIndexedPrimitive(device, D3DPT_TRIANGLELIST, 0, 4, 0, 2);
+        hr = IDirect3DDevice8_DrawIndexedPrimitive(device, D3DPT_TRIANGLELIST, 0, 3 * step + 1, 0, 2);
         if (FAILED(hr)) { fail_hr(name, "draw", hr); IDirect3DDevice8_EndScene(device); }
         else check(name, s, 3);
     }
@@ -1802,8 +1804,9 @@ int main(int argc, char **argv)
         case_up();
         case_vb();
         case_strip();
-        indexed("indexed", 0, 0x00ffff);
-        indexed("base", 3, 0xff8000);
+        indexed("indexed", 0, 1, 0x00ffff);
+        indexed("base", 3, 1, 0xff8000);
+        indexed("sparse_tl", 3, 17, 0x4080ff);
         case_texture();
         case_transform();
         vs_case("vs11", 0xfffe0101, caps.VertexShaderVersion >= D3DVS_VERSION(1, 1) && (caps.DevCaps & D3DDEVCAPS_HWTRANSFORMANDLIGHT), FALSE);
