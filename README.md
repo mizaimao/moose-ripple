@@ -13,11 +13,17 @@ guests followed.
 It is still early, and it won't replace GPU passthrough: translating every call to the host
 leaves a gap to a real card. Shared as-is: I'm not able to answer issues or review pull requests.
 
-| moose-ripple | Software rendering |
+| QEMU VM with moose-ripple | Same QEMU VM, software rendering |
 |---|---|
-| ![Adding a widget to the Dashboard on moose-ripple: the water ripples](media/dashboard-widget-drop-ours.gif) | ![Adding a widget to the Dashboard with software rendering: no ripple](media/dashboard-widget-drop-software.gif) |
+| ![Adding a widget to the Dashboard in a QEMU VM with moose-ripple: the water ripples](media/dashboard-widget-drop-ours.gif) | ![Adding a widget to the Dashboard in the same QEMU VM with software rendering: no ripple](media/dashboard-widget-drop-software.gif) |
 
-*The ripple effect in Snow Leopard!*
+*Adding a Dashboard widget in Snow Leopard, in QEMU with KVM on a Proxmox VE host (Intel UHD 630):
+with moose-ripple the water ripples; with software rendering it doesn't.*
+
+![Adding the Calculator widget to the Dashboard in Snow Leopard, in a UTM window on a Mac: the water ripples](media/dashboard-ripple-utm.gif)
+
+*Snow Leopard in a UTM window on an Apple-silicon Mac, recorded from the Mac's screen: the ripple
+again, drawn by the Mac's GPU.*
 
 ## How it works
 

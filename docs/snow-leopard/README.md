@@ -26,7 +26,7 @@ inside the VM.
 
 *gl-gears drawing on the host GPU, under the translucent menu bar.*
 
-| moose-ripple | Software rendering |
+| QEMU VM with moose-ripple | Same QEMU VM, software rendering |
 |---|---|
 | ![Adding a widget to the Dashboard on moose-ripple: the water ripples](../../media/dashboard-widget-drop-ours.gif) | ![Adding a widget to the Dashboard with software rendering: no ripple](../../media/dashboard-widget-drop-software.gif) |
 
