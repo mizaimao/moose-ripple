@@ -11,6 +11,10 @@ paravirtual 3D path that hands OpenGL to the host. Snow Leopard sees a graphics 
 renders on the host GPU, and WindowServer composites the desktop on it. No period hardware, no
 GPU passthrough.
 
+The same idea now also accelerates Windows guests: Windows 95, 98 and Me, Windows 2000 and XP,
+and 64-bit Windows Vista and 7. Those drivers live on the `windows` branch; see
+[Windows guests](#windows-guests) below.
+
 Shared as-is: I'm not able to answer issues or review pull requests.
 
 ![Snow Leopard's Dashboard with widgets, composited on the host GPU by moose-ripple, in Proxmox's VNC console](media/dashboard-vnc.webp)
@@ -224,6 +228,42 @@ install before the first start:
   (use the new disk's volume name).
 
 Details: [docs/install.md](docs/install.md#before-the-first-boot-the-welcome-animation).
+
+## Windows guests
+
+The Windows drivers use the same virtual card, QEMU's `virtio-vga-gl` with virglrenderer on the
+host, and are developed and measured mainly on a Linux (Proxmox VE) host with KVM. Their code,
+guides and measurements are on the
+[`windows` branch](https://github.com/mizaimao/moose-ripple/tree/windows), and each has its own
+[releases](https://github.com/mizaimao/moose-ripple/releases). Measurements against a GeForce
+9600 GT of the period are in the
+[`windows` branch README](https://github.com/mizaimao/moose-ripple/blob/windows/README.md).
+
+### Windows 95, 98 and Me
+
+A display driver for Windows 95 OSR2.5, Windows 98 Second Edition and Windows Me, developed on
+Windows 98 SE: the desktop, DirectDraw, Direct3D 7, 8 and 9 (pixel shaders up to 2.0) and
+OpenGL, drawn by the host GPU. 3DMark 2000, 3DMark 2001 SE and 3DMark03 run to the end, and
+demos of the time such as Quake III Arena, Unreal Tournament and Half-Life: Uplink run.
+Releases are tagged `win9x-vX.Y.Z`; install guide:
+[docs/win9x/display-driver.md](https://github.com/mizaimao/moose-ripple/blob/windows/docs/win9x/display-driver.md).
+
+### Windows 2000 and XP
+
+A display driver for 32-bit Windows 2000 and Windows XP: the desktop, DirectDraw, Direct3D 7, 8
+and 9 (pixel shaders up to 2.0) and OpenGL, drawn by the host GPU. 3DMark 2001 SE, 3DMark03 and
+3DMark05 run to the end on XP, with every 3DMark03 test checked against Microsoft's reference
+rasterizer and a GeForce 9600 GT. Releases are tagged `win2k-vX.Y.Z`; install guide:
+[docs/win2k/install.md](https://github.com/mizaimao/moose-ripple/blob/windows/docs/win2k/install.md).
+
+### Windows Vista and 7
+
+A display driver for 64-bit Windows Vista SP2 and Windows 7: the desktop with Aero (glass,
+Flip 3D), Direct3D 9 with shaders up to model 3, Direct3D 10 on Windows 7 where the host offers
+desktop OpenGL, and OpenGL for 64-bit and 32-bit programs. 3DMark06 runs all its tests. The
+kernel driver is test-signed, so Windows has to run in test mode. Releases are tagged
+`vista7-vX.Y.Z`; install guide:
+[docs/windows/install.md](https://github.com/mizaimao/moose-ripple/blob/windows/docs/windows/install.md).
 
 ## Ideas for later
 
