@@ -45,6 +45,8 @@ struct rvd_upload_test { rvd_u32 ms, action; }; /* ms must be zero; output is a 
                                        and, with room for a second u32, the flags it knows */
 #define RVD_PRESENT_WINDOW      14  /* in: struct rvd_window, then its rectangles: copy on the host */
 #define RVD_GAMMA               15  /* out: struct rvd_gamma, the gamma ramp in force. No GPU needed */
+#define RVD_FENCE               16  /* in: struct rvd_fence_query; out: rvd_u32, 1 when the host has
+                                       finished the commands up to that fence */
 
 #define RVD_DESKTOP_FLIP        1   /* select the CPU page now; its display update may coalesce */
 #define RVD_DESKTOP_HEAP        2   /* the page lies in the RVD_HEAP block, offset bytes from its
@@ -52,6 +54,15 @@ struct rvd_upload_test { rvd_u32 ms, action; }; /* ms must be zero; output is a 
                                        the display leaves VGA for it if it had not yet */
 struct rvd_desktop {
     rvd_u32 offset, flags;
+};
+
+/* RVD_SUBMIT queues a renderer fence behind the commands and, given four bytes of output, returns
+   its number (never 0). The host writes a buffer's new contents without waiting for draws it
+   still has to do from that buffer, so the buffers a submission named stay busy until its fence
+   has come back: write to one earlier and those draws use the new bytes. RVD_FENCE asks, or with
+   wait set comes back only when it has (or the request timeout has passed). */
+struct rvd_fence_query {
+    rvd_u32 context, fence, wait;
 };
 
 struct rvd_present {

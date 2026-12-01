@@ -106,6 +106,7 @@ struct rvd_winsys {
    uint32_t held_cache, held_batch;    /* of it: waiting in the cache; named by unsent commands */
    uint32_t held_peak;
    uint32_t epoch;                     /* counts the submits (virgl_hw_res.epoch) */
+   uint32_t fence_done;                /* a renderer fence known to have come back (rvd_fence_passed) */
 
    /* The gamma ramp's lookup pass (copy_through_ramp): a context of its own, made when a ramp
     * is first in force. */
@@ -127,6 +128,7 @@ struct virgl_hw_res {
    uint32_t size;                      /* as requested */
    uint32_t held;                      /* bytes of guest memory behind it */
    uint32_t epoch;                     /* the winsys's when it was made or last left the cache */
+   uint32_t busy_fence;                /* the fence behind the last commands that named it; 0: none */
    uint32_t format;                    /* virgl_formats */
    uint32_t width, height;
    void *ptr;                          /* the buffer's memory */
@@ -298,13 +300,43 @@ static void rvd_hw_res_destroy(struct rvd_winsys *ws, struct virgl_hw_res *res)
    FREE(res);
 }
 
+/* The host writes a buffer's new contents without waiting for the draws it has still to do
+ * from it (virglrenderer maps it unsynchronized unless the upload comes through a staging
+ * buffer). So a resource is busy from the moment commands naming it are sent until the renderer
+ * fence the VxD queued behind them has come back, and Mesa asks here before it writes: a busy
+ * buffer whose contents may go is replaced by another one, anything else is waited for. The
+ * Windows 2000 driver hands out no fence numbers; nothing is busy there, as before. */
+static bool rvd_fence_passed(struct rvd_winsys *ws, uint32_t fence, bool wait)
+{
+   struct rvd_fence_query q = { ws->ctx, fence, wait };
+   uint32_t done = 0;
+
+   if ((int32_t)(ws->fence_done - fence) >= 0)
+      return true;
+   if (!rvd_call(ws, RVD_FENCE, &q, sizeof(q), &done, sizeof(done)))
+      return true;                      /* a device that cannot say: do not wait for ever */
+   if (!done)
+      return false;
+   ws->fence_done = fence;
+   return true;
+}
+
 static bool rvd_resource_is_busy(struct virgl_winsys *vws, struct virgl_hw_res *res)
 {
+   if (!res->busy_fence)
+      return false;
+   if (!rvd_fence_passed(rvd_winsys(vws), res->busy_fence, false))
+      return true;
+   res->busy_fence = 0;
    return false;
 }
 
 static void rvd_resource_wait(struct virgl_winsys *vws, struct virgl_hw_res *res)
 {
+   if (res->busy_fence) {
+      rvd_fence_passed(rvd_winsys(vws), res->busy_fence, true);
+      res->busy_fence = 0;
+   }
 }
 
 static void rvd_resource_reference(struct virgl_winsys *vws, struct virgl_hw_res **dres,
@@ -420,7 +452,7 @@ rvd_resource_create(struct virgl_winsys *vws, enum pipe_texture_target target,
          ws->held_cache -= res->held;
          res->epoch = ws->epoch;
          pipe_reference_init(&res->reference, 1);
-         return res;
+         return res;                    /* (never a busy one: rvd_cache_entry_is_busy) */
       }
    }
    return rvd_resource_create_new(ws, params);
@@ -527,9 +559,12 @@ static struct virgl_cmd_buf *rvd_cmd_buf_create(struct virgl_winsys *vws, uint32
    return &cbuf->base;
 }
 
-static void rvd_clear_res_list(struct rvd_cmd_buf *cbuf)
+/* fence: the one queued behind the commands that named these resources, 0 when none went. */
+static void rvd_clear_res_list(struct rvd_cmd_buf *cbuf, uint32_t fence)
 {
    for (unsigned i = 0; i < cbuf->cres; i++) {
+      if (fence)
+         cbuf->res[i]->busy_fence = fence;
       cbuf->ws->held_batch -= cbuf->res[i]->held;
       p_atomic_dec(&cbuf->res[i]->num_cs_references);
       rvd_resource_reference(&cbuf->ws->base, &cbuf->res[i], NULL);
@@ -544,7 +579,7 @@ static void rvd_cmd_buf_destroy(struct virgl_cmd_buf *_cbuf)
 {
    struct rvd_cmd_buf *cbuf = rvd_cmd_buf(_cbuf);
 
-   rvd_clear_res_list(cbuf);
+   rvd_clear_res_list(cbuf, 0);
    FREE(cbuf->res);
    FREE(cbuf->mem);
    FREE(cbuf);
@@ -677,6 +712,7 @@ static int rvd_submit_cmd(struct virgl_winsys *vws, struct virgl_cmd_buf *_cbuf,
    struct rvd_winsys *ws = rvd_winsys(vws);
    struct rvd_cmd_buf *cbuf = rvd_cmd_buf(_cbuf);
    struct rvd_submit *s = (struct rvd_submit *)cbuf->mem;
+   uint32_t queued = 0;                /* the fence behind these commands (an older VxD gives none) */
    int ret = 0;
 
    if (cbuf->base.cdw == 0)
@@ -689,7 +725,7 @@ static int rvd_submit_cmd(struct virgl_winsys *vws, struct virgl_cmd_buf *_cbuf,
       cbuf->base.cdw = 0;
       if (fence)
          *fence = rvd_fence_create();
-      rvd_clear_res_list(cbuf);
+      rvd_clear_res_list(cbuf, 0);
       return 0;
    }
    s->context = ws->ctx;
@@ -723,14 +759,16 @@ static int rvd_submit_cmd(struct virgl_winsys *vws, struct virgl_cmd_buf *_cbuf,
       RVD_LOG("submit %lu bytes, transfers of %lu texels or bytes; commands%s\n", s->bytes,
               texels, line);
    }
-   if (!rvd_call(ws, RVD_SUBMIT, s, sizeof(*s) + s->bytes, NULL, 0)) {
+   if (!rvd_call(ws, RVD_SUBMIT, s, sizeof(*s) + s->bytes, ws->nt ? NULL : &queued,
+                 ws->nt ? 0 : sizeof(queued))) {
       debug_printf("rvd: SUBMIT failed (error %lu) - expect bad rendering\n", GetLastError());
       ret = -1;
+      queued = 0;
    }
    cbuf->base.cdw = 0;
    if (fence && !ret)
       *fence = rvd_fence_create();
-   rvd_clear_res_list(cbuf);
+   rvd_clear_res_list(cbuf, queued);
    return ret;
 }
 
@@ -1137,7 +1175,9 @@ static int rvd_get_fd(struct virgl_winsys *vws)
 
 static bool rvd_cache_entry_is_busy(struct virgl_resource_cache_entry *entry, void *user)
 {
-   return false;
+   struct rvd_winsys *ws = user;
+
+   return rvd_resource_is_busy(&ws->base, cache_entry_container_res(entry));
 }
 
 static void rvd_cache_entry_release(struct virgl_resource_cache_entry *entry, void *user)
