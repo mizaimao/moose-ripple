@@ -80,7 +80,7 @@
 /* The same request with the payload left where it is: the input names the display driver's
  * queue. A buffered request copies its input once more, 20 MB a frame in 3DMark03's CPU Test 2.
  * The miniport reads the queue in the calling thread, at PASSIVE_LEVEL, before it returns. */
-#define IOCTL_RB2K_D3D7_DRAWS_AT RB2K_DD_IOCTL(0x927)
+#define IOCTL_RB2K_D3D7_DRAWS_AT RB2K_DD_IOCTL(0x93f)
 typedef struct { const void *queue; ULONG bytes; } RB2K_D7_DRAWS_AT;
 #define RB2K_D7_DRAWS_BYTES (64UL * 1024)
 #define RB2K_D7_LARGE_DRAWS_BYTES (256UL * 1024)
