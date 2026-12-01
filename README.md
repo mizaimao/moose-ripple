@@ -21,25 +21,30 @@ Dashboard widget sets off the ripple, drawn by the Mac's GPU.*
 ## How it works
 
 ```
- Guest: Mac OS X 10.6.8
+ Guest: Snow Leopard, Windows 95/98/Me, 2000/XP or Vista/7
  ┌───────────────────────────────────────────────────────────────┐
- │ Apps, WindowServer, Core Image, Core Animation                │
- │      │ OpenGL / CGL                       │ 2D blits          │
- │ RippleGLDriver.bundle                RippleGA.plugin          │
- │  Mesa virgl driver + a CGL front end  (WindowServer's         │
- │      │ IOKit user client               graphics accelerator)  │
+ │ Programs and the desktop                                      │
+ │      │ OpenGL, Direct3D, DirectDraw, Quartz                   │
+ │ moose-ripple's 3D driver                                      │
+ │  Mesa's virgl driver, or our own Direct3D translation:        │
+ │  every draw becomes virgl commands                            │
  ├──────┼────────────────────────────────────────────────────────┤
- │ RippleVirtioGPU.kext                                          │
- │  virtio transport, framebuffer and cursor, accelerator        │
- │  surfaces, virgl contexts, resources and fences               │
+ │ moose-ripple's kernel driver                                  │
+ │  the virtio-gpu card: display, cursor, memory, command        │
+ │  queue and fences                                             │
  └──────┬────────────────────────────────────────────────────────┘
         │ virtio-gpu (virgl)
  Host:  QEMU (virtio-vga-gl) ─► virglrenderer ─► host OpenGL ─► any GPU
 ```
 
-The diagram shows Snow Leopard. The Windows drivers follow the same shape: a kernel driver for
-the virtio-gpu card below, and above it a user-mode part that turns the system's Direct3D and
-OpenGL calls into virgl commands for the host.
+The parts on each guest:
+
+| Guest | 3D driver | Kernel driver |
+|---|---|---|
+| Mac OS X 10.6 Snow Leopard | `RippleGLDriver.bundle` (OpenGL, Mesa) and `RippleGA.plugin` (WindowServer's 2D) | `RippleVirtioGPU.kext` |
+| Windows 95, 98 and Me | `rippledd.dll` (DirectDraw, and Direct3D drawn through Mesa), `ripplegl.dll` (OpenGL, Mesa) and the 16-bit display driver `ripple9x.drv` | `ripplevd.vxd`, the mini-VDD |
+| Windows 2000 and XP | `rb2kdisp.dll` (display driver: DirectDraw and Direct3D, translated by our own code) and `ripplegl.dll` (OpenGL, Mesa) | `rb2kmp.sys`, the miniport |
+| Windows Vista and 7 | `viogpu_d3d10.dll` (Direct3D 9 and 10, Mesa) and `viogpu_wgl.dll` (OpenGL, Mesa) | `viogpu3d.sys`, a WDDM driver |
 
 ## Snow Leopard
 
@@ -94,8 +99,12 @@ moose-ripple builds on [Mesa](https://mesa3d.org) and its virgl driver (MIT),
 [third_party/virgl](third_party/virgl)), [QEMU](https://www.qemu.org) and its virtio-gpu device
 (virtio headers from Linux in [third_party/virtio](third_party/virtio)),
 [OpenCore](https://github.com/acidanthera/OpenCorePkg) (BSD-3-Clause) and
-[cctools-port](https://github.com/tpoechtrager/cctools-port). Prior art, studied but no code
-used: VMsvga2 and Virtual Intel Mac ([docs/re/prior-art.md](docs/re/prior-art.md)).
+[cctools-port](https://github.com/tpoechtrager/cctools-port). The Vista/7 kernel driver is
+derived from virtio-win's `viogpu3d` (BSD-3-Clause), and its Direct3D 9 code includes files from
+Yttrium's Mesa fork and vmlab-win3d (MIT); details in that driver's
+[licences](https://github.com/mizaimao/moose-ripple/blob/windows/docs/windows/install.md#licences).
+Prior art for Snow Leopard, studied but no code used: VMsvga2 and Virtual Intel Mac
+([docs/re/prior-art.md](docs/re/prior-art.md)).
 
 ## License
 

@@ -43,7 +43,22 @@ runs on the Mac's GPU.*
 
 ## How it works
 
-The diagram is on the [main page](../../README.md#how-it-works). The parts:
+```
+ Guest: Mac OS X 10.6.8
+ ┌───────────────────────────────────────────────────────────────┐
+ │ Apps, WindowServer, Core Image, Core Animation                │
+ │      │ OpenGL / CGL                       │ 2D blits          │
+ │ RippleGLDriver.bundle                RippleGA.plugin          │
+ │  Mesa virgl driver + a CGL front end  (WindowServer's         │
+ │      │ IOKit user client               graphics accelerator)  │
+ ├──────┼────────────────────────────────────────────────────────┤
+ │ RippleVirtioGPU.kext                                          │
+ │  virtio transport, framebuffer and cursor, accelerator        │
+ │  surfaces, virgl contexts, resources and fences               │
+ └──────┬────────────────────────────────────────────────────────┘
+        │ virtio-gpu (virgl)
+ Host:  QEMU (virtio-vga-gl) ─► virglrenderer ─► host OpenGL ─► any GPU
+```
 
 - `RippleVirtioGPU.kext` drives the virtio-gpu card: display modes, scanout, the hardware
   cursor, and the 3D commands the GL driver sends. To Snow Leopard it looks like a graphics
