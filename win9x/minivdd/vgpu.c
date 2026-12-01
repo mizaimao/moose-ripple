@@ -1165,10 +1165,21 @@ static struct fence_slot *new_fence(void)
     return 0;
 }
 
+/* A request that is sent while QEMU still works on the one before does not come back from its
+   notification until QEMU is done: the guest's processor stands still inside the host, and
+   Windows 98 loses the timer ticks of that time (seen in a KVM trace: up to 92 ms per display
+   update in a GPU-bound scene, the guest clock at 0.53 to 0.70 of real time). Waiting inside
+   the guest for an answer costs the same time and no ticks. So a fence that another request
+   follows at once goes into the queue quietly (fence_quiet) and the follower's notification
+   tells the host of both; the follower's answer then covers the fence's work too. */
+static int fence_quiet;
+
 static void send_fence(struct fence_slot *s, u32 bytes)
 {
     u32 i = (u32)(s - fences), pa = fences_phys + i * sizeof(*s);
-    enqueue_pair((u16)((i + 1) * 2), pa, bytes, pa + sizeof(s->cmd), sizeof(s->reply));
+    enqueue_quiet((u16)((i + 1) * 2), pa, bytes, pa + sizeof(s->cmd), sizeof(s->reply));
+    if (!fence_quiet)
+        kick();
 }
 
 /* The renderer fence pushes out the preceding GL work before the display command. */
@@ -2146,9 +2157,11 @@ static int publish_gpu(u32 id, struct buffer *b)
     pending_gpu = 0;
     wait_submit();                               /* not counted as the update's own time */
     start = vmm_time_ms();
+    fence_quiet = 1;                             /* the flush right behind tells the host of both */
     if (b && b->width == display_w && b->height == display_h && display_bpp &&
         render_fence(b->context) && set_scanout(id, b->width, b->height) &&
         flush_scanout(id, b->width, b->height, 0) && display_serial == serial) {
+        fence_quiet = 0;
         gpu_cost = gpu_cost - gpu_cost / 8 + (vmm_time_ms() - start) * 32;
         if (gpu_cost < 96)                       /* under about 0.4 ms */
             gpu_period = GPU_FAST_MS;
@@ -2162,6 +2175,10 @@ static int publish_gpu(u32 id, struct buffer *b)
         gpu_updates++;
         pal_release();
         return 1;
+    }
+    if (fence_quiet) {                           /* a fence may sit in the queue untold */
+        fence_quiet = 0;
+        kick();
     }
     drop_gpu_page();
     if (!stalled && display_bpp)
