@@ -19,3 +19,12 @@ real-time recordings of the display:
 Capture rules: a clean guest user account (new user, default wallpaper, no network shares, no
 personal files or apps visible). Screenshots of the development VMs stay in the git-ignored
 `docs/re/img/`.
+
+Added 2026-12-01, captured on a Linux host (Fedora, Intel Iris Xe, QEMU 11) by the Windows lines:
+
+| File | Shows |
+|---|---|
+| `win98-quake3-qemu-window.webp` | The Quake III Arena demo in Windows 98 SE, in its QEMU window with the title bar. On the main page. |
+| `win98-quake3-demo.webp` | The same demo playing, cropped to the guest (animated WebP, 880x660, 6.5 s). Not used yet. |
+| `xp-3dmark03-qemu-window.webp` | 3DMark03's Troll's Lair in Windows XP, in its QEMU window with the title bar. On the main page. |
+| `xp-3dmark03-trolls-lair.webp` | Troll's Lair playing, cropped to the guest (animated WebP). Not used yet. |
