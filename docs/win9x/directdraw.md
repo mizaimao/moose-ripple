@@ -204,6 +204,15 @@ draws ahead to an idle host"; what makes it safe here is that a buffer stays bus
 fence behind the commands that named it has come back, so Mesa never rewrites memory that
 commands still in the queue will read.
 
+Since 2026-12-01 a list of transformed vertices that names less than half of its vertex
+range is drawn from the vertices it names only (`gather`): each named vertex is copied once,
+its position converted, and the draw gets new indices. Before, OpenGL's client arrays had Mesa
+copy the whole range for every such draw; in 3DMark03's CPU tests the ranges of a frame's
+draws hold about three times the vertices the draws use. Where a frame goes in CPU test 2 was
+measured with a ladder (a trial HAL that answers draw calls at once, or does everything but
+the GL draw calls): the runtime and benchmark alone 10.6 ms, the HAL 6.4 ms, the GL draw calls
+and everything behind them 15.9 ms of a 32.9 ms frame, against the GeForce 9600 GT's 9.9 ms.
+
 #### Measuring frame pacing
 
 `tools/pacing/` holds the method of issue 353 for this driver. Give the guest a second debug

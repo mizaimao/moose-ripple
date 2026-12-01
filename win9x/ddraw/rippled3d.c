@@ -1546,6 +1546,10 @@ typedef struct {
     DWORD npos;
     WORD *ibuf;                         /* indices of one command, rebased; grows as needed */
     DWORD nibuf;
+    BYTE *gvert;                        /* gather(): the vertices one sparse list uses, each once */
+    DWORD ngvert;                       /* (bytes) */
+    WORD *gidx, *gslot;                 /* its indices into them; the slot a vertex was given */
+    DWORD ngidx, *gseen, ggen;          /* gseen[j] == ggen: vertex j has a slot in this list */
     /* Direct3D 8: the vertex format (SETVERTEXSHADER with an FVF code), stream zero (a buffer
        surface's handle, or the command buffer's own vertices) and the index buffer. */
     DWORD fvf8, stream_handle, stream_stride, index_handle, index_stride;
@@ -2269,6 +2273,10 @@ static void context_free(RCTX *c)
     release(c->tex);
     release(c->pos);
     release(c->ibuf);
+    release(c->gvert);
+    release(c->gidx);
+    release(c->gslot);
+    release(c->gseen);
     release(c);
 }
 
@@ -3902,6 +3910,83 @@ static float *convert(RCTX *c, const VERTICES *v, DWORD first, DWORD count,
     return c->pos;
 }
 
+/* A sparse list of transformed vertices names a few vertices of a wide range: in 3DMark03's
+   CPU tests the ranges of a frame's draws hold about three times the vertices the draws use,
+   because the runtime packs many meshes into one buffer and every draw's range spans most of
+   it. OpenGL's client arrays would have Mesa copy the whole range for each draw. Gather the
+   vertices the indices name instead, each once, in the order met (position converted, the rest
+   copied), and give the draw new indices into them. 16-bit client indices only. Returns the
+   number of vertices gathered, 0 when memory fails; *out is v with the gathered vertices. */
+#define GATHER_SLOTS 65536UL
+static DWORD gather(RCTX *c, const VERTICES *v, DWORD first, const WORD *idx, DWORD nidx,
+                    VERTICES *out)
+{
+    const BYTE *b = v->base + first * v->stride;
+    DWORD i, k = 0, words = v->stride / 4;
+
+    if (!c->gslot) {
+        c->gslot = (WORD *)alloc(GATHER_SLOTS * sizeof(WORD));
+        c->gseen = (DWORD *)alloc(GATHER_SLOTS * sizeof(DWORD));
+        c->ggen = 0;
+        if (!c->gslot || !c->gseen) {
+            release(c->gslot);
+            release(c->gseen);
+            c->gslot = NULL;
+            c->gseen = NULL;
+            return 0;
+        }
+    }
+    if (nidx > c->ngidx) {
+        release(c->gidx);
+        c->ngidx = nidx + 1024;
+        c->gidx = (WORD *)alloc(c->ngidx * sizeof(WORD));
+        if (!c->gidx) {
+            c->ngidx = 0;
+            return 0;
+        }
+    }
+    if (nidx * v->stride > c->ngvert) {         /* (at most one vertex an index) */
+        release(c->gvert);
+        c->ngvert = (nidx + 1024) * v->stride;
+        c->gvert = (BYTE *)alloc(c->ngvert);
+        if (!c->gvert) {
+            c->ngvert = 0;
+            return 0;
+        }
+    }
+    if (nidx * 4 > c->npos) {
+        release(c->pos);
+        c->npos = nidx * 4 + 1024;
+        c->pos = (float *)alloc(c->npos * sizeof(float));
+        if (!c->pos) {
+            c->npos = 0;
+            return 0;
+        }
+    }
+    if (!++c->ggen) {                           /* the counter came round: forget every mark */
+        memset(c->gseen, 0, GATHER_SLOTS * sizeof(DWORD));
+        c->ggen = 1;
+    }
+    for (i = 0; i < nidx; i++) {
+        DWORD j = idx[i];
+        if (c->gseen[j] != c->ggen) {
+            const DWORD *from = (const DWORD *)(b + j * v->stride);
+            DWORD *to = (DWORD *)(c->gvert + k * v->stride), w;
+            c->gseen[j] = c->ggen;
+            c->gslot[j] = (WORD)k;
+            convert_position(c->pos + k * 4, (const float *)from);
+            for (w = 0; w < words; w++)
+                to[w] = from[w];
+            k++;
+        }
+        c->gidx[i] = c->gslot[j];
+    }
+    *out = *v;
+    out->base = c->gvert;
+    out->count = k;
+    return k;
+}
+
 /* Point OpenGL's arrays at vertices first..first+count of v (converted already: positions
    at the start of c->pos). */
 static void arrays(RCTX *c, const VERTICES *v, DWORD first, DWORD count)
@@ -5471,6 +5556,18 @@ static void draw(RCTX *c, const VERTICES *v, GLenum mode, DWORD first, DWORD cou
     if (mode == GL_POINTS)
         point_state(c, 0);
     clip_state(c, 0);
+    /* a list that names less than half of its range: only the vertices it uses (gather) */
+    if (nidx && idx && n / 2 > nidx && n <= GATHER_SLOTS && mode != GL_POINTS && !v->ibo &&
+        !v->itype && !v->vbo && !(v->stride & 3) && !c->rs[D3DRENDERSTATE_FOGENABLE]) {
+        VERTICES g;
+        DWORD used = gather(c, v, first, idx, nidx, &g);
+        if (used) {
+            arrays(c, &g, 0, used);
+            draw_elements(c, &g, mode, c->gidx, nidx, used);
+            c->dirty = 1;
+            return;
+        }
+    }
     if (!convert(c, v, first, n, idx, nidx))
         return;
     arrays(c, v, first, n);
