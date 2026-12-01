@@ -3093,7 +3093,7 @@ frame for its end.
 readback (`attach_us`, `transfer_us`, `detach_us`), the copy into the VGA page (`copy_us`),
 page selections (`flips`, `flip_us`), first notifications of a request (`kicks`, `kick_us`),
 repeats while waiting (`nudges`, `nudge_us`), the stalls between looks at the queue (`polls`)
-and the packets sent ahead (`early_submits`). All are totals since the mode was set.
+and the packets sent ahead (`early_submits`). All are totals since the guest started.
 
 ## The third texture coordinate's address mode
 
