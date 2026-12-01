@@ -422,6 +422,17 @@ static VP_STATUS collect_control(RB2K_GPU *gpu, ULONG capacity, PULONG received,
     return NO_ERROR;
 }
 
+/* Every packet in flight is a frame's fenced end, and a slot is free: the host has read all
+ * it was sent and what is outstanding is the GPU's work. */
+BOOLEAN rb_gpu_scenes_only_fenced(const RB2K_GPU *gpu)
+{
+    ULONG slot;
+    if (gpu->d7Flight.pending >= RB2K_D7_FLIGHT_SLOTS) return FALSE;
+    for (slot = 0; slot < RB2K_D7_FLIGHT_SLOTS; ++slot)
+        if (gpu->d7Submitted[slot].image && !gpu->d7Submitted[slot].fence) return FALSE;
+    return TRUE;
+}
+
 VP_STATUS rb_gpu_poll_scenes(RB2K_GPU *gpu)
 {
     if (!gpu->d7Flight.pending) return NO_ERROR;

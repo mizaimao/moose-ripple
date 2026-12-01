@@ -160,7 +160,16 @@ static BOOLEAN fenced(RB2K_GPU *gpu, RB2K_GPU_RESULT *result,
 /* Every packet of a frame is queued without waiting; the host runs them
  * in order. The last one carries the frame's work counts, and with
  * RippleD3D7WaitCurrent set the frame is waited for. */
+static BOOLEAN submit_frame_as(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, BOOLEAN last, BOOLEAN fenced);
+
 static BOOLEAN submit_frame(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, BOOLEAN last)
+{
+    return submit_frame_as(gpu, r, last, last);
+}
+
+/* fenced: the packet's answer waits for the host GPU (a frame's end); otherwise the host
+ * answers when it has read it, which keeps the order and makes nobody wait for the GPU. */
+static BOOLEAN submit_frame_as(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, BOOLEAN last, BOOLEAN fenced)
 {
     static const RB2K_D3D7_COMPLETED none;
     RB2K_IMAGE *target = gpu->d7Frame.target;
@@ -168,9 +177,9 @@ static BOOLEAN submit_frame(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, BOOLEAN last)
     if (!gpu->d7Frame.count) return TRUE;
     r->stage = RB2K_STAGE_TRANSFER;
     r->status = rb_gpu_submit_scene(gpu, gpu->d7Frame.words, gpu->d7Frame.count,
-                                    last ? &gpu->d7Frame.pending : &none, last);
+                                    last ? &gpu->d7Frame.pending : &none, fenced);
     ok = r->status == NO_ERROR;
-    if (ok && last && gpu->d7WaitCurrent) {
+    if (ok && last && fenced && gpu->d7WaitCurrent) {
         r->status = rb_gpu_wait_image(gpu, target);
         ok = r->status == NO_ERROR;
     }
@@ -212,7 +221,9 @@ ULONG *rb_gpu_frame_reserve(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image
             r->status = rb_gpu_poll_scenes(gpu);
             if (r->status) return NULL;
         }
-        if (!gpu->d7Flight.pending) {
+        /* The previous frame's fenced end may still be in flight (a frame no longer waits for
+         * it at its start): the host has read that one and waits for the GPU. */
+        if (!gpu->d7Flight.pending || (!gpu->earlyIdleOnly && rb_gpu_scenes_only_fenced(gpu))) {
             if (!submit_frame(gpu, r, FALSE)) return NULL;
             ++gpu->queueWait.earlySubmits;
         }
@@ -271,6 +282,15 @@ BOOLEAN rb_gpu_order_image(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image)
     return gpu->d7Frame.target != writer || rb_gpu_frame_flush(gpu, r);
 }
 
+/* Queue what the image's open frame has, as that frame's end but without a fence: for the few
+ * commands that follow a frame already ended (a depth buffer leaving the target). The host runs
+ * them in queue order, and making another context current flushes this one's drawing, so
+ * whatever comes next in another context sees it done. */
+static BOOLEAN close_image(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image)
+{
+    return gpu->d7Frame.target != image || submit_frame_as(gpu, r, TRUE, FALSE);
+}
+
 /* One view belongs to one colour context. Rebinding retires the old view
  * before reusing its handle or attaching its resource in a different context.
  * Repeated frames using the same pair add neither a submit nor a wait. */
@@ -298,19 +318,38 @@ BOOLEAN rb_gpu_depth_target(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *color
         r->stage = RB2K_STAGE_ATTACH;
         return FALSE;
     }
-    if (old == depth) return TRUE;
+    if (old == depth) {
+        if (depth) depth->depthOwner = color;   /* the context that draws into it now */
+        return TRUE;
+    }
     if (old) {
+        /* This target takes another depth buffer, or none. The detach is answered in queue
+         * order, after the target's commands, so the frame is only queued, not waited for
+         * (RippleDepthMoveWait = 1 waits for it on the GPU as before). */
         if (!rb_gpu_frame_words(gpu, r, color, release, sizeof(release)/sizeof(*release)) ||
-            !rb_gpu_sync_image(gpu, r, color) ||
+            !(gpu->depthMoveWait ? rb_gpu_sync_image(gpu, r, color) : close_image(gpu, r, color)) ||
             !context_resource(gpu, r, color->id, old->id, FALSE, RB2K_STAGE_CLEANUP)) {
             gpu->ready = FALSE;
             return FALSE;
         }
-        old->depthOwner = NULL;
         color->depthBuffer = NULL;
+        if (old->depthOwner == color) {
+            /* Another target may still have it (below): that one is its writer now. */
+            ULONG slot;
+            old->depthOwner = NULL;
+            for (slot = 0; slot < RB2K_DD_SLOTS; ++slot)
+                if (gpu->images[slot].id && gpu->images[slot].depthBuffer == old) old->depthOwner = &gpu->images[slot];
+        }
     }
     if (!depth) return TRUE;
-    if (depth->depthOwner && !rb_gpu_depth_target(gpu, r, depth->depthOwner, NULL)) return FALSE;
+    /* A depth buffer stays with every colour target that has used it: each context has its own
+     * view of it, and the host draws in queue order, so two targets drawing into it in turn (a
+     * flip chain's back buffers, a texture target in between) need nothing done when the turn
+     * changes. Taking it away from the other target first cost a detach and an attach, both
+     * waited for, which made every frame stand until the host had read the one before, and
+     * before that a wait for the GPU: 2.2 of 5.4 ms a frame in 3DMark03's Battle of Proxycon.
+     * RippleDepthMoveWait = 1 takes it away as before. */
+    if (gpu->depthMoveWait && depth->depthOwner && !rb_gpu_depth_target(gpu, r, depth->depthOwner, NULL)) return FALSE;
     if (!rb_gpu_prepare_target(gpu, r, color) ||
         !context_resource(gpu, r, color->id, depth->id, TRUE, RB2K_STAGE_ATTACH)) return FALSE;
     attach[2] = depth->id;
