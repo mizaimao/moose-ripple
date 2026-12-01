@@ -166,6 +166,8 @@ typedef struct {
     BOOLEAN d7WaitCurrent;
     RB2K_D7_PROFILE d7Profile;
     RB2K_PS_CONSTANT_STATS psConstantStats;
+    RB2K_QUEUE_WAIT_STATS queueWait;
+    ULONG d7EarlyWords;      /* RippleD3D7EarlyWords: send an open frame's words ahead from this many on; 0 never */
     RB2K_D7_TIME *d7Measure; /* set only during a serialized native operation */
     BOOLEAN glEnabled;
     ULONG presents, presentReadbacks, presentBytes;

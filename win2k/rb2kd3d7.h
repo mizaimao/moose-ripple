@@ -76,6 +76,20 @@ typedef struct {
     ULONG writes, reused;
     ULONGLONG bytesAvoided;
 } RB2K_PS_CONSTANT_STATS;
+/* Where a present of the default primary spends its time, since boot (the profile escape returns
+ * it for a buffer of this size). A readback is three requests, each waited for: attaching guest
+ * memory (answered once the host has run every draw queued before it), the transfer (the host GPU
+ * finishes the frame and copies it out) and the detach (the cost of a request alone). copyTicks is
+ * the copy into the VGA page, flipTicks the page selections. Notifications of the control queue:
+ * the first of a request (kicks), repeats while waiting (nudges), with the time inside the
+ * register write, and the 10 us stalls between looks at the queue (polls). earlySubmits counts
+ * the parts of a frame sent ahead of its end (RippleD3D7EarlyWords). */
+typedef struct {
+    LONGLONG frequency;
+    LONGLONG attachTicks, transferTicks, detachTicks, copyTicks;
+    LONGLONG kickTicks, nudgeTicks, flipTicks;
+    ULONG readbacks, kicks, nudges, flips, polls, earlySubmits;
+} RB2K_QUEUE_WAIT_STATS;
 enum { RB2K_D7_SITE_RECORD = 1, RB2K_D7_SITE_PROGRAM, RB2K_D7_SITE_DEPTH, RB2K_D7_SITE_TEXTURE,
        RB2K_D7_SITE_VERTEX, RB2K_D7_SITE_COMMAND, RB2K_D7_SITE_STEP = 16 };   /* STEP + step in the draw */
 /* A refused render target texture (site TEXTURE): the detail is 32 + 16*why

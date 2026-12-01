@@ -352,7 +352,8 @@ ULONG DrvEscape(SURFOBJ *surface, ULONG code, ULONG inSize, PVOID in,
                !EngDeviceIoControl(display->miniport, IOCTL_RB2K_D3D7_FLIGHT,
                                    NULL, 0, out, outSize, &returned) && returned == outSize;
     if (code == RB2K_D3D7_PROFILE_ESCAPE)
-        return (outSize == sizeof(RB2K_D7_PROFILE) || outSize == sizeof(RB2K_PS_CONSTANT_STATS)) &&
+        return (outSize == sizeof(RB2K_D7_PROFILE) || outSize == sizeof(RB2K_PS_CONSTANT_STATS) ||
+                outSize == sizeof(RB2K_QUEUE_WAIT_STATS)) &&
                !EngDeviceIoControl(display->miniport, IOCTL_RB2K_D3D7_PROFILE,
                                    NULL, 0, out, outSize, &returned) && returned == outSize;
     if (code == RB2K_D3D7_STATS_ESCAPE) return rb_d7_stats(display, outSize, out);
