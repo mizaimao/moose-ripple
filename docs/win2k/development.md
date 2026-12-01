@@ -3063,6 +3063,17 @@ limit still use the expanded draw path. The display driver and miniport negotiat
 draw queue. An older miniport or a failed large allocation uses the 64 KiB queue. The miniport
 also retains unchanged fragment constants within their render context.
 
+The referenced vertices go to the host in the layout the runtime made them in: `stream_tl`
+copies each one once, whole, and `tl_layout_program` makes a vertex program whose inputs are
+fetched from where that layout has them (position, the two colours, each coordinate set with
+its own number of floats; a missing diffuse is white and a missing specular zero in the
+program, and the host fills a short coordinate set with 0, 0, 0, 1). Up to twelve layouts a
+context have a program. Before, every vertex was rebuilt field by field into one fixed layout
+of 24 bytes plus 16 for each coordinate set. Two cases still are, with the one program of
+`tl_program`: per-vertex fog, which lies in a float of its own and belongs in the specular
+alpha, and a fixed-function texture transform, whose missing coordinate is filled
+differently. `RippleTlPacked = 1` repacks everything as before.
+
 In a development build, `d7draw` reports writes under `D8WRITES`, index scans and reuse under
 `D8HOST`, queue flushes under `D7BATCH`, and input references and packed vertices under
 `D8TLGPU`. `d9pixels` covers

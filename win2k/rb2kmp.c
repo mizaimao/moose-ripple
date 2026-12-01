@@ -167,6 +167,7 @@ static VP_STATUS find_adapter(PVOID ext, PVOID context, PWSTR args,
     VideoPortGetRegistryParameters(a, L"RippleD3D7EarlyWords", FALSE, registry_number, &a->gpu.d7EarlyWords);
     VideoPortGetRegistryParameters(a, L"RippleStallWait", FALSE, registry_flag, &a->gpu.stallWait);
     VideoPortGetRegistryParameters(a, L"RippleDrawsByCopy", FALSE, registry_flag, &a->gpu.drawsByCopy);
+    VideoPortGetRegistryParameters(a, L"RippleTlPacked", FALSE, registry_flag, &a->gpu.tlPacked);
     VideoPortGetRegistryParameters(a, L"RippleD3D8", FALSE, registry_flag, &a->gpu.d3d8);
     VideoPortGetRegistryParameters(a, L"RippleHostDxt", FALSE, registry_flag, &a->gpu.hostDxt);
     VideoPortGetRegistryParameters(a, L"RippleVertexShaders", FALSE, registry_flag, &a->gpu.vertexShaders);

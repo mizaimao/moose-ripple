@@ -186,6 +186,7 @@ typedef struct {
     LONGLONG presentDue, presentPrev;   /* the next due time; the last present's time (counter ticks) */
     void (*selectPage)(PVOID adapter, ULONG page);
     PVOID adapter;
+    BOOLEAN tlPacked;        /* RippleTlPacked: passed on to the display driver (RB2K_DD_TL_PACKED) */
     BOOLEAN drawsByCopy;     /* RippleDrawsByCopy: do not offer IOCTL_RB2K_D3D7_DRAWS_AT */
     BOOLEAN stallWait;       /* RippleStallWait: wait with VideoPortStallExecution as before (gpu_transport.c) */
     ULONG d7EarlyWords;      /* send an open frame's words ahead from this many on; 0 never */

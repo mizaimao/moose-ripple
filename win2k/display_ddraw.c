@@ -1017,6 +1017,7 @@ BOOL APIENTRY DrvGetDirectDrawInfo(DHPDEV pdev, DD_HALINFO *info, DWORD *heapCou
     d->hostBuffers = d->vertexShaders && (caps.gpuSurfaces & RB2K_DD_HOST_BUFFERS) != 0;
     d->largeDrawQueue = (caps.gpuSurfaces & RB2K_DD_LARGE_DRAW_QUEUE) != 0;
     d->drawsAt = (caps.gpuSurfaces & RB2K_DD_DRAWS_AT) != 0;
+    d->tlPacked = (caps.gpuSurfaces & RB2K_DD_TL_PACKED) != 0;
     if (d->mode.BitsPerPlane != 32) caps.gpuSurfaces = 0;
     RtlZeroMemory(info, sizeof(*info));
     info->dwSize = sizeof(*info);
