@@ -612,7 +612,6 @@ VP_STATUS rb_gpu_stop(RB2K_GPU *gpu)
     ULONG pciCommand, i;
     VP_STATUS cleanup;
     gpu->presentCache = 0;
-    gpu->d8Tail.image = 0;
     rb_gl_finish(gpu);
     cleanup = stop(gpu);
     if (!cleanup) VideoPortZeroMemory(&gpu->glDesktop, sizeof(gpu->glDesktop));

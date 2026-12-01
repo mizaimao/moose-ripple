@@ -168,16 +168,6 @@ typedef struct {
     RB2K_D7_PROFILE d7Profile;
     RB2K_PS_CONSTANT_STATS psConstantStats;
     RB2K_QUEUE_WAIT_STATS queueWait;
-    /* What the last host-buffer draw left set in one colour context, block by block
-     * (gpu_triangle.c), so that the next draw sends only what differs. scratch: a draw's
-     * blocks before they are compared. RippleD3D8RepeatStates = 1 sends every block again. */
-    struct {
-        ULONG image;            /* the context's image id; 0: nothing known */
-        ULONG count[4];
-        ULONG view[16], constants[1152], buffers[32], samplers[40];
-        ULONG scratch[1280];
-    } d8Tail;
-    BOOLEAN d8RepeatStates;
     ULONG d7EarlyWords;      /* send an open frame's words ahead from this many on; 0 never */
     RB2K_D7_TIME *d7Measure; /* set only during a serialized native operation */
     BOOLEAN glEnabled;
