@@ -195,6 +195,15 @@ the update instead of waiting for it was tried and dropped: on the headless host
 then stood blocked inside QEMU at its next request, and its clock lost a quarter in the game
 tests.
 
+Since 2026-12-01 `RVD_SUBMIT` no longer keeps its caller until the host has done the
+commands ([vxd-interface.md](vxd-interface.md)). Until then the guest's one processor stood
+in the mini-VDD while the host decoded and drew each batch, and the host stood idle while the
+guest built the next: the two never worked at the same time. Now the program builds its next
+commands while the host draws the last ones. The idea is the XP driver's "send a frame's
+draws ahead to an idle host"; what makes it safe here is that a buffer stays busy until the
+fence behind the commands that named it has come back, so Mesa never rewrites memory that
+commands still in the queue will read.
+
 #### Measuring frame pacing
 
 `tools/pacing/` holds the method of issue 353 for this driver. Give the guest a second debug
