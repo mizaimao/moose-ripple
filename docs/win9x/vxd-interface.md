@@ -14,8 +14,8 @@ VxD, the test program and the winsys; this is version 2 of the interface.
 | `RVD_GET_CAPS` | set ID, version | the blob | one capability set (what the host's renderer can do) |
 | `RVD_CONTEXT_CREATE` | a name | context ID | a rendering context on the host; the name shows in the host's logs |
 | `RVD_CONTEXT_DESTROY` | context ID | | the context and every buffer made for it |
-| `RVD_BUFFER_CREATE` | `struct rvd_buffer_create` | `struct rvd_buffer` | a host GPU object (a virgl resource: texture, vertex buffer, ...) with guest memory behind it |
-| `RVD_BUFFER_DESTROY` | handle | | |
+| `RVD_BUFFER_CREATE` | `struct rvd_buffer_create` | `struct rvd_buffer` | a host GPU object (a virgl resource: texture, vertex buffer, ...) with guest memory behind it. While a submission is out the handle and the memory are given at once and the host is told later (before any commands or request that name the buffer); the host refusing it then shows in the log only |
+| `RVD_BUFFER_DESTROY` | handle | | While a submission is out the buffer is only marked; the host forgets it, and the memory is freed, when the submission has been answered |
 | `RVD_SUBMIT` | `struct rvd_submit`, commands | | submit a virgl command stream. The call returns when the commands are in the queue, not when the host has done them: one submission is out at a time, and every other request (and the next submission) waits for it first, so the order is kept. A failed submission is reported by the next `RVD_SUBMIT`. A renderer fence is queued behind it and its number returned (four bytes, optional). The buffers the commands name are busy until that fence has come back, which also covers the time the commands are still out |
 | `RVD_TRANSFER` | `struct rvd_transfer` | | copy between a buffer's memory and its GPU object, either way |
 | `RVD_PRESENT` | `struct rvd_present` | | show a scanout-capable GPU buffer owned by the caller's context and matching the current screen dimensions |
