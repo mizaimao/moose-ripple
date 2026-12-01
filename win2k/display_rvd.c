@@ -294,10 +294,12 @@ BOOL rb_gl_cpu_access(DISPLAY *d, const RECTL *rect, ULONG access)
  * uses no staging, so it needs no lock. */
 /* The desktop in guest memory: a flip chain's page brought up to date before a lock
  * (presents in a live chain are not read back into the pages). */
+/* On the VGA primary the same request shows a present the miniport holds back for a live flip
+ * chain (at most one per screen refresh), so that the page has it. */
 BOOL rb_memory_primary_read(DISPLAY *d, ULONG page)
 {
     RB2K_RVD_REQUEST r;
-    if (!d || !d->memoryPrimary) return TRUE;
+    if (!d || (!d->memoryPrimary && !d->flipBack)) return TRUE;
     begin(&r, RB2K_RVD_OP_PRIMARY_READ);
     r.a = page;
     return request(d, &r, NULL, 0);

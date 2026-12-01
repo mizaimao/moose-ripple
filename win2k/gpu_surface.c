@@ -160,7 +160,24 @@ static void pace(RB2K_GPU *gpu)
     p->paceLight = light;
 }
 
-static VP_STATUS present(RB2K_GPU *gpu, const RB2K_IMAGE *image, const RB2K_DD_PRESENT *p)
+/* Whether a present of a live flip chain waits: the last one was shown less than the interval
+ * ago, or the program presents to its two pages in turn and this one goes to the page on the
+ * screen (after an odd number of held presents the chain's back page is the visible one, and a
+ * frame copied into it would show half done). A program that copies every frame into the same
+ * page is held by time only. */
+static BOOLEAN present_waits(RB2K_GPU *gpu, ULONG page)
+{
+    LONGLONG hz = 0, now;
+    BOOLEAN turns = page != gpu->presentLastPage;
+    gpu->presentLastPage = page;
+    if (!gpu->chainLive || !gpu->presentIntervalMs || !gpu->presentDefer || gpu->memoryWidth) return FALSE;
+    now = rb_counter_ticks(&hz);
+    if (hz <= 0 || !gpu->presentShown) return FALSE;
+    return (now - gpu->presentShown) * 1000 / hz < (LONGLONG)gpu->presentIntervalMs ||
+           (turns && page == gpu->visiblePage);
+}
+
+static VP_STATUS present(RB2K_GPU *gpu, const RB2K_IMAGE *image, const RB2K_DD_PRESENT *p, BOOLEAN now)
 {
     RB2K_PRIMARY *primary = &gpu->primary;
     RB2K_GPU_RESULT result;
@@ -191,6 +208,20 @@ static VP_STATUS present(RB2K_GPU *gpu, const RB2K_IMAGE *image, const RB2K_DD_P
         if (!status) ++gpu->presents;
         return status;
     }
+    if (!solid && !now && present_waits(gpu, p->dstY >= primary->height ? 1 : 0)) {
+        /* Held: the newest present replaces an older one, and its own flip is still to come. */
+        gpu->presentPending = *p;
+        gpu->presentHeldPage = p->dstY >= primary->height ? 1 : 0;
+        gpu->presentHeld = TRUE;
+        gpu->heldFlip = 0;
+        ++gpu->queueWait.presentsHeld;
+        if (!gpu->presentArmed) {
+            gpu->presentArmed = TRUE;
+            rb_defer_arm(gpu->presentDefer, gpu->presentIntervalMs + 3);
+        }
+        return NO_ERROR;
+    }
+    if (!now) gpu->presentHeld = FALSE;     /* an older held present is not shown any more */
     if (solid) {
         ULONG i, color = image->defined ? image->color : 0;
         for (i = 0; i < sizeof(span) / sizeof(span[0]); ++i) span[i] = color;
@@ -226,6 +257,7 @@ static VP_STATUS present(RB2K_GPU *gpu, const RB2K_IMAGE *image, const RB2K_DD_P
         }
     }
     if (!solid) gpu->queueWait.copyTicks += rb_counter_ticks(NULL) - copy;
+    if (gpu->chainLive) gpu->presentShown = rb_counter_ticks(NULL);
     ++gpu->presents;
     if (gpu->memoryWidth) {
         /* The desktop in guest memory shows what the host has been sent. A flip
@@ -239,6 +271,29 @@ static VP_STATUS present(RB2K_GPU *gpu, const RB2K_IMAGE *image, const RB2K_DD_P
         return rb_memory_primary_upload(gpu, page, &r);
     }
     return NO_ERROR;
+}
+
+/* Show a held present now, and then the flip that was held with it. Called before anything
+ * reads or writes the chain's pages or the held image, and by the timer. */
+VP_STATUS rb_gpu_present_catch_up(RB2K_GPU *gpu)
+{
+    VP_STATUS status = NO_ERROR;
+    if (gpu->presentHeld) {
+        RB2K_DD_PRESENT p = gpu->presentPending;
+        RB2K_IMAGE *image = find_image(gpu, p.source);
+        gpu->presentHeld = FALSE;
+        gpu->presentCache = 0;
+        if (image && !image->frameFailed && gpu->ready) {
+            status = present(gpu, image, &p, TRUE);
+            if (!status) ++gpu->queueWait.presentsLate;
+        }
+    }
+    if (gpu->heldFlip) {
+        ULONG page = gpu->heldFlip - 1;
+        gpu->heldFlip = 0;
+        if (!status && gpu->selectPage) gpu->selectPage(gpu->adapter, page);
+    }
+    return status;
 }
 
 /* Record a refused draw for d7draw: the step (RB2K_D7_SITE_*), its status
@@ -602,6 +657,11 @@ static VP_STATUS image_request(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
     id = *(PULONG)packet->InputBuffer;
     image = find_image(gpu, id);
     if (!image) return ERROR_INVALID_HANDLE;
+    /* A held present of this image is shown before anything else touches the image. */
+    if (gpu->presentHeld && gpu->presentPending.source == id && packet->IoControlCode != IOCTL_RB2K_DD_PRESENT) {
+        VP_STATUS held = rb_gpu_present_catch_up(gpu);
+        if (held && packet->IoControlCode != IOCTL_RB2K_DD_DESTROY) return held;
+    }
     /* Depth with stencil is never read or written by the processor. */
     if (image->stencil8 && packet->IoControlCode != IOCTL_RB2K_DD_DESTROY) return ERROR_NOT_SUPPORTED;
     if (image->depth16 && packet->IoControlCode != IOCTL_RB2K_DD_READ &&
@@ -801,7 +861,7 @@ static VP_STATUS image_request(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
         if (packet->InputBufferLength != sizeof(RB2K_DD_PRESENT) || packet->OutputBufferLength)
             return ERROR_INVALID_PARAMETER;
         {
-            VP_STATUS shown = present(gpu, image, packet->InputBuffer);
+            VP_STATUS shown = present(gpu, image, packet->InputBuffer, FALSE);
             if (!shown) pace(gpu);
             return shown;
         }
@@ -1091,6 +1151,8 @@ VP_STATUS rb_gpu_surface_reset(RB2K_GPU *gpu)
 {
     VP_STATUS status, frameStatus = NO_ERROR;
     if (VideoPortInterlockedExchange(&gpu->busy, 1)) return ERROR_BUSY;
+    gpu->presentHeld = FALSE;
+    gpu->heldFlip = 0;
     /* Mode changes lose these DirectDraw surfaces even if the transport
      * survives for an OpenGL client. Finish submitted scenes first. */
     if (gpu->d7Frame.target) {

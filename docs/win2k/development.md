@@ -3108,6 +3108,40 @@ the host is busy. While the counter's rate is unknown (it is measured over the f
 after the driver's first stamp) a step is the old stall, and `RippleStallWait = 1` keeps the
 stall always.
 
+### A fullscreen flip chain shows at most one present per 17 ms
+
+With the default VGA primary a present reads the frame back from the host into a VGA page,
+which waits for the host GPU to finish the frame, and the flip then selects the page. A
+program that draws 230 frames a second paid for 230 readbacks, of which a screen shows 60.
+The Windows 98 driver tells the host display about a new frame at most once per 17 ms
+(`docs/win9x/vxd-interface.md`, display updates); this is the same rule on this driver's path.
+
+While a flip chain is live (`chainLive`, set when the pages are acquired, VGA primary only),
+`present` in `gpu_surface.c` holds a present that comes less than `RipplePresentIntervalMs`
+(17) after the last one shown. The frame's draws have already gone to the host; only the
+readback and the copy wait. A newer present replaces a held one. The flip that follows a held
+present is held with it (`select_page` in `rb2kmp.c`), and `scanout_info` goes on reporting the
+page Windows was told is visible. What is held is shown by `rb_gpu_present_catch_up`:
+
+- by the next present that comes after the interval (it is shown itself, the held one dropped);
+- before a lock or a colour fill of one of the chain's pages (the display driver sends
+  `RB2K_RVD_OP_PRIMARY_READ` first, as it does for the desktop in guest memory);
+- before any request that names the held image (a draw into it, its release);
+- by a timer about 20 ms after the hold, in a system worker thread under the transport's
+  lock (`present_deferred`), so the last frame appears when a program stops presenting.
+
+A program that presents to its two pages in turn never has a frame copied into the page on
+the screen: after an odd number of held presents the next one would go there, and it is held
+too. This costs about one frame per update, so the screen got 40 to 48 updates a second in
+3DMark03's game tests on the rig, not 59. A program that copies every frame into the same
+page is held by time only. Windowed presents, the desktop in guest memory and solid-colour
+presents are not held. `RipplePresentIntervalMs` sets the interval in milliseconds; 1 shows
+every present (0 in the registry also does). `D7WAIT` counts `presents_held` and
+`presents_late` (held presents that were shown later, the others were replaced).
+
+A frame rate measured by the program now counts frames drawn, as with vertical sync off on a
+graphics card; the frames shown are the readbacks (`D7WAIT readbacks`).
+
 ## The third texture coordinate's address mode
 
 A volume texture has an address mode for each of its three coordinates. Direct3D 8 and 9 set the

@@ -531,7 +531,8 @@ VP_STATUS rb_gpu_rvd_io(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
         else status = rb_memory_primary_upload(gpu, r->a, &r->u.rect);
         break;
     case RB2K_RVD_OP_PRIMARY_READ:
-        status = rb_memory_primary_read(gpu, r->a);
+        /* Before a lock or fill of a flip chain's page: on the VGA primary, show what is held. */
+        status = gpu->memoryWidth ? rb_memory_primary_read(gpu, r->a) : rb_gpu_present_catch_up(gpu);
         break;
     case RB2K_RVD_OP_GDI_ACCESS:
     case RB2K_RVD_OP_GDI_FLUSH: {

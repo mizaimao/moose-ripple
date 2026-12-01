@@ -127,6 +127,7 @@ typedef struct {
 /* A scene packet: 256 KB, as large as Mesa's own virgl command buffers. Each
  * submit costs a fence, a host batch and a round trip; with draws carrying their
  * vertices as constants, 64 KB held only about ten draws. */
+#define RB2K_PRESENT_INTERVAL_MS 17   /* a 60 Hz screen's frame: what the Windows 98 driver uses */
 #define RB2K_D7_EARLY_WORDS 2048     /* 8 KB: the measured setting (3DMark03 on the rig, 1 Dec 2026) */
 #define RB2K_D7_FRAME_WORDS ((256UL * 1024 - 128) / sizeof(ULONG))
 
@@ -168,6 +169,20 @@ typedef struct {
     RB2K_D7_PROFILE d7Profile;
     RB2K_PS_CONSTANT_STATS psConstantStats;
     RB2K_QUEUE_WAIT_STATS queueWait;
+    /* A live flip chain on the VGA primary shows at most one present per presentIntervalMs
+     * (gpu_surface.c): a present inside the interval is held (the newest one replaces an older),
+     * and so is the flip that follows it. The next present past the interval, a lock or fill of
+     * the pages, or the timer (presentDefer) shows what is held. */
+    ULONG presentIntervalMs;         /* RipplePresentIntervalMs; 0 shows every present */
+    PVOID presentDefer;
+    BOOLEAN presentArmed, chainLive, presentHeld;
+    ULONG presentHeldPage, heldFlip; /* heldFlip: the held flip's page + 1, 0 none */
+    ULONG presentLastPage;           /* the page of the chain's last present, held or shown */
+    ULONG visiblePage;               /* the page the VGA display start selects */
+    RB2K_DD_PRESENT presentPending;
+    LONGLONG presentShown;           /* when the chain's last present was shown, in counter ticks */
+    void (*selectPage)(PVOID adapter, ULONG page);
+    PVOID adapter;
     BOOLEAN stallWait;       /* RippleStallWait: wait with VideoPortStallExecution as before (gpu_transport.c) */
     ULONG d7EarlyWords;      /* send an open frame's words ahead from this many on; 0 never */
     RB2K_D7_TIME *d7Measure; /* set only during a serialized native operation */
@@ -385,6 +400,7 @@ VP_STATUS rb_gl_finish(RB2K_GPU *gpu);
 BOOLEAN rb_gpu_destroy_image(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG id);
 VP_STATUS rb_gpu_surface_io(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet);
 VP_STATUS rb_gpu_surface_reset(RB2K_GPU *gpu);
+VP_STATUS rb_gpu_present_catch_up(RB2K_GPU *gpu);
 VP_STATUS rb_gpu_rvd_io(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet);
 void rb_gpu_rvd_sweep(RB2K_GPU *gpu);
 #endif

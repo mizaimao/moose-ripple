@@ -142,6 +142,7 @@ change.
 | `RippleD3D9` | 1 | the Direct3D 9 driver interface (with `RippleVertexShaders` 1); 0 leaves Direct3D 9 programs on the DirectX 8 level interface |
 | `RippleHostBuffers` | 1 | vertex and index buffers kept on the host GPU for draws with a vertex shader (with `RippleVertexShaders` 1); 0 sends the vertices with every draw |
 | `RippleD3D7EarlyWords` | 2048 | a frame's draw commands go to the host ahead of the frame's end once this many command words have gathered and the host is idle; 0 sends them only at the end |
+| `RipplePresentIntervalMs` | 17 | a fullscreen Direct3D program on the default desktop shows at most one frame per this many milliseconds (the frames between are drawn but not copied to the screen); 1 shows every frame |
 | `RippleTextureMB` | 256 | host memory for Direct3D textures, in megabytes (16 to 1024); past it the textures drawn longest ago are freed and uploaded again when next drawn |
 
 `RippleHardwareCursor`, `RippleGpuDesktop`, `RippleDirectDrawGpuSurfaces`,
