@@ -311,7 +311,12 @@ union fence_request_data {
 struct fence_slot { union fence_request_data cmd; struct gpu_ctrl_hdr reply; };
 static struct fence_slot *fences;
 static u32 fences_phys, fences_busy, async_failed;
-static u32 regular_done, regular_bytes;
+static u32 regular_done, regular_bytes, last_isr_read;
+/* Requests that go out together (late_work): each in a fence slot's descriptor pair that is
+   free, with memory of its own, told to the host by one notification and waited for once. */
+#define TRAIN_BYTES 8192UL                      /* (a request that names 500 pieces of a buffer's memory) */
+static u8  *train_buf;
+static u32  train_phys, train_mask, train_on, train_failed;
 /* Active until retirement, even after the used head was consumed by another command. */
 static struct {
     u32 head, fence, slot, serial, generation, owner, start;
@@ -544,7 +549,17 @@ static void drain_control(void)
             submit_flying = 0;
         } else if (!(id & 1) && id + 1 < q->size && id < QUEUE_SIZE) {
             u32 slot = id / 2 - 1;
-            if (fences_busy & (1UL << slot)) {
+            if (train_mask & (1UL << slot)) {
+                const struct gpu_ctrl_hdr *r = (const struct gpu_ctrl_hdr *)
+                    (train_buf + (slot + 1) * TRAIN_BYTES - sizeof(*r));
+                if (e->len != sizeof(*r) || r->type != GPU_RESP_OK_NODATA) {
+                    dbg("rvd: request "); dbg_hex(*(u32 *)(train_buf + slot * TRAIN_BYTES));
+                    dbg(" answered "); dbg_hex(r->type); dbg("\r\n");
+                    train_failed = 1;
+                }
+                train_mask &= ~(1UL << slot);
+                fences_busy &= ~(1UL << slot);
+            } else if (fences_busy & (1UL << slot)) {
                 struct fence_slot *s = &fences[slot];
                 int ok = e->len == sizeof(s->reply) && s->reply.type == GPU_RESP_OK_NODATA &&
                          (s->reply.flags & 1) && s->reply.fence_lo == s->cmd.hdr.fence_lo &&
@@ -566,10 +581,19 @@ static void drain_control(void)
         }
         q->last_used++;
     }
-    /* Not while a submission is out: a register read stands still until the host has done it,
-       and the caller may only be asking whether a fence is back. */
-    if (!submit_flying)
-        (void)rd8(isr, 0);
+    /* The card's interrupt state is read to take back whatever it has latched; its line is
+       switched off (quiet_interrupt), so nothing waits for that, and every read is a trip out
+       of the guest that stands until QEMU's main thread is free: after each answer it was a
+       quarter of the samples in 3DMark03's second CPU test on the reference host. A few times
+       a second is enough. Never while a submission is out (the read would stand until the host
+       has done it, and the caller may only be asking whether a fence is back). */
+    if (!submit_flying) {
+        u32 now = vmm_time_ms();
+        if (now - last_isr_read >= 250) {
+            last_isr_read = now;
+            (void)rd8(isr, 0);
+        }
+    }
 }
 
 /* Before anything else goes to the device: the submission that is out has to be answered. */
@@ -589,6 +613,56 @@ static int wait_submit(void)
     return 1;
 }
 
+/* The requests of a train that are out: the host is told, then all are waited for. */
+static int train_flush(void)
+{
+    u32 start = vmm_time_ms(), spins = 0;
+    if (!train_mask)
+        return 1;
+    kick();
+    while (train_mask) {
+        drain_control();
+        if (train_mask && (++spins & 0xFFF) == 0 && vmm_time_ms() - start > timeout_ms) {
+            dbg("rvd: no answer yet to buffer requests: nothing goes to the device until it comes\r\n");
+            stalled = 1;
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* While a train is made up (train_on): the request in req_buf goes into a free slot instead
+   of out, and counts as answered "ok"; what the host really said is read when the train comes
+   back (drain_control), and a refusal is only logged. 0 when the request has to go the usual
+   way (no slot even after sending what is out, or too long). */
+static int train_add(u32 req_len)
+{
+    u32 slot, slots = FENCE_SLOTS - 1, pass;      /* (not SUBMIT_HEAD's pair) */
+    struct gpu_ctrl_hdr *r;
+
+    if (!train_buf || ctrlq.size != QUEUE_SIZE || req_len > TRAIN_BYTES - sizeof(*r))
+        return 0;
+    for (pass = 0; pass < 2; pass++) {
+        for (slot = slots; slot-- > 0; )          /* from the top: fences take theirs from below */
+            if (!(fences_busy & (1UL << slot))) {
+                u8 *m = train_buf + slot * TRAIN_BYTES;
+                r = (struct gpu_ctrl_hdr *)(m + TRAIN_BYTES - sizeof(*r));
+                copy(m, req_buf, (req_len + 3) & ~3UL);
+                zero(r, sizeof(*r));
+                fences_busy |= 1UL << slot;
+                train_mask |= 1UL << slot;
+                enqueue_quiet((u16)((slot + 1) * 2), train_phys + slot * TRAIN_BYTES, req_len,
+                              train_phys + (slot + 1) * TRAIN_BYTES - sizeof(*r), sizeof(*r));
+                ((struct gpu_ctrl_hdr *)resp_buf)->type = GPU_RESP_OK_NODATA;
+                return 1;
+            }
+        if (!train_flush())
+            return 0;
+        drain_control();
+    }
+    return 0;
+}
+
 /* The main request remains synchronous. Its dedicated descriptors and pages can be reused
    only once its own used-ring entry has arrived, even if a queued fence completes first. */
 static u32 command(u32 req_len, u32 resp_len)
@@ -596,6 +670,10 @@ static u32 command(u32 req_len, u32 resp_len)
     struct vq *q = &ctrlq;
     u32 start, spins = 0;
     if (stalled || !wait_submit())
+        return 0;
+    if (train_on && resp_len == sizeof(struct gpu_ctrl_hdr) && train_add(req_len))
+        return resp_len;
+    if (train_mask && !train_flush())           /* (one too long for a slot: after the others) */
         return 0;
     regular_done = 0;
     enqueue_pair(0, req_phys, req_len, resp_phys, resp_len);
@@ -708,6 +786,7 @@ static int start_transport(void)
     if (rd8(common, CC_DEVICE_STATUS) != 0)
         return 0;
     fences_busy = regular_done = async_failed = 0;
+    train_mask = train_on = train_failed = 0;
     submit_flying = submit_failed = 0;
     wr8(common, CC_DEVICE_STATUS, STATUS_ACKNOWLEDGE);
     wr8(common, CC_DEVICE_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
@@ -735,6 +814,8 @@ static int start_transport(void)
     }
     if (!req_buf)
         req_buf = (u8 *)vmm_alloc_contig(REQ_PAGES, &req_phys);
+    if (!train_buf)                             /* without it each request is waited for, as before */
+        train_buf = (u8 *)vmm_alloc_contig((FENCE_SLOTS * TRAIN_BYTES + 4095) >> 12, &train_phys);
     if (!sub_buf)                               /* without it submissions are waited for, as before */
         sub_buf = (u8 *)vmm_alloc_contig(REQ_PAGES + 1, &sub_phys);
     if (!resp_buf)
@@ -976,6 +1057,15 @@ static void drop_gpu_page(void)
 static u16 late[LATE_MAX];
 static u32 nlate, late_busy;
 
+/* Every new and every released buffer waits for late_work, also when no submission is out:
+   the requests then go as one train with the others of its stretch (three round trips to the
+   host for a new buffer and two for a released one otherwise). Not without the train's
+   memory, and not when requests are not waited for at all (a test's setting). */
+static int late_always(void)
+{
+    return submit_flying || (train_buf && ctrlq.size == QUEUE_SIZE && timeout_ms != RVD_TIMEOUT_AT_ONCE);
+}
+
 static void buffer_destroy(struct buffer *b, int detach)
 {
     u32 id = (u32)(b - buffers) + 1;
@@ -1053,6 +1143,11 @@ static void late_work(void)
         return;
     late_busy = 1;                              /* the requests below come back through command() */
     nlate = 0;
+    /* They go out as one train: three requests for a new buffer and two for a released one,
+       each waited for alone, were 25 trips to the host and back in a frame of 3DMark03's second
+       CPU test, a quarter of that frame on the reference host (stack samples: the guest in the
+       notification write and in the register read after each answer). */
+    train_on = timeout_ms != RVD_TIMEOUT_AT_ONCE;
     for (i = 0; i < n && !stalled; i++) {
         struct buffer *b = &buffers[late[i] - 1];
         if (!b->context || b->context == ZOMBIE)
@@ -1070,6 +1165,12 @@ static void late_work(void)
         }
         if (b->dying)
             buffer_destroy(b, 1);
+    }
+    train_on = 0;
+    train_flush();
+    if (train_failed) {
+        dbg("rvd: the host refused a request about a buffer (above)\r\n");
+        train_failed = 0;
     }
     late_busy = 0;
 }
@@ -1102,7 +1203,7 @@ static u32 buffer_create(const struct rvd_buffer_create *c, struct rvd_buffer *o
     b->dying = b->unborn = 0;
     if (submit_flying)
         drain_control();
-    if (submit_flying && !stalled && !late_busy && nlate < LATE_MAX) {
+    if (late_always() && !stalled && !late_busy && nlate < LATE_MAX) {
         b->unborn = 1;                          /* the host is told later (late_work) */
         b->make = *c;
         late[nlate++] = (u16)id;
@@ -2694,7 +2795,9 @@ static u32 dispatch(struct dioc *p)
             *p->returned = n;
         return 0;
     }
-    if (nlate && !late_busy) {                  /* buffers released while a submission was out */
+    /* Buffers made or released since the host was last told. Not before another such call:
+       Mesa makes and releases several in a row, and they go to the host together. */
+    if (nlate && !late_busy && p->code != RVD_BUFFER_CREATE && p->code != RVD_BUFFER_DESTROY) {
         drain_control();
         if (!submit_flying)
             late_work();
@@ -2877,7 +2980,8 @@ static u32 dispatch(struct dioc *p)
         if (submit_flying)
             drain_control();
         i = (u32)(b - buffers) + 1;
-        if (submit_flying && !stalled && !b->dying && nlate < LATE_MAX && i != gpu_page && i != visible) {
+        if (late_always() && !stalled && !late_busy && !b->dying && nlate < LATE_MAX && i != gpu_page &&
+            i != visible) {
             b->dying = 1;                       /* released later (late_work) */
             late[nlate++] = (u16)i;
             break;

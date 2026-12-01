@@ -139,6 +139,8 @@ DirectDraw and Direct3D driver; these four `build.sh` makes, in `build/win9x/`) 
   Checked 2026-11-15 on a Windows 98 SE install that had run on a Cirrus card, before
   `rippledd.dll` was in the INF: after the restart the desktop runs on our driver and OpenGL
   programs find `ripplegl.dll` (on a host without 3D, Mesa's software renderer).
+  Where you write QEMU's arguments yourself, add `ioeventfd=on` to that device (a per cent or two in
+  processor-bound programs, see "Trips to the host that only cost time").
 - **Replacing another display driver:** Display Properties > Settings > Advanced > Adapter >
   Change > Have Disk, and the same folder.
 - **UTM (macOS, x86 emulated):** display `virtio-vga-gl`, machine `pc` (i440fx), one CPU, and
@@ -285,6 +287,44 @@ host's over each whole scene:
 Time a benchmark only with the controller off, and check the clock anyway: the guest's
 elapsed time for a scene against the host's (the once-a-second `RFRAMES ms=` lines of
 `rframes.exe` in the debug log, stamped with the host's clock).
+
+## Trips to the host that only cost time (2026-12-01)
+
+Every touch of one of the card's registers takes the guest's processor out to QEMU and back,
+and stands there for as long as QEMU's main thread is busy. Stack samples of 3DMark03's second
+CPU test on the Proxmox host (the guest stopped 600 times through QEMU's monitor, its
+registers and stack read) found 42% of the samples in two such places in the mini-VDD: the
+notification write, and the read of the card's interrupt state after each answer. What was
+done about it:
+
+- **A buffer's requests go to the host together.** The host learns of a new buffer by three
+  requests and forgets a released one by two; each was sent and waited for alone. Now every
+  creation and release is only noted (the program has its memory and handle at once), and the
+  requests of a stretch go out as one train before the next call that needs the host to know:
+  each in a free descriptor pair with memory of its own, one notification, one wait. A request
+  the host refuses is reported in the log only.
+- **The interrupt state is read a few times a second**, not after each answer. The card's
+  interrupt line is switched off in its PCI command register, so nothing depends on that read.
+- **`ioeventfd=on` on the display device** (advice for the host, not a driver change):
+  `-device virtio-vga-gl,...,ioeventfd=on` lets a notification return at once instead of
+  waiting for QEMU's main thread. QEMU leaves it off for this device by default.
+
+Each step moved less than the samples promised, because the time the guest no longer stands
+in one place it partly stands in the next wait for the host. Same host, USB controller off,
+one run each, guest clock 0.9997 to 0.9998:
+
+| | CPU test 1, fps | CPU test 2, fps | CPU score | Wings of Fury, fps | 3DMarks |
+|---|---:|---:|---:|---:|---:|
+| Before | 262.2 | 41.6 | 2,351 | 489.6 | 29,680 |
+| Before, with `ioeventfd=on` | 267.5 | 42.3 | 2,393 | 486.9 | 29,685 |
+| Requests together, interrupt state read rarely | 271.1 | 43.1 | 2,432 | 492.9 | 29,807 |
+| The same, with `ioeventfd=on` | 270.5 | 43.0 | 2,427 | 498.4 | 29,917 |
+
+In the samples the mini-VDD's share went from 42% to 16%, all of the rest in the notification
+write; with `ioeventfd=on` that write returns at once, and the CPU tests still do not move:
+what is left of their frame is the program, Microsoft's runtime and the wait for the host's
+answer itself. The other three game tests keep that host's GPU 91 to 93% busy and do not move
+either.
 
 ## Things learnt the hard way
 
