@@ -3072,6 +3072,18 @@ flip. `d9full readback` checks every RGB pixel in eight changing frames per back
 with an offscreen render-target read between flips. Run the fullscreen checks with the test
 window in front.
 
+### The draw queue goes to the miniport by its address
+
+The display driver gathers draw records and vertex uploads in a queue of up to 256 KiB and
+hands it to the miniport with one request. A buffered request copies its input into a system
+buffer first: in 3DMark03's CPU Test 2 that was 20 MB a frame in 108 requests, on top of the
+copies the two drivers make themselves. With `IOCTL_RB2K_D3D7_DRAWS_AT` the request carries
+only the queue's address and length, and the miniport reads the queue where it is, in the
+calling thread at PASSIVE_LEVEL, before the request returns. The miniport offers it with the
+capability bit `RB2K_DD_DRAWS_AT`; a display driver paired with an older miniport, or with
+`RippleDrawsByCopy = 1`, sends the buffered request as before. The address must be a kernel
+one.
+
 ### Sending a frame's draws ahead of its end
 
 The miniport gathers a frame's host commands in one packet of up to 256 KiB. It used to send
