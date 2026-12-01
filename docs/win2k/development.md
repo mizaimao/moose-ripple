@@ -3095,6 +3095,19 @@ page selections (`flips`, `flip_us`), first notifications of a request (`kicks`,
 repeats while waiting (`nudges`, `nudge_us`), the stalls between looks at the queue (`polls`)
 and the packets sent ahead (`early_submits`). All are totals since the guest started.
 
+### The step of a wait
+
+A request that is waited for looks at the control queue's used ring in a loop. The loop used
+`VideoPortStallExecution(10)` between looks. In an XP guest under QEMU that call took 100 to
+150 us (wait time over looks, rig profile), so each answer was seen that much late, and a
+present waits for three requests. A step now executes eight `PAUSE` instructions and reads
+the cycle counter, which does not leave the guest; the time waited, in 10 us units, drives the
+repeat notifications and the ten-second timeout as before. A repeat notification is
+scheduled from the moment it returns, because the register write itself can take as long as
+the host is busy. While the counter's rate is unknown (it is measured over the first second
+after the driver's first stamp) a step is the old stall, and `RippleStallWait = 1` keeps the
+stall always.
+
 ## The third texture coordinate's address mode
 
 A volume texture has an address mode for each of its three coordinates. Direct3D 8 and 9 set the

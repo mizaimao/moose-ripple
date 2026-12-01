@@ -76,13 +76,42 @@ static void ring(RB2K_GPU *gpu, PUSHORT doorbell, USHORT number, BOOLEAN repeat)
     }
 }
 
+/* The clock of one wait. VideoPortStallExecution(10) between looks at the queue took 100 to
+ * 150 us in an XP guest under QEMU (rig profile of 1 December 2026), so every answer was
+ * seen that much late. A step now pauses the processor a few times and reads the cycle
+ * counter, which does not leave the guest; polls stays the time waited in 10 us units for
+ * the nudges and the timeout. Without a known counter rate (the first second after the
+ * first stamp may give none) or with RippleStallWait = 1 a step is the old stall. */
+typedef struct { LONGLONG start, hz; ULONG polls; } WAIT;
+
+static void wait_start(RB2K_GPU *gpu, WAIT *w)
+{
+    w->polls = 0;
+    w->hz = 0;
+    w->start = 0;
+    if (!gpu->stallWait) w->start = rb_counter_ticks(&w->hz);
+}
+
+static void wait_step(WAIT *w)
+{
+    ULONG i, units;
+    if (w->hz <= 0) {
+        VideoPortStallExecution(10);
+        ++w->polls;
+        return;
+    }
+    for (i = 0; i < 8; ++i) __builtin_ia32_pause();
+    units = (ULONG)((rb_counter_ticks(NULL) - w->start) * 100000 / w->hz);
+    if (units > w->polls) w->polls = units;
+}
+
 static void nudge(RB2K_GPU *gpu, NUDGE *n, ULONG polls)
 {
     ++gpu->queueWait.polls;
-    if (polls != n->at) return;
+    if (polls < n->at) return;
     ring(gpu, gpu->doorbell, 0, TRUE);
     if (n->step < NudgeLongest) n->step = n->step*2 < NudgeLongest ? n->step*2 : NudgeLongest;
-    n->at += n->step;
+    n->at = polls + n->step;    /* from now: the write itself may have taken long */
 }
 
 void rb_gpu_find(RB2K_GPU *gpu, PVOID extension, ULONG slot,
@@ -294,7 +323,7 @@ static VP_STATUS submit_chain(RB2K_GPU *gpu, ULONG offset, USHORT number, USHORT
     volatile AVAILABLE *available = (AVAILABLE *)(gpu->dma + offset + Avail);
     volatile USED_RING *used = (USED_RING *)(gpu->dma + offset + Used);
     USHORT slot = *index % entries, next = (USHORT)(*index + 1);
-    ULONG i;
+    WAIT w;
     NUDGE n;
     available->ring[slot] = 0;
     VideoPortInterlockedExchange(&gpu->barrier, 0);
@@ -302,10 +331,11 @@ static VP_STATUS submit_chain(RB2K_GPU *gpu, ULONG offset, USHORT number, USHORT
     VideoPortInterlockedExchange(&gpu->barrier, 0);
     ring(gpu, doorbell, number, FALSE);
     nudge_start(&n);
-    for (i = 0; used->index == *index; ++i) {
-        if (i == 1000000) { gpu->ready = FALSE; return ERROR_TIMEOUT; }
-        VideoPortStallExecution(10);
-        if (doorbell == gpu->doorbell) nudge(gpu, &n, i+1);
+    wait_start(gpu, &w);
+    while (used->index == *index) {
+        if (w.polls >= 1000000) { gpu->ready = FALSE; return ERROR_TIMEOUT; }
+        wait_step(&w);
+        if (doorbell == gpu->doorbell) nudge(gpu, &n, w.polls);
     }
     VideoPortInterlockedExchange(&gpu->barrier, 0);
     if (used->index != next || used->ring[slot].id != 0 || used->ring[slot].length > capacity) {
@@ -401,7 +431,7 @@ VP_STATUS rb_gpu_poll_scenes(RB2K_GPU *gpu)
 static VP_STATUS wait_job(RB2K_GPU *gpu, RB2K_D7_SUBMISSION *job, BOOLEAN throttling)
 {
     LONGLONG start, elapsed;
-    ULONG polls;
+    WAIT w;
     NUDGE n;
     VP_STATUS status;
     if (!job->image) return NO_ERROR;
@@ -409,10 +439,11 @@ static VP_STATUS wait_job(RB2K_GPU *gpu, RB2K_D7_SUBMISSION *job, BOOLEAN thrott
     if (status || !job->image) return status;
     start = rb_counter_ticks(NULL);
     nudge_start(&n);
-    for (polls = 0; job->image; ++polls) {
-        if (polls == 1000000) return control_error(gpu, ERROR_TIMEOUT);
-        VideoPortStallExecution(10);
-        nudge(gpu, &n, polls+1);
+    wait_start(gpu, &w);
+    while (job->image) {
+        if (w.polls >= 1000000) return control_error(gpu, ERROR_TIMEOUT);
+        wait_step(&w);
+        nudge(gpu, &n, w.polls);
         status = collect_control(gpu, 0, NULL, NULL);
         if (status) return status;
     }
@@ -518,7 +549,8 @@ VP_STATUS rb_gpu_submit_extents(RB2K_GPU *gpu, const void *request, ULONG bytes,
                                 void *reply, ULONG capacity, PULONG received)
 {
     DESCRIPTOR *desc;
-    ULONG i, polls;
+    ULONG i;
+    WAIT w;
     BOOLEAN done = FALSE;
     VP_STATUS status;
     LONGLONG start = 0;
@@ -560,12 +592,13 @@ VP_STATUS rb_gpu_submit_extents(RB2K_GPU *gpu, const void *request, ULONG bytes,
         NUDGE n;
         publish_control(gpu, 0);
         nudge_start(&n);
-        for (polls = 0; ; ++polls) {
+        wait_start(gpu, &w);
+        for (;;) {
             status = collect_control(gpu, capacity, received, &done);
             if (status || done) break;
-            if (polls == 1000000) { status = control_error(gpu, ERROR_TIMEOUT); break; }
-            VideoPortStallExecution(10);
-            nudge(gpu, &n, polls+1);
+            if (w.polls >= 1000000) { status = control_error(gpu, ERROR_TIMEOUT); break; }
+            wait_step(&w);
+            nudge(gpu, &n, w.polls);
         }
     }
     if (gpu->d7Measure) {
