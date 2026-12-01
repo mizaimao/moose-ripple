@@ -83,12 +83,15 @@ typedef struct {
  * the copy into the VGA page, flipTicks the page selections. Notifications of the control queue:
  * the first of a request (kicks), repeats while waiting (nudges), with the time inside the
  * register write, and the 10 us stalls between looks at the queue (polls). earlySubmits counts
- * the parts of a frame sent ahead of its end (RippleD3D7EarlyWords). */
+ * the parts of a frame sent ahead of its end (RippleD3D7EarlyWords). statesSent and statesKept
+ * count the state blocks of host-buffer draws (viewport, vertex constants, buffer bindings,
+ * sampler bindings): sent, and left out because the context already had the same. */
 typedef struct {
     LONGLONG frequency;
     LONGLONG attachTicks, transferTicks, detachTicks, copyTicks;
     LONGLONG kickTicks, nudgeTicks, flipTicks;
     ULONG readbacks, kicks, nudges, flips, polls, earlySubmits;
+    ULONG statesSent, statesKept;
 } RB2K_QUEUE_WAIT_STATS;
 enum { RB2K_D7_SITE_RECORD = 1, RB2K_D7_SITE_PROGRAM, RB2K_D7_SITE_DEPTH, RB2K_D7_SITE_TEXTURE,
        RB2K_D7_SITE_VERTEX, RB2K_D7_SITE_COMMAND, RB2K_D7_SITE_STEP = 16 };   /* STEP + step in the draw */

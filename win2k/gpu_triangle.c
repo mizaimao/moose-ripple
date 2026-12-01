@@ -887,6 +887,7 @@ static BOOLEAN states(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image,
     RB2K_D7_STATE *s = &image->d7;
     ULONG words[96], n = 0, slot, key[6], state, i;
     char text[ShaderText];
+    gpu->d8Tail.image = 0;      /* this draw sets the states a host-buffer draw compares (tail_block) */
     if (!s->pipeline) {
         if (!rb_gpu_frame_words(gpu,r,image,pipeline,sizeof(pipeline)/sizeof(*pipeline))) return FALSE;
         s->pipeline = TRUE;
@@ -1463,6 +1464,45 @@ static BOOLEAN plain_elements(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *ima
 
 /* The renderer keeps fragment constants on the colour image's context. A
  * fixed-function draw that writes the same slot invalidates this copy above. */
+/* The state blocks of a draw from host buffers. A colour context keeps what it was sent, so a
+ * block equal to the last one sent there is left out. Every other draw path sets these states
+ * itself and forgets what is known here (tail_forget). force: an object the block names was
+ * made again under its handle. */
+enum { TailView, TailConstants, TailBuffers, TailSamplers, TailKinds };
+
+static void tail_forget(RB2K_GPU *gpu)
+{
+    gpu->d8Tail.image = 0;
+}
+
+static BOOLEAN tail_block(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image, ULONG kind,
+                          const ULONG *words, ULONG count, BOOLEAN force)
+{
+    ULONG *kept = kind == TailView ? gpu->d8Tail.view : kind == TailConstants ? gpu->d8Tail.constants :
+                  kind == TailBuffers ? gpu->d8Tail.buffers : gpu->d8Tail.samplers;
+    ULONG room = (kind == TailView ? sizeof(gpu->d8Tail.view) : kind == TailConstants ? sizeof(gpu->d8Tail.constants) :
+                  kind == TailBuffers ? sizeof(gpu->d8Tail.buffers) : sizeof(gpu->d8Tail.samplers)) / sizeof(ULONG);
+    ULONG i;
+    if (!count) return TRUE;
+    if (gpu->d8Tail.image != image->id) {
+        for (i = 0; i < TailKinds; ++i) gpu->d8Tail.count[i] = 0;
+        gpu->d8Tail.image = image->id;
+    }
+    if (!force && count == gpu->d8Tail.count[kind] &&
+        VideoPortCompareMemory(kept, (PVOID)words, count * sizeof(ULONG)) == count * sizeof(ULONG)) {
+        ++gpu->queueWait.statesKept;
+        return TRUE;
+    }
+    gpu->d8Tail.count[kind] = 0;
+    if (!rb_gpu_frame_words(gpu, r, image, words, count)) return FALSE;
+    if (count <= room) {
+        VideoPortMoveMemory(kept, (PVOID)words, count * sizeof(ULONG));
+        gpu->d8Tail.count[kind] = count;
+    }
+    ++gpu->queueWait.statesSent;
+    return TRUE;
+}
+
 static BOOLEAN same_ps_constants(const RB2K_D7_STATE *s, const RB2K_D3D8_DRAW *d)
 {
     ULONG i, k;
@@ -1500,7 +1540,10 @@ BOOLEAN rb_gpu_d8_draw(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image, con
     ULONG stride = shaded ? d->vertexWords / 4 : lit ? 4 + (sets ? sets : 1) : 3 + sets, perVertex = 4 * stride;
     ULONG total = 28 + (d->transform || d->scissorOn ? 4 : 0) + extra + perVertex * count, *p;
     ULONG width = dimension_bits(image->width), height = dimension_bits(image->height);
+    ULONG *tail = NULL, *constantsAt = NULL, *buffersAt = NULL;     /* a buffered draw's blocks in the scratch */
+    BOOLEAN compare = buffered && !gpu->d8RepeatStates, rebound = FALSE;
     gpu->d8Step = 1;
+    if (!compare) tail_forget(gpu);
     if (!rb_gpu_prepare_target(gpu, r, image)) return FALSE;
     if (buffered) {
         /* The buffers the draw reads are attached to this colour context before its commands;
@@ -1517,6 +1560,7 @@ BOOLEAN rb_gpu_d8_draw(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image, con
         if (!rb_gpu_frame_words(gpu,r,image,pipeline,sizeof(pipeline)/sizeof(*pipeline))) return FALSE;
         s->pipeline = TRUE;
         s->boundElements = 0;
+        tail_forget(gpu);
     }
     gpu->d8Step = 2;
     if (shaded) {
@@ -1615,7 +1659,10 @@ BOOLEAN rb_gpu_d8_draw(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image, con
         key[0] = d->samplers[k]; key[1] = d->borders[k];
         slot = cache_slot_busy(gpu, RB2K_CACHE_PS_SAMPLER, &s->psSampler, RB2K_D8_SAMPLER_KEYS, key, 2, &state, busy);
         busy |= 1UL << slot;
-        if (state != Hit) n += sampler_words(words + n, PsSamplerBase + slot, state, d->samplers[k], d->borders[k]);
+        if (state != Hit) {
+            n += sampler_words(words + n, PsSamplerBase + slot, state, d->samplers[k], d->borders[k]);
+            rebound = TRUE;
+        }
         h[k] = PsSamplerBase + slot;
         views[k] = PsViewBase + k;
         if (s->psViews[k] != textures[k]->id) {
@@ -1627,6 +1674,7 @@ BOOLEAN rb_gpu_d8_draw(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image, con
             words[n++] = (textures[k]->levels - 1) << 8;   /* all mipmap levels */
             words[n++] = 0x688; /* identity swizzle */
             s->psViews[k] = textures[k]->id;
+            rebound = TRUE;
         }
         /* Nothing to send when the sampler and view are already current. */
         if (n && !rb_gpu_frame_words(gpu, r, image, words, n)) return FALSE;
@@ -1641,13 +1689,18 @@ BOOLEAN rb_gpu_d8_draw(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image, con
         words[n++] = VIRGL_CMD0(VIRGL_CCMD_SET_SAMPLER_VIEWS,0,VIRGL_SET_SAMPLER_VIEWS_SIZE(stages));
         words[n++] = FragmentStage; words[n++] = 0;
         for (k = 0; k < stages; ++k) words[n++] = views[k];
-        if (!rb_gpu_frame_words(gpu, r, image, words, n)) return FALSE;
+        if (compare ? !tail_block(gpu, r, image, TailSamplers, words, n, rebound) :
+                      !rb_gpu_frame_words(gpu, r, image, words, n)) return FALSE;
         n = 0;
         /* The fixed-function draws bind their own slots again next time. */
         s->boundSamplers = s->boundViews = 0;
     }
     gpu->d8Step = 8;
-    p = rb_gpu_frame_reserve(gpu, r, image, total);
+    if (compare && total <= sizeof(gpu->d8Tail.scratch) / sizeof(ULONG)) p = tail = gpu->d8Tail.scratch;
+    else {
+        tail_forget(gpu);
+        p = rb_gpu_frame_reserve(gpu, r, image, total);
+    }
     if (!p) return FALSE;
     *p++ = VIRGL_CMD0(VIRGL_CCMD_SET_VIEWPORT_STATE,0,VIRGL_SET_VIEWPORT_STATE_SIZE(1));
     *p++ = 0;
@@ -1676,6 +1729,7 @@ BOOLEAN rb_gpu_d8_draw(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image, con
         *p++ = VIRGL_CMD0(VIRGL_CCMD_SET_SCISSOR_STATE,0,VIRGL_SET_SCISSOR_STATE_SIZE(1));
         *p++ = 0; *p++ = x0 | y0 << 16; *p++ = x1 | y1 << 16;
     }
+    constantsAt = p;
     *p++ = VIRGL_CMD0(VIRGL_CCMD_SET_CONSTANT_BUFFER,0,6+extra+perVertex*count);
     *p++ = VertexStage; *p++ = 0;
     /* w: where a vertex program's vertices start, or the point constants after the vertices and lights. */
@@ -1762,8 +1816,10 @@ BOOLEAN rb_gpu_d8_draw(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image, con
         *p++ = scaled ? d->pointScale[2] : 0; *p++ = 0;
     }
     if (buffered) {
+        ULONG *drawAt;
         /* Each stream's buffer with its stride and the offset of vertex zero (a stream not given
          * has no buffer), the index buffer, and the draw as Direct3D named it. */
+        buffersAt = p;
         *p++ = VIRGL_CMD0(VIRGL_CCMD_SET_VERTEX_BUFFERS,0,VIRGL_SET_VERTEX_BUFFERS_SIZE(streams));
         for (k = 0; k < streams; ++k) {
             BOOLEAN given = (bd->streams & (1UL << k)) != 0;
@@ -1775,6 +1831,7 @@ BOOLEAN rb_gpu_d8_draw(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image, con
             *p++ = VIRGL_CMD0(VIRGL_CCMD_SET_INDEX_BUFFER,0,VIRGL_SET_INDEX_BUFFER_SIZE(1));
             *p++ = rb_gpu_buffer(gpu, bd->indexBuffer)->id; *p++ = bd->indexSize; *p++ = bd->indexOffset;
         }
+        drawAt = p;
         *p++ = VIRGL_CMD0(VIRGL_CCMD_DRAW_VBO,0,VIRGL_DRAW_VBO_SIZE);
         *p++ = bd->start; *p++ = bd->count; *p++ = bd->mode; *p++ = bd->indexSize ? 1 : 0; *p++ = 1;
         *p++ = bd->indexSize ? (ULONG)bd->bias : 0; *p++ = 0;
@@ -1782,6 +1839,11 @@ BOOLEAN rb_gpu_d8_draw(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image, con
         *p++ = bd->indexSize ? bd->minIndex : bd->start;
         *p++ = bd->indexSize ? bd->maxIndex : bd->start + bd->count - 1;
         *p++ = 0;
+        /* From the scratch: the blocks the context does not have yet, then the draw. */
+        if (tail && (!tail_block(gpu, r, image, TailView, tail, (ULONG)(constantsAt - tail), FALSE) ||
+                     !tail_block(gpu, r, image, TailConstants, constantsAt, (ULONG)(buffersAt - constantsAt), FALSE) ||
+                     !tail_block(gpu, r, image, TailBuffers, buffersAt, (ULONG)(drawAt - buffersAt), FALSE) ||
+                     !rb_gpu_frame_words(gpu, r, image, drawAt, (ULONG)(p - drawAt)))) return FALSE;
         ++gpu->d7Profile.bufferDraws;
         image->uniform = FALSE;
         return TRUE;
