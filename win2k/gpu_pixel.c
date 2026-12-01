@@ -201,6 +201,22 @@ ULONG *rb_gpu_frame_reserve(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image
     }
     if (gpu->d7Frame.target != image && !rb_gpu_frame_flush(gpu, r)) return NULL;
     if (count > capacity-gpu->d7Frame.count && !submit_frame(gpu, r, FALSE)) return NULL;
+    /* Send what the frame has so far, so that the host runs it while the guest builds the
+     * rest, but only to a host that has taken every earlier packet: a notification to a busy
+     * QEMU stands still until it is done, and a frame cut into many small packets pays that
+     * each time (CPU Test 2 fell from 33 to 21 fps without this condition). The words asked
+     * for here stay behind for the frame's last, fenced packet. */
+    if (gpu->d7EarlyWords && gpu->d7Frame.count >= gpu->d7EarlyWords) {
+        if (gpu->d7Flight.pending) {
+            r->stage = RB2K_STAGE_TRANSFER;
+            r->status = rb_gpu_poll_scenes(gpu);
+            if (r->status) return NULL;
+        }
+        if (!gpu->d7Flight.pending) {
+            if (!submit_frame(gpu, r, FALSE)) return NULL;
+            ++gpu->queueWait.earlySubmits;
+        }
+    }
     words = gpu->d7Frame.words + gpu->d7Frame.count;
     gpu->d7Frame.count += count;
     gpu->d7Frame.target = image;
@@ -443,6 +459,8 @@ static BOOLEAN transfer_rows(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG conte
     ULONG bytes = rowBytes * dataRows;
     ULONG count = (bytes + RB2K_SEGMENT_BYTES - 1) / RB2K_SEGMENT_BYTES;
     ULONG i, used = sizeof(backing.attach) + count * sizeof(backing.entries[0]);
+    BOOLEAN timed = ordered && !upload;     /* a present's readback */
+    LONGLONG mark = 0;
     result->stage = RB2K_STAGE_BACKING;
     result->status = rb_gpu_reserve_staging(gpu, bytes);
     if (result->status) return FALSE;
@@ -463,7 +481,13 @@ static BOOLEAN transfer_rows(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG conte
     }
     if (upload && pitch != rowBytes)
         copy_rows(gpu, upload, pitch, rowBytes, dataRows, FALSE);
+    if (timed) mark = rb_counter_ticks(NULL);
     if (!send_request(gpu, result, &backing, used, RB2K_STAGE_BACKING)) return FALSE;
+    if (timed) {
+        LONGLONG now = rb_counter_ticks(NULL);
+        gpu->queueWait.attachTicks += now - mark;
+        mark = now;
+    }
     begin_request(&request, upload ? VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D :
         VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D, context);
     request.transfer.resource_id = resource;
@@ -477,9 +501,19 @@ static BOOLEAN transfer_rows(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG conte
     request.transfer.stride = rowBytes;
     if (ordered && !upload ? !send_request(gpu, result, &request.hdr, sizeof(request.transfer), RB2K_STAGE_TRANSFER) :
         !fenced(gpu, result, &request.hdr, sizeof(request.transfer), RB2K_STAGE_TRANSFER)) return FALSE;
+    if (timed) {
+        LONGLONG now = rb_counter_ticks(NULL);
+        gpu->queueWait.transferTicks += now - mark;
+        mark = now;
+    }
     begin_request(&request, VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING, 0);
     request.detach.resource_id = resource;
-    return send_request(gpu, result, &request, sizeof(request.detach), RB2K_STAGE_BACKING);
+    if (!send_request(gpu, result, &request, sizeof(request.detach), RB2K_STAGE_BACKING)) return FALSE;
+    if (timed) {
+        gpu->queueWait.detachTicks += rb_counter_ticks(NULL) - mark;
+        ++gpu->queueWait.readbacks;
+    }
+    return TRUE;
 }
 
 static BOOLEAN transfer_box(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG context, ULONG resource,

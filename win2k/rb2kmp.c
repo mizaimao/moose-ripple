@@ -153,11 +153,15 @@ static VP_STATUS find_adapter(PVOID ext, PVOID context, PWSTR args,
     a->gpu.vertexShaders = TRUE;
     a->gpu.d3d9Ddi = TRUE;
     a->gpu.hostBuffers = TRUE;   /* and vertex and index buffers kept on the host */
+    /* A frame's draws go to an idle host ahead of the frame's end from this many command words
+     * on (rb_gpu_frame_reserve); RippleD3D7EarlyWords = 0 keeps them for the end. */
+    a->gpu.d7EarlyWords = RB2K_D7_EARLY_WORDS;
     VideoPortGetRegistryParameters(a, L"RippleDirectDrawGpuSurfaces", FALSE, registry_flag, &a->gpu.plainSurfaces);
     VideoPortGetRegistryParameters(a, L"RippleGpuDesktop", FALSE, registry_flag, &a->gpu.glEnabled);
     VideoPortGetRegistryParameters(a, L"RippleHardwareCursor", FALSE, registry_flag, &a->gpu.cursorEnabled);
     VideoPortGetRegistryParameters(a, L"RippleNativeD3D7", FALSE, registry_flag, &a->gpu.nativeD3D7);
     VideoPortGetRegistryParameters(a, L"RippleD3D7WaitCurrent", FALSE, registry_flag, &a->gpu.d7WaitCurrent);
+    VideoPortGetRegistryParameters(a, L"RippleD3D7EarlyWords", FALSE, registry_number, &a->gpu.d7EarlyWords);
     VideoPortGetRegistryParameters(a, L"RippleD3D8", FALSE, registry_flag, &a->gpu.d3d8);
     VideoPortGetRegistryParameters(a, L"RippleHostDxt", FALSE, registry_flag, &a->gpu.hostDxt);
     VideoPortGetRegistryParameters(a, L"RippleVertexShaders", FALSE, registry_flag, &a->gpu.vertexShaders);
@@ -329,6 +333,7 @@ static VP_STATUS scanout_info(ADAPTER *a, RB2K_DD_FLIP_INFO *info)
 static VP_STATUS select_page(ADAPTER *a, ULONG page, const RB2K_DD_FLIP_INFO *info)
 {
     USHORT offset;
+    LONGLONG start;
     if (page >= info->pageCount) return ERROR_INVALID_PARAMETER;
     if (a->gpu.memoryWidth) {
         VP_STATUS status;
@@ -339,8 +344,11 @@ static VP_STATUS select_page(ADAPTER *a, ULONG page, const RB2K_DD_FLIP_INFO *in
     }
     offset = (USHORT)(page * info->height);
     if (offset == info->yOffset) return NO_ERROR;
+    start = rb_counter_ticks(NULL);
     VideoPortWriteRegisterUshort(a->vbe + VbeOffsetY, offset);
     if (VideoPortReadRegisterUshort(a->vbe + VbeOffsetY) != offset) return ERROR_WRITE_FAULT;
+    a->gpu.queueWait.flipTicks += rb_counter_ticks(NULL) - start;
+    ++a->gpu.queueWait.flips;
     ++a->flips;
     return NO_ERROR;
 }

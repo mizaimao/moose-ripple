@@ -168,6 +168,7 @@ static VP_STATUS present(RB2K_GPU *gpu, const RB2K_IMAGE *image, const RB2K_DD_P
     ULONG span[64], offset, y;
     const ULONG segmentPixels = RB2K_SEGMENT_BYTES / sizeof(ULONG);
     ULONG rows;     /* in the whole mapping: a flip chain's second page lies below the first */
+    LONGLONG copy;
     if (primary->bitsPerPixel != 32 || !primary->pixels || !primary->height || !primary->width ||
         primary->pitchPixels < primary->width ||
         primary->pitchPixels > primary->bytes / sizeof(ULONG) / primary->height)
@@ -204,6 +205,7 @@ static VP_STATUS present(RB2K_GPU *gpu, const RB2K_IMAGE *image, const RB2K_DD_P
         ++gpu->presentReadbacks;
         gpu->presentBytes += image->width * image->height * sizeof(ULONG);
     }
+    copy = rb_counter_ticks(NULL);
     for (y = 0; y < p->height; ++y) {
         PULONG dst = primary->pixels + (p->dstY + y) * primary->pitchPixels + p->dstX;
         ULONG remaining = p->width;
@@ -223,6 +225,7 @@ static VP_STATUS present(RB2K_GPU *gpu, const RB2K_IMAGE *image, const RB2K_DD_P
             remaining -= count;
         }
     }
+    if (!solid) gpu->queueWait.copyTicks += rb_counter_ticks(NULL) - copy;
     ++gpu->presents;
     if (gpu->memoryWidth) {
         /* The desktop in guest memory shows what the host has been sent. A flip
@@ -1020,6 +1023,11 @@ VP_STATUS rb_gpu_surface_io(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
         if (!packet->InputBufferLength && packet->OutputBufferLength == sizeof(gpu->psConstantStats)) {
             VideoPortMoveMemory(packet->OutputBuffer, &gpu->psConstantStats, sizeof(gpu->psConstantStats));
             packet->StatusBlock->Information = sizeof(gpu->psConstantStats);
+            status = NO_ERROR;
+        } else if (!packet->InputBufferLength && packet->OutputBufferLength == sizeof(gpu->queueWait)) {
+            rb_counter_ticks(&gpu->queueWait.frequency);
+            VideoPortMoveMemory(packet->OutputBuffer, &gpu->queueWait, sizeof(gpu->queueWait));
+            packet->StatusBlock->Information = sizeof(gpu->queueWait);
             status = NO_ERROR;
         } else if (!packet->InputBufferLength && packet->OutputBufferLength == sizeof(gpu->d7Profile)) {
             rb_counter_ticks(&gpu->d7Profile.frequency);

@@ -3072,6 +3072,29 @@ flip. `d9full readback` checks every RGB pixel in eight changing frames per back
 with an offscreen render-target read between flips. Run the fullscreen checks with the test
 window in front.
 
+### Sending a frame's draws ahead of its end
+
+The miniport gathers a frame's host commands in one packet of up to 256 KiB. It used to send
+the packet when it was full or the frame ended. A present with the default VGA primary then
+reads the picture back, and the guest waited while the host ran the whole frame. Now
+`rb_gpu_frame_reserve` sends the open frame once 2,048 command words have gathered, provided
+the host has answered every earlier packet. The host draws while the guest builds the rest,
+and the frame's last packet still carries the fence.
+
+The condition on the host matters. The control queue's notify register is written from the
+guest's only processor, and with QEMU 9.2 and 11.1 the write did not return until QEMU had
+finished what it was doing (measured as time inside the register write, `kick_us` and
+`nudge_us` below). A first version sent every 8,192 words regardless and cut 3DMark03's CPU
+Test 2 from 33 to 21 fps, because that scene's 25 MB of commands per frame became hundreds of
+notifications to a busy host. `RippleD3D7EarlyWords` sets the word count; 0 keeps the whole
+frame for its end.
+
+`d7draw` prints one `D7WAIT` line from the miniport: the three requests of a present's
+readback (`attach_us`, `transfer_us`, `detach_us`), the copy into the VGA page (`copy_us`),
+page selections (`flips`, `flip_us`), first notifications of a request (`kicks`, `kick_us`),
+repeats while waiting (`nudges`, `nudge_us`), the stalls between looks at the queue (`polls`)
+and the packets sent ahead (`early_submits`). All are totals since the guest started.
+
 ## The third texture coordinate's address mode
 
 A volume texture has an address mode for each of its three coordinates. Direct3D 8 and 9 set the

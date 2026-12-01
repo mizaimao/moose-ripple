@@ -60,10 +60,27 @@ static void nudge_start(NUDGE *n)
     n->at = n->step = NudgeFirst;
 }
 
+/* A notification, with the time the register write takes: the first one of a request or a
+ * repeat while waiting for it. */
+static void ring(RB2K_GPU *gpu, PUSHORT doorbell, USHORT number, BOOLEAN repeat)
+{
+    LONGLONG start = rb_counter_ticks(NULL);
+    VideoPortWriteRegisterUshort(doorbell, number);
+    start = rb_counter_ticks(NULL) - start;
+    if (repeat) {
+        ++gpu->queueWait.nudges;
+        gpu->queueWait.nudgeTicks += start;
+    } else {
+        ++gpu->queueWait.kicks;
+        gpu->queueWait.kickTicks += start;
+    }
+}
+
 static void nudge(RB2K_GPU *gpu, NUDGE *n, ULONG polls)
 {
+    ++gpu->queueWait.polls;
     if (polls != n->at) return;
-    VideoPortWriteRegisterUshort(gpu->doorbell, 0);
+    ring(gpu, gpu->doorbell, 0, TRUE);
     if (n->step < NudgeLongest) n->step = n->step*2 < NudgeLongest ? n->step*2 : NudgeLongest;
     n->at += n->step;
 }
@@ -283,7 +300,7 @@ static VP_STATUS submit_chain(RB2K_GPU *gpu, ULONG offset, USHORT number, USHORT
     VideoPortInterlockedExchange(&gpu->barrier, 0);
     available->index = next;
     VideoPortInterlockedExchange(&gpu->barrier, 0);
-    VideoPortWriteRegisterUshort(doorbell, number);
+    ring(gpu, doorbell, number, FALSE);
     nudge_start(&n);
     for (i = 0; used->index == *index; ++i) {
         if (i == 1000000) { gpu->ready = FALSE; return ERROR_TIMEOUT; }
@@ -330,7 +347,7 @@ static void publish_control(RB2K_GPU *gpu, USHORT head)
     VideoPortInterlockedExchange(&gpu->barrier, 0);
     available->index = ++gpu->index;
     VideoPortInterlockedExchange(&gpu->barrier, 0);
-    VideoPortWriteRegisterUshort(gpu->doorbell, 0);
+    ring(gpu, gpu->doorbell, 0, FALSE);
 }
 
 static VP_STATUS collect_control(RB2K_GPU *gpu, ULONG capacity, PULONG received, BOOLEAN *ordinaryDone)
