@@ -168,6 +168,7 @@ typedef struct {
     RB2K_D7_PROFILE d7Profile;
     RB2K_PS_CONSTANT_STATS psConstantStats;
     RB2K_QUEUE_WAIT_STATS queueWait;
+    BOOLEAN stallWait;       /* RippleStallWait: wait with VideoPortStallExecution as before (gpu_transport.c) */
     ULONG d7EarlyWords;      /* send an open frame's words ahead from this many on; 0 never */
     RB2K_D7_TIME *d7Measure; /* set only during a serialized native operation */
     BOOLEAN glEnabled;
