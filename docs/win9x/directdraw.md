@@ -177,6 +177,44 @@ publishes the latest image at up to about 60 Hz. The two runs rendered 14,901 an
 frames and each sent 294 display updates. A timer delivered the held frame after drawing
 stopped.
 
+Since 2026-12-01 how often a program's image goes to the screen depends on what an update
+costs the host ([issue 353](https://github.com/mizaimao/moose-ripple/issues/353)). The
+mini-VDD keeps a running mean of the time the host takes to answer one. Where the answer
+comes at once (a host that shows the picture in a window: about 0.2 ms) the image goes on the
+program's flip, at most every 8 ms (`GPU_FAST_MS`): twice in a 60 Hz refresh, so each refresh
+finds a new picture while the program draws that fast. Where it does not (a host that reads
+each picture back for a VNC console: 1 to 6 ms in 3DMark03's game tests) the period stays
+17 ms, because every update takes that time from the program. A flip whose image had to wait
+is shown with the first commands after its time has come, or by the timer.
+
+Measured before the change (3DMark03, central seconds of each scene, host clock on every flip
+and update): on a host with an SDL window on a 59.74 Hz screen the 17 ms timer gave 57.5 to
+58.5 updates a second, and 33 to 90 refreshes per scene window showed the picture before.
+After it: 0 to 10, at 108 to 123 updates a second, and frame rates 1 to 4% lower. Queueing
+the update instead of waiting for it was tried and dropped: on the headless host the guest
+then stood blocked inside QEMU at its next request, and its clock lost a quarter in the game
+tests.
+
+#### Measuring frame pacing
+
+`tools/pacing/` holds the method of issue 353 for this driver. Give the guest a second debug
+console and timestamp its bytes on the host:
+
+    mkfifo marks.fifo
+    perl tools/pacing/stamp.pl < marks.fifo > run.marks &
+    qemu ... -chardev pipe,id=marks,path=marks.fifo -device isa-debugcon,iobase=0xea,chardev=marks
+
+The mini-VDD finds the port (it reads back as E9h) and writes `F` for every flip or present
+that arrives, `U` for every display update it sends and `D` when the host has answered one.
+Without the port it writes nothing. On a Linux host with QEMU's SDL window,
+`LD_PRELOAD=swaplog.so RB_SWAPLOG=run.swaps` logs every picture QEMU hands to the screen.
+`pacing.py run.marks --hz 59.74 --swaps run.swaps --3dmark03 run.stamped` prints one row per
+3DMark03 scene (`run.stamped` is the guest's debug log with host times, for the scene
+windows; `LABEL:START:END` gives any other window): median, 95th and 99th percentile frame
+time, frames over twice the median and over 50 and 100 ms, the median change from one frame
+time to the next, updates a second, flips never shown and refreshes that repeated a picture.
+No screen captures during such a run.
+
 Run `d3dtest 1024 768 16 5 present` (or use `32`) to capture the held frame and check CPU
 access. Both paths passed the front-buffer read and partial CPU-write checks. The two 32-bit
 captures matched at all 786,432 pixels. At 16 bits all 786,432 pixels matched when reduced

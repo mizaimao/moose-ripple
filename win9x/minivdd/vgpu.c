@@ -53,6 +53,31 @@ static void dbg_putc(char c)
     }
 }
 
+/* Frame marks for pacing measurements (issue 353): one byte per event on port 0EAh, which the
+   host timestamps. They exist only when the host has a second debug console there (QEMU:
+   -device isa-debugcon,iobase=0xea,chardev=...; it reads back as 0E9h), so an ordinary guest
+   pays nothing. 'F': a program's flip or present arrived. 'U': a display update is sent to
+   the host (RESOURCE_FLUSH). 'D': the host answered it. */
+#define MARK_PORT 0EAh
+static int marks = -1;
+
+static void mark(char c)
+{
+    if (marks < 0) {
+        u8 v;
+        __asm {
+            in al, MARK_PORT
+            mov v, al
+        }
+        marks = v == 0xE9;
+    }
+    if (marks)
+        __asm {
+            mov al, c
+            out MARK_PORT, al
+        }
+}
+
 static void dbg(const char *s)
 {
     while (*s)
@@ -345,9 +370,22 @@ static u32 gpu_page = 0;                        /* currently requested applicati
 static u32 presenter = 0;                       /* process whose final handle returns the display to GDI */
 static u32 pending_gpu = 0;                     /* latest GPU image awaiting a display update */
 static u32 last_gpu_update = 0;
+/* How often a program's image goes to the screen. The update is a request the guest waits
+   for, and what it costs is the host's business: a host that shows the picture in a window
+   answers in about 0.2 ms, one that reads every picture back (QEMU's egl-headless behind a VNC
+   console) took 1 to 6 ms in 3DMark03's game tests and 40 to 100 ms with the GPU behind. Where
+   the answer comes at once the image goes on the program's flip, at most every GPU_FAST_MS:
+   twice in a 60 Hz refresh, so each refresh finds a new picture while the program draws that
+   fast (one update per 17 ms gave 58 a second: on a 59.74 Hz screen the same picture twice,
+   about twice a second). Where it does not, every update takes that time from the program and
+   the period stays DISPLAY_PERIOD_MS. gpu_cost is the answer time's running mean in 1/256 ms.
+   (Queueing the update instead of waiting was tried: the guest then stood blocked inside the
+   host at its next request, with its clock losing a quarter in the game tests.) */
+#define GPU_FAST_MS 8
 static u32 display_serial, gpu_flips, gpu_updates, timer_updates;
 static u32 cpu_owner, last_cpu_sample, cpu_flips, cpu_samples, cpu_uploads;
 #define DISPLAY_PERIOD_MS 17
+static u32 gpu_period = DISPLAY_PERIOD_MS, gpu_cost = 256;
 #define DOS13_PERIOD_MS 14
 static u32 visible = 0;                         /* last SET_SCANOUT acknowledged */
 static u32 takeover = 0;                        /* virtio has taken the display from VGA */
@@ -1133,7 +1171,11 @@ static int flush_scanout(u32 id, u32 w, u32 h, const struct gpu_rect *damage)
     f->rect.h = h;
     if (damage)
         f->rect = *damage;
-    return simple(sizeof(*f));
+    mark('U');
+    if (!simple(sizeof(*f)))
+        return 0;
+    mark('D');
+    return 1;
 }
 
 static void release_upload_test(void)
@@ -2049,6 +2091,11 @@ static int publish_gpu(u32 id, struct buffer *b)
     if (b && b->width == display_w && b->height == display_h && display_bpp &&
         render_fence(b->context) && set_scanout(id, b->width, b->height) &&
         flush_scanout(id, b->width, b->height, 0) && display_serial == serial) {
+        gpu_cost = gpu_cost - gpu_cost / 8 + (vmm_time_ms() - start) * 32;
+        if (gpu_cost < 96)                       /* under about 0.4 ms */
+            gpu_period = GPU_FAST_MS;
+        else if (gpu_cost > 176)                 /* over about 0.7 ms */
+            gpu_period = DISPLAY_PERIOD_MS;
         end_cpu_flips();
         if (!gpu_page)
             dbg("rvd: presenting GPU image\r\n");
@@ -2064,6 +2111,12 @@ static int publish_gpu(u32 id, struct buffer *b)
     if (display_bpp)
         queue_refresh(1);
     return 0;
+}
+
+/* May a pending image go now? */
+static int gpu_update_due(void)
+{
+    return vmm_time_ms() - last_gpu_update >= gpu_period;
 }
 
 static struct gpu_rect win_damage;       /* RVD_PRESENT_WINDOW: copied, not yet flushed */
@@ -2085,7 +2138,7 @@ void __cdecl vgpu_desktop_tick(void)
                     desktop_refresh(cpu_owner != 0);
                 if (win_damage.w)
                     win_flush();         /* an OpenGL window's last frame */
-            } else if (pending_gpu == gpu_page && vmm_time_ms() - last_gpu_update >= DISPLAY_PERIOD_MS &&
+            } else if (pending_gpu == gpu_page && gpu_update_due() &&
                      publish_gpu(gpu_page, find_buffer(gpu_page)))
                 timer_updates++;
         }
@@ -2106,9 +2159,12 @@ void __cdecl vgpu_desktop_tick(void)
                 queue_refresh(age < 32 - 8 ? 32 - age : 8);
             }
         }
-        else if (!gpu_page || pending_gpu) {
-            age = vmm_time_ms() - (gpu_page ? last_gpu_update : last_cpu_sample);
+        else if (!gpu_page) {
+            age = vmm_time_ms() - last_cpu_sample;
             queue_refresh(age < DISPLAY_PERIOD_MS ? DISPLAY_PERIOD_MS - age : 1);
+        } else if (pending_gpu) {
+            age = vmm_time_ms() - last_gpu_update;
+            queue_refresh(age < gpu_period ? gpu_period - age : 1);
         }
     }
 }
@@ -2146,15 +2202,14 @@ static u32 present_image(const struct rvd_present *p, u32 process)
     }
     presenter = process;
     gpu_flips++;
+    mark('F');
     /* The resource already on screen can be drawn many times between display refreshes.
        Retain the most recent content there and arm the event even for a single final flip. */
-    if (gpu_page == p->buffer && visible == p->buffer) {
+    if (gpu_page == p->buffer && visible == p->buffer && !gpu_update_due()) {
+        pending_gpu = p->buffer;
         age = vmm_time_ms() - last_gpu_update;
-        if (age < DISPLAY_PERIOD_MS) {
-            pending_gpu = p->buffer;
-            if (queue_refresh(DISPLAY_PERIOD_MS - age))
-                return 0;
-        }
+        if (queue_refresh(age < gpu_period ? gpu_period - age : 1))
+            return 0;
     }
     return publish_gpu(p->buffer, b) ? 0 : failure();
 }
@@ -2280,6 +2335,7 @@ static u32 present_window(const struct rvd_window *p, u32 in_len, u32 process)
     s->size = (u32)((u8 *)w - (u8 *)words);
     if (!simple(sizeof(*s) + s->size) || !render_fence(p->context))
         return failure();
+    mark('F');
     if (!window_frames++)
         dbg("rvd: OpenGL window shown from the GPU\r\n");
     win_image = id;
@@ -2351,6 +2407,7 @@ static u32 show_cpu_page(u32 process, u32 offset, int flip, int in_heap)
             display_offset = offset;
             display_heap = in_heap;
             cpu_flips++;
+            mark('F');
             return 0;
         }
     }
@@ -2381,6 +2438,7 @@ static u32 show_cpu_page(u32 process, u32 offset, int flip, int in_heap)
         if (opened(process, 0) > 1)
             presenter = process;
         cpu_flips++;
+        mark('F');
     }
     queue_refresh(flip ? DISPLAY_PERIOD_MS : 32);
     return 0;
@@ -2667,6 +2725,10 @@ static u32 dispatch(struct dioc *p)
             *(u32 *)p->out = last_fence;
             n = sizeof(u32);
         }
+        /* A flip's image that had to wait goes with the first commands after its time has
+           come, not at the timer's next tick. */
+        if (pending_gpu && pending_gpu == gpu_page && gpu_update_due())
+            publish_gpu(gpu_page, find_buffer(gpu_page));
         break;
     }
     case RVD_FENCE: {
