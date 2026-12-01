@@ -233,16 +233,15 @@ static VP_STATUS present(RB2K_GPU *gpu, const RB2K_IMAGE *image, const RB2K_DD_P
                  * newest replaces an older held one; the timer shows it if no other comes. */
                 gpu->presentHeld = TRUE;
                 ++gpu->queueWait.presentsHeld;
+                /* The timer is for a program that stops presenting: it waits a whole interval
+                 * past the due time, so that a program still running shows its next frame first
+                 * (at 93 frames a second an earlier timer put 87 on the screen). */
                 if (!gpu->presentArmed) {
                     gpu->presentArmed = TRUE;
-                    rb_defer_arm(gpu->presentDefer, (ULONG)((gpu->presentDue - now) * 1000 / hz) + 2);
+                    rb_defer_arm(gpu->presentDefer, (ULONG)((gpu->presentDue + interval - now) * 1000 / hz) + 2);
                 }
                 return NO_ERROR;
             }
-            /* Due times step by the interval, so the screen's rate is the interval's on average
-             * whatever the program's frame time; after a pause they start again from now. */
-            gpu->presentDue = !interval ? 0 : !gpu->presentDue || now - gpu->presentDue > interval ?
-                              now + interval : gpu->presentDue + interval;
             mode = PresentShow;
         }
     }
@@ -289,6 +288,11 @@ static VP_STATUS present(RB2K_GPU *gpu, const RB2K_IMAGE *image, const RB2K_DD_P
     ++gpu->presents;
     if (mode == PresentShow) {
         ULONG back = 1 - gpu->visiblePage;
+        LONGLONG hz = 0, now = rb_counter_ticks(&hz), interval = hz > 0 ? hz * gpu->presentIntervalUs / 1000000 : 0;
+        /* Due times step by the interval, so the screen's rate is the interval's on average
+         * whatever the program's frame time; after a pause they start again from now. */
+        gpu->presentDue = !interval ? 0 : !gpu->presentDue || now - gpu->presentDue > interval ?
+                          now + interval : gpu->presentDue + interval;
         gpu->pageSerial[back] = gpu->presentSerial;
         gpu->presentHeld = FALSE;
         if (gpu->selectPage) gpu->selectPage(gpu->adapter, back);

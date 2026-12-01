@@ -406,10 +406,11 @@ static void present_deferred(PVOID context)
     gpu->presentArmed = FALSE;
     if (gpu->presentHeld) {
         LONGLONG hz = 0, now = rb_counter_ticks(&hz);
-        if (hz <= 0 || now >= gpu->presentDue - hz / 1000) rb_gpu_present_catch_up(gpu);
+        LONGLONG late = hz > 0 ? gpu->presentDue + hz * gpu->presentIntervalUs / 1000000 : 0;
+        if (hz <= 0 || now >= late - hz / 1000) rb_gpu_present_catch_up(gpu);
         else {
             gpu->presentArmed = TRUE;
-            rb_defer_arm(gpu->presentDefer, (ULONG)((gpu->presentDue - now) * 1000 / hz) + 1);
+            rb_defer_arm(gpu->presentDefer, (ULONG)((late - now) * 1000 / hz) + 1);
         }
     }
     rb_unlock(gpu->lock);
