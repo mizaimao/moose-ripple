@@ -72,6 +72,10 @@ typedef struct {
      * older than their host resources (bit 0, bit 1), and whether a flip chain is live. */
     ULONG memoryPresents, memoryFailures, memoryStale, memoryChain;
 } RB2K_D7_PROFILE;
+typedef struct {
+    ULONG writes, reused;
+    ULONGLONG bytesAvoided;
+} RB2K_PS_CONSTANT_STATS;
 enum { RB2K_D7_SITE_RECORD = 1, RB2K_D7_SITE_PROGRAM, RB2K_D7_SITE_DEPTH, RB2K_D7_SITE_TEXTURE,
        RB2K_D7_SITE_VERTEX, RB2K_D7_SITE_COMMAND, RB2K_D7_SITE_STEP = 16 };   /* STEP + step in the draw */
 /* A refused render target texture (site TEXTURE): the detail is 32 + 16*why
@@ -88,6 +92,21 @@ typedef struct {
  * unless named otherwise. A skipped draw is consumed and leaves the target
  * unchanged; the reason is the first unsupported feature found. */
 #define RB2K_D3D7_DRAW_ESCAPE 0x52420023
+/* The same escape accepts this shorter report for buffer write notifications.
+ * Its counters span display modes, like the host buffer totals. */
+typedef struct {
+    ULONG created, tracked, locks, unlocks, blits, cleanChunks;
+} RB2K_D8_WRITESTATS;
+/* Development draw-queue and transformed-vertex counts across mode changes.
+ * Each nonempty queue contributes to exactly one flush reason. */
+enum { RbBatchFull, RbBatchTarget, RbBatchRequest, RbBatchReturn, RbBatchReasons };
+typedef struct {
+    ULONG flush[RbBatchReasons], records7, records8, buffered, uploads;
+    ULONGLONG bytes;
+    ULONG tlDraws, indexed16, indexed32, userDraws, gatheredDraws, sparseDraws;
+    ULONGLONG rangeVertices, emittedVertices;
+    ULONGLONG gpuDraws, inputVertices, packedVertices;
+} RB2K_D7_BATCHSTATS;
 #define RB2K_D7_VERTEX_SITES 20
 enum { RB2K_D7_SKIP_FILL, RB2K_D7_SKIP_STENCIL, RB2K_D7_SKIP_STAGE1, RB2K_D7_SKIP_VERTEX,
        RB2K_D7_SKIP_TEXTURE, RB2K_D7_SKIP_COMBINER, RB2K_D7_SKIP_PRIMITIVE, RB2K_D7_SKIP_CLEAR,

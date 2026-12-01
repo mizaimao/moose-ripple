@@ -2640,7 +2640,10 @@ static u32 dispatch(struct dioc *p)
         r = (struct gpu_submit *)request(GPU_CMD_SUBMIT_3D, s->context, sizeof(*r));
         r->size = s->bytes;
         copy(r + 1, s + 1, s->bytes);
-        if (!simple(sizeof(*r) + s->bytes))
+        /* Mesa can recycle the vertex and index buffers as soon as RVD_SUBMIT returns.
+           Wait for the renderer to finish reading them before allowing another upload. */
+        fence_request(&r->hdr);
+        if (!fence_ok(command(sizeof(*r) + s->bytes, sizeof(r->hdr)), r->hdr.fence_lo))
             return failure();
         break;
     }

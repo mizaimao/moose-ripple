@@ -2,7 +2,10 @@
  * mode (one back buffer, flipped), cleared and drawn for a few frames, then
  * the front buffer read back. Tries X8R8G8B8 and A8R8G8B8 back buffers with
  * a D24S8 depth buffer; with "hold" each keeps its last frame on the screen
- * for ten seconds (for a picture from outside). Each also checks the back buffer's alpha:
+ * for ten seconds (for a picture from outside). With "buffers" a hardware vertex
+ * device draws the red half from offset vertex and index locks after two presents.
+ * With "readback", check eight whole front buffers and read a smaller render
+ * target between flips. Each mode also checks the back buffer's alpha:
  * white blended by the destination alpha after a clear with alpha 0x40, read from the back buffer.
  * Prints D9FS lines and D9FS end ... result=PASS or FAIL. */
 #define COBJMACROS
@@ -23,7 +26,132 @@ static BOOL near_rgb(DWORD got, DWORD want)
     return TRUE;
 }
 
-static void run(IDirect3D9 *d3d, HWND window, D3DFORMAT back, const char *name, BOOL hold)
+/* A bad full-screen mapping should appear in the report even when the
+ * program cannot write through the pointer its lock returned. */
+static HRESULT fill_lock(void *to, const void *from, SIZE_T bytes)
+{
+    MEMORY_BASIC_INFORMATION m;
+    if (!VirtualQuery(to, &m, sizeof(m)) || m.State != MEM_COMMIT ||
+        (m.Protect & PAGE_GUARD) || !(m.Protect & (PAGE_READWRITE | PAGE_WRITECOPY |
+                                                   PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) ||
+        bytes > m.RegionSize - ((const BYTE *)to - (const BYTE *)m.BaseAddress)) return E_FAIL;
+    memcpy(to, from, bytes);
+    return D3D_OK;
+}
+
+static HRESULT buffered_quad(IDirect3DDevice9 *device, const V *v, DWORD usage)
+{
+    static const WORD indices[] = { 0, 1, 2, 3 };
+    IDirect3DVertexBuffer9 *vb = NULL;
+    IDirect3DIndexBuffer9 *ib = NULL;
+    void *data;
+    HRESULT hr = IDirect3DDevice9_CreateVertexBuffer(device, 5 * sizeof(*v), usage,
+        D3DFVF_XYZRHW | D3DFVF_DIFFUSE, D3DPOOL_DEFAULT, &vb, NULL);
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_CreateIndexBuffer(device, 5 * sizeof(WORD), usage,
+        D3DFMT_INDEX16, D3DPOOL_DEFAULT, &ib, NULL);
+    if (SUCCEEDED(hr)) hr = IDirect3DVertexBuffer9_Lock(vb, sizeof(*v), 4 * sizeof(*v), &data, 0);
+    if (SUCCEEDED(hr)) {
+        hr = fill_lock(data, v, 4 * sizeof(*v));
+        IDirect3DVertexBuffer9_Unlock(vb);
+    }
+    if (SUCCEEDED(hr)) hr = IDirect3DIndexBuffer9_Lock(ib, sizeof(WORD), sizeof(indices), &data, 0);
+    if (SUCCEEDED(hr)) {
+        hr = fill_lock(data, indices, sizeof(indices));
+        IDirect3DIndexBuffer9_Unlock(ib);
+    }
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetStreamSource(device, 0, vb, 0, sizeof(*v));
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetIndices(device, ib);
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_DrawIndexedPrimitive(device, D3DPT_TRIANGLESTRIP, 1, 0, 4, 1, 2);
+    IDirect3DDevice9_SetIndices(device, NULL);
+    IDirect3DDevice9_SetStreamSource(device, 0, NULL, 0, 0);
+    if (ib) IDirect3DIndexBuffer9_Release(ib);
+    if (vb) IDirect3DVertexBuffer9_Release(vb);
+    return hr;
+}
+
+static HRESULT paint_rect(IDirect3DDevice9 *device, const D3DRECT *rect, DWORD background, DWORD fill)
+{
+    HRESULT hr = IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, background, 1.0f, 0);
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_Clear(device, 1, rect, D3DCLEAR_TARGET, fill, 1.0f, 0);
+    return hr;
+}
+
+static BOOL rect_pixels(IDirect3DSurface9 *surface, int width, int height, const D3DRECT *rect,
+                        DWORD background, DWORD fill)
+{
+    D3DLOCKED_RECT lock;
+    int x, y, missed = 0, left = width, top = height, right = 0, bottom = 0;
+    if (FAILED(IDirect3DSurface9_LockRect(surface, &lock, NULL, D3DLOCK_READONLY))) return FALSE;
+    for (y = 0; y < height; ++y) {
+        const DWORD *row = (const DWORD *)((const BYTE *)lock.pBits + y * lock.Pitch);
+        for (x = 0; x < width; ++x) {
+            DWORD expected = x >= rect->x1 && x < rect->x2 && y >= rect->y1 && y < rect->y2 ? fill : background;
+            if (((row[x] ^ expected) & 0xffffff) != 0) {
+                if (!missed++) printf("D9FS pixel %d,%d got=%06lx expected=%06lx\n", x, y, row[x] & 0xffffff, expected & 0xffffff);
+                if (x < left) left = x;
+                if (x > right) right = x;
+                if (y < top) top = y;
+                bottom = y;
+            }
+        }
+    }
+    IDirect3DSurface9_UnlockRect(surface);
+    if (missed) printf("D9FS differences=%d bounds=%d,%d..%d,%d\n", missed, left, top, right, bottom);
+    return !missed;
+}
+
+static BOOL small_readback(IDirect3DDevice9 *device)
+{
+    IDirect3DSurface9 *saved = NULL, *small = NULL, *copy = NULL;
+    D3DRECT rect = { 3, 5, 29, 16 };
+    DWORD background = 0xff245768, fill = 0xff3891bc;
+    BOOL match;
+    HRESULT hr = IDirect3DDevice9_GetRenderTarget(device, 0, &saved);
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_CreateRenderTarget(device, 37, 19, D3DFMT_X8R8G8B8,
+        D3DMULTISAMPLE_NONE, 0, FALSE, &small, NULL);
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_CreateOffscreenPlainSurface(device, 37, 19, D3DFMT_X8R8G8B8,
+        D3DPOOL_SYSTEMMEM, &copy, NULL);
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetRenderTarget(device, 0, small);
+    if (SUCCEEDED(hr)) hr = paint_rect(device, &rect, background, fill);
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_GetRenderTargetData(device, small, copy);
+    match = SUCCEEDED(hr) && rect_pixels(copy, 37, 19, &rect, background, fill);
+    if (saved && FAILED(IDirect3DDevice9_SetRenderTarget(device, 0, saved))) match = FALSE;
+    if (copy) IDirect3DSurface9_Release(copy);
+    if (small) IDirect3DSurface9_Release(small);
+    if (saved) IDirect3DSurface9_Release(saved);
+    return match;
+}
+
+static void check_readbacks(IDirect3DDevice9 *device, IDirect3DSurface9 *front, const D3DDISPLAYMODE *mode,
+                            const char *name)
+{
+    int frame, cursorCalls = 1;
+    /* GetFrontBufferData includes the software cursor on a visible VGA page. */
+    while (ShowCursor(FALSE) >= 0) ++cursorCalls;
+    for (frame = 0; frame < 8; ++frame) {
+        DWORD background = 0xff162b40 + (DWORD)frame * 0x070403;
+        DWORD fill = 0xffbe9236 - (DWORD)frame * 0x050309;
+        D3DRECT rect;
+        HRESULT hr;
+        BOOL match;
+        rect.x1 = 7 + frame * 3; rect.y1 = 3 + frame * 7;
+        rect.x2 = (LONG)mode->Width - 17 - frame * 2; rect.y2 = (LONG)mode->Height - 11 - frame;
+        hr = paint_rect(device, &rect, background, fill);
+        if (SUCCEEDED(hr)) hr = IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL);
+        if (SUCCEEDED(hr)) hr = IDirect3DDevice9_GetFrontBufferData(device, 0, front);
+        match = SUCCEEDED(hr) && rect_pixels(front, mode->Width, mode->Height, &rect, background, fill);
+        printf("D9FS case=%s readback_frame=%d hr=%08lx %s\n", name, frame, (unsigned long)hr, match ? "ok" : "WRONG");
+        if (match) ++passes; else ++failures;
+        if (frame == 3) {
+            match = small_readback(device);
+            printf("D9FS case=%s interleaved_readback %s\n", name, match ? "ok" : "WRONG");
+            if (match) ++passes; else ++failures;
+        }
+    }
+    while (cursorCalls--) ShowCursor(TRUE);
+}
+
+static void run(IDirect3D9 *d3d, HWND window, D3DFORMAT back, const char *name, BOOL hold, BOOL buffers, BOOL readback)
 {
     D3DDISPLAYMODE mode;
     D3DPRESENT_PARAMETERS pp;
@@ -33,6 +161,17 @@ static void run(IDirect3D9 *d3d, HWND window, D3DFORMAT back, const char *name, 
     HRESULT hr;
     int frame;
     IDirect3D9_GetAdapterDisplayMode(d3d, D3DADAPTER_DEFAULT, &mode);
+    if (readback) {
+        MSG message;
+        /* A full front-buffer read includes any desktop window covering ours. */
+        SetWindowPos(window, HWND_TOPMOST, 0, 0, mode.Width, mode.Height, SWP_SHOWWINDOW);
+        SetForegroundWindow(window);
+        SetFocus(window);
+        while (PeekMessage(&message, NULL, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&message);
+            DispatchMessage(&message);
+        }
+    }
     memset(&pp, 0, sizeof(pp));
     pp.Windowed = FALSE;
     pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
@@ -45,7 +184,8 @@ static void run(IDirect3D9 *d3d, HWND window, D3DFORMAT back, const char *name, 
     pp.hDeviceWindow = window;
     pp.EnableAutoDepthStencil = TRUE;
     pp.AutoDepthStencilFormat = D3DFMT_D24S8;
-    hr = IDirect3D9_CreateDevice(d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window, D3DCREATE_SOFTWARE_VERTEXPROCESSING,
+    hr = IDirect3D9_CreateDevice(d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window,
+                                 buffers ? D3DCREATE_HARDWARE_VERTEXPROCESSING : D3DCREATE_SOFTWARE_VERTEXPROCESSING,
                                  &pp, &device);
     printf("D9FS case=%s device hr=%08lx mode=%ux%u\n", name, (unsigned long)hr, mode.Width, mode.Height);
     if (FAILED(hr)) { ++failures; return; }
@@ -60,7 +200,15 @@ static void run(IDirect3D9 *d3d, HWND window, D3DFORMAT back, const char *name, 
         IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL,
                                frame ? 0xff00ff00 : 0xff0000ff, 1.0f, 0);
         IDirect3DDevice9_BeginScene(device);
-        if (frame == 2) IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, v, sizeof(v[0]));
+        if (frame == 2) {
+            if (buffers) {
+                DWORD usage = D3DUSAGE_WRITEONLY | (back == D3DFMT_A8R8G8B8 ? D3DUSAGE_DYNAMIC : 0);
+                hr = buffered_quad(device, v, usage);
+                printf("D9FS case=%s %s_buffers hr=%08lx\n", name,
+                       usage & D3DUSAGE_DYNAMIC ? "dynamic" : "static", (unsigned long)hr);
+                if (FAILED(hr)) ++failures;
+            } else IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, v, sizeof(v[0]));
+        }
         IDirect3DDevice9_EndScene(device);
         hr = IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL);
         if (FAILED(hr)) printf("D9FS case=%s frame=%d present hr=%08lx\n", name, frame, (unsigned long)hr);
@@ -148,6 +296,7 @@ static void run(IDirect3D9 *d3d, HWND window, D3DFORMAT back, const char *name, 
             if (ok) ++passes; else ++failures;
         }
     }
+    if (readback && front) check_readbacks(device, front, &mode, name);
     if (front) IDirect3DSurface9_Release(front);
     if (hold) { printf("D9FS case=%s holding\n", name); Sleep(10000); }
     IDirect3DDevice9_Release(device);
@@ -160,13 +309,17 @@ int main(int argc, char **argv)
     IDirect3D9 *d3d;
     HWND window;
     BOOL hold = argc > 1 && !lstrcmpiA(argv[1], "hold");
+    BOOL buffers = argc > 1 && !lstrcmpiA(argv[1], "buffers");
+    BOOL readback = argc > 1 && !lstrcmpiA(argv[1], "readback");
     setvbuf(stdout, NULL, _IONBF, 0);
     create = lib ? (IDirect3D9 *(WINAPI *)(UINT))GetProcAddress(lib, "Direct3DCreate9") : NULL;
     d3d = create ? create(D3D_SDK_VERSION) : NULL;
     if (!d3d) { printf("D9FS no Direct3D 9\nD9FS end result=FAIL\n"); return 1; }
-    window = CreateWindowA("STATIC", "d9full", WS_POPUP | WS_VISIBLE, 0, 0, 64, 64, NULL, NULL, NULL, NULL);
-    run(d3d, window, D3DFMT_X8R8G8B8, "x8r8g8b8", hold);
-    run(d3d, window, D3DFMT_A8R8G8B8, "a8r8g8b8", hold);
+    window = CreateWindowExA(readback ? WS_EX_APPWINDOW | WS_EX_TOPMOST : 0, "STATIC", "d9full",
+                             WS_POPUP | WS_VISIBLE, 0, 0, readback ? GetSystemMetrics(SM_CXSCREEN) : 64,
+                             readback ? GetSystemMetrics(SM_CYSCREEN) : 64, NULL, NULL, NULL, NULL);
+    run(d3d, window, D3DFMT_X8R8G8B8, "x8r8g8b8", hold, buffers, readback);
+    run(d3d, window, D3DFMT_A8R8G8B8, "a8r8g8b8", hold, buffers, readback);
     IDirect3D9_Release(d3d);
     DestroyWindow(window);
     printf("D9FS end pass=%d fail=%d result=%s\n", passes, failures, failures ? "FAIL" : "PASS");

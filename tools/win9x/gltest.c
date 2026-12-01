@@ -2,6 +2,7 @@
  * gltest: a small OpenGL 1.1 check for Windows 98 (and anything later).
  *
  *   gltest [seconds] [width height] [single]
+ *   gltest uploads
  *
  * Opens a window, makes an OpenGL context the way a period game does (ChoosePixelFormat,
  * wglCreateContext), prints who draws (GL_VENDOR, GL_RENDERER, GL_VERSION), then draws a
@@ -13,6 +14,8 @@
  * With "text" it also draws text through wglUseFontBitmaps and wglUseFontOutlines.
  * With "full" the window is a popup covering the whole screen at its current mode, with the pointer
  * hidden, as a full-screen game makes it.
+ * "uploads" draws indexed tiles from client memory and checks every pixel after the driver
+ * has submitted enough data to reuse its vertex and index buffers within a frame.
  *
  * Exit status 0 when every pixel check passed. Output goes to standard output; run it as
  *   gltest > out.txt
@@ -191,6 +194,92 @@ static void text_test(HDC dc, int w, int h)
     DeleteObject(font);
 }
 
+static int upload_test(void)
+{
+    enum { SIDE = 128, CELLS = 16, VERTICES = 6144, FRAMES = 6 };
+    static GLfloat positions[VERTICES][4];
+    static GLubyte colours[VERTICES][4], expected[CELLS * CELLS][4], pixels[SIDE][SIDE][4];
+    static GLushort indices[VERTICES];
+    static const GLint corners[6][2] = {{0,0}, {6,0}, {0,6}, {0,6}, {6,0}, {6,6}};
+    static const GLubyte black[4] = {0, 0, 0, 255};
+    int frame, draw, cell, vertex, x, y, wrong_total = 0, errors = 0;
+
+    glViewport(0, 0, SIDE, SIDE);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(0, SIDE, 0, SIDE, -1, 1);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    glDisable(GL_DITHER);
+    glClearColor(0, 0, 0, 1);
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glEnableClientState(GL_COLOR_ARRAY);
+    glVertexPointer(4, GL_FLOAT, 0, positions);
+    glColorPointer(4, GL_UNSIGNED_BYTE, 0, colours);
+
+    /* 2531 is coprime to VERTICES, so the index list visits every vertex once. */
+    for (vertex = 0; vertex < VERTICES; vertex++)
+        indices[vertex] = (GLushort)((vertex * 2531U) % VERTICES);
+    for (frame = 0; frame < FRAMES; frame++) {
+        int wrong = 0, first_x = -1, first_y = -1;
+        GLenum error;
+
+        glClear(GL_COLOR_BUFFER_BIT);
+        for (draw = 0; draw < CELLS * CELLS; draw++) {
+            int left, bottom;
+            GLubyte *colour;
+
+            cell = (draw * 73 + frame * 43) % (CELLS * CELLS);
+            colour = expected[cell];
+            colour[0] = (GLubyte)(cell * 47 + frame * 13 + 49);
+            colour[1] = (GLubyte)(cell * 19 + frame * 71 + 91);
+            colour[2] = (GLubyte)(cell * 83 + frame * 29 + 63);
+            colour[3] = 255;
+            left = 8 * (cell % CELLS) + 1;
+            bottom = 8 * (cell / CELLS) + 1;
+            for (vertex = 0; vertex < VERTICES; vertex++) {
+                positions[vertex][0] = (GLfloat)left;
+                positions[vertex][1] = (GLfloat)bottom;
+                positions[vertex][2] = 0;
+                positions[vertex][3] = 1;
+                memcpy(colours[vertex], colour, 4);
+            }
+            /* Two triangles draw a tile. The others have zero area but still exercise uploads. */
+            for (vertex = 0; vertex < 6; vertex++) {
+                positions[indices[vertex]][0] += (GLfloat)corners[vertex][0];
+                positions[indices[vertex]][1] += (GLfloat)corners[vertex][1];
+            }
+            glDrawElements(GL_TRIANGLES, VERTICES, GL_UNSIGNED_SHORT, indices);
+            if (frame % 2 && draw % 8 == 7)
+                glFlush();
+        }
+        glReadPixels(0, 0, SIDE, SIDE, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        for (y = 0; y < SIDE; y++) {
+            for (x = 0; x < SIDE; x++) {
+                int filled = x % 8 >= 1 && x % 8 <= 6 && y % 8 >= 1 && y % 8 <= 6;
+                const GLubyte *want = filled ? expected[(y / 8) * CELLS + x / 8] : black;
+                const GLubyte *got = pixels[y][x];
+                if (abs(got[0] - want[0]) > 12 || abs(got[1] - want[1]) > 12 ||
+                    abs(got[2] - want[2]) > 12) {
+                    if (!wrong) { first_x = x; first_y = y; }
+                    wrong++;
+                }
+            }
+        }
+        error = glGetError();
+        errors += error != GL_NO_ERROR;
+        printf("uploads frame %d: %d wrong pixels, GL error 0x%x", frame, wrong, (unsigned)error);
+        if (wrong)
+            printf(", first at (%d,%d)", first_x, first_y);
+        printf("\n");
+        wrong_total += wrong;
+    }
+    glDisableClientState(GL_COLOR_ARRAY);
+    glDisableClientState(GL_VERTEX_ARRAY);
+    printf("uploads: %d wrong out of %d pixels\n", wrong_total, FRAMES * SIDE * SIDE);
+    return wrong_total + errors;
+}
+
 int main(int argc, char **argv)
 {
     static const unsigned char texels[2 * 2 * 3] = {
@@ -271,6 +360,10 @@ int main(int argc, char **argv)
     printf("GL_VENDOR:   %s\nGL_RENDERER: %s\nGL_VERSION:  %s\n",
            (const char *)glGetString(GL_VENDOR), (const char *)glGetString(GL_RENDERER),
            (const char *)glGetString(GL_VERSION));
+    if (argc == 2 && !strcmp(argv[1], "uploads")) {
+        failures += upload_test();
+        goto cleanup;
+    }
 
     /* Frames as fast as they come, as games of the time ask for (r_swapInterval 0). */
     {
@@ -330,6 +423,7 @@ done:
     if (now > start && frames)
         printf("%d frames in %.1f s: %.1f frames a second\n", frames, (now - start) / 1000.0,
                frames * 1000.0 / (now - start));
+cleanup:
     printf(failures ? "gltest FAILED: %d pixel checks wrong\n" : "gltest passed\n", failures);
     fflush(stdout);
     wglMakeCurrent(NULL, NULL);

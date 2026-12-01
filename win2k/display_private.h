@@ -67,6 +67,7 @@ typedef struct {
     BOOL vertexShaders;         /* and vertex shaders run on the host GPU */
     BOOL d3d9Ddi;               /* and the Direct3D 9 driver interface is offered */
     BOOL hostBuffers;           /* and vertex and index buffers are kept on the host */
+    BOOL largeDrawQueue;        /* the miniport accepts batched draw requests over 64 KiB */
     BOOL d3dDescribed;          /* the Direct3D HAL description is given in every depth */
     BOOL nativeD3D7;
     BOOL z16Storage, z16Render;
@@ -90,7 +91,7 @@ BOOL rb_dd_chain_front(const DISPLAY *display, const DD_SURFACE_LOCAL *surface);
 DD_SLOT *rb_dd_chain_front_slot(DISPLAY *display, const DD_SURFACE_LOCAL *surface);
 void rb_d7_init(void);
 void rb_d7_disable(DISPLAY *display);
-void rb_d7_caps(DD_HALINFO *info, BOOL depth);
+void rb_d7_caps(DD_HALINFO *info, BOOL depth, BOOL hostBuffers);
 BOOL rb_d7_info(PDD_GETDRIVERINFODATA data);
 ULONG rb_d7_stats(DISPLAY *display, ULONG size, PVOID out);
 ULONG rb_d7_drawstats(DISPLAY *display, ULONG size, PVOID out);

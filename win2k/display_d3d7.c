@@ -138,6 +138,7 @@ typedef struct {
      * miniport's buffer and the bytes used. They go with the context, before the transport can
      * be reset under them. */
     struct { ULONG host, used; } arenas[RB2K_D8_BUFFER_KINDS];
+    ULONG tlPrograms[RB2K_D8_STAGES + 1], *tlScratch, tlScratchBytes;
     BOOL inScene, queued;
     ULONG minStart, maxEnd;     /* diagnostics for one command buffer */
     RB2K_D3D7_DRAW draw;        /* the batch being filled */
@@ -196,9 +197,12 @@ typedef struct {
     ULONG lower;
 } D7_TEXTURE;
 
+typedef struct {
+    ULONG sum[2], write;
+} BUFFER_CHUNK;
+
 /* A Direct3D 8 vertex or index buffer registered through CreateSurfaceEx.
- * The runtime keeps both in the owning process's memory; the address and
- * size are read from the surface at each draw. */
+ * DirectDraw maps its contents in the owning process. */
 typedef struct D8_BUFFER {
     PDD_DIRECTDRAW_LOCAL local;
     PDD_SURFACE_GLOBAL global;
@@ -206,11 +210,11 @@ typedef struct D8_BUFFER {
     HANDLE owner;
     ULONG handle;
     /* Its copy on the host (RippleHostBuffers), made when a draw first reads it as vertices or
-     * as indices: the miniport's buffer, its kind and size, and two sums of each BufferChunk
-     * bytes the host holds (0, 0: nothing yet). The program writes the buffer without telling
-     * the driver, so each draw sums the chunks it reads and uploads those that differ. */
+     * as indices: the miniport's buffer, its kind and size, and the sums of each BufferChunk
+     * the host holds (0, 0: nothing yet). A chunk's write stamp lasts across draws when the
+     * allocation supplies write notifications. */
     ULONG host, hostKind, hostBytes;
-    ULONG *sums;
+    BUFFER_CHUNK *sums;
     /* An index buffer: the vertices its last scanned range of indices reaches (scanCount 0:
      * none), good while that range's chunks stay as they were. */
     ULONG scanAt, scanCount, scanWidth, scanLow, scanHigh;
@@ -223,12 +227,19 @@ typedef struct D8_BUFFER {
      * runtime flushing draws it gathered), so in a call a chunk is summed once and a range is
      * streamed once: the chunks summed in call checkedCall (checkedFirst to checkedLast), and
      * the bytes streamed in call streamedCall with their place in the arena streamedHost. */
-    ULONG checkedCall, checkedFirst, checkedLast;
+    ULONG checkedCall, checkedFirst, checkedLast, checkedWrite;
     ULONG streamedCall, streamedFrom, streamedBytes, streamedPlace, streamedHost;
 } D8_BUFFER;
+/* Static meshes often draw several different ranges of the same index buffer.
+ * Each nonzero write serial identifies one lifetime of unchanged contents. */
+typedef struct {
+    ULONG write, at, count, width, low, high;
+} WRITTEN_INDEX_RANGE;
+enum { IndexRangeBits = 9 };
+static WRITTEN_INDEX_RANGE writtenRanges[1 << IndexRangeBits];
 /* Advanced when a buffer record comes or goes, for the contexts' bufferCache. */
 static ULONG bufferEpoch = 1;
-/* Counts the calls of DrawPrimitives2 (never zero), for what holds within one call. */
+/* A DrawPrimitives2 call or a buffer copy starts a new interval for cached guest ranges. */
 static ULONG dp2Call = 1;
 static RB2K_D3D8_VPROGRAM *vprogramScratch;   /* a vertex program for host buffers on its way */
 /* Vertex shaders that could not be made into programs for host buffers (host_program). */
@@ -241,6 +252,18 @@ static void release_blocks(D7_CONTEXT *c);
 static void stencil_state(const D7_CONTEXT *c, const DD_SLOT *z, ULONG *stencil, ULONG *ref);
 static HSEMAPHORE registry;
 static D8_BUFFER *buffers;
+/* Only a surface created by the buffer callbacks has an entry. The global's
+ * reserved word is a slot number. A runtime-owned surface cannot supply a pointer. */
+typedef struct {
+    PDD_SURFACE_GLOBAL global;
+    DISPLAY *display;
+    FLATPTR memory;
+    ULONG locks, write;
+    BOOL writable;
+} BUFFER_WRITES;
+static BUFFER_WRITES *bufferWrites;
+static ULONG writeSerial;
+static RB2K_D8_WRITESTATS writeStats;
 static BYTE *indexScratch;      /* indices copied out of the process before use (16- or 32-bit) */
 static RB2K_D3D8_PROGRAM *programScratch;   /* a translated pixel shader on its way */
 static ULONG indexScratchCount;   /* bytes */
@@ -263,6 +286,7 @@ void rb_d7_init(void)
     if (!registry) registry = EngCreateSemaphore();
     if (!textures) textures = EngAllocMem(FL_ZERO_MEMORY, MaxTextures * sizeof(*textures), 't7bR');
     if (!buffers) buffers = EngAllocMem(FL_ZERO_MEMORY, MaxBuffers * sizeof(*buffers), 'b8bR');
+    if (!bufferWrites) bufferWrites = EngAllocMem(FL_ZERO_MEMORY, MaxBuffers * sizeof(*bufferWrites), 'w8bR');
     if (!programScratch) programScratch = EngAllocMem(0, sizeof(*programScratch), 's8bR');
     if (!vprogramScratch) vprogramScratch = EngAllocMem(0, sizeof(*vprogramScratch), 'S8bR');
     if (!uploadScratch)
@@ -284,8 +308,11 @@ static D7_CONTEXT *owned_context(ULONG id)
  * they leave before any other request to the miniport and before the call
  * returns, so requests stay in order. */
 static BYTE *drawQueue;
-static ULONG drawQueueBytes;
+static ULONG drawQueueBytes, drawQueueCapacity;
 static DISPLAY *drawQueueDisplay;
+#if RB2K_DEVCHECKS
+static RB2K_D7_BATCHSTATS batchStats;
+#endif
 
 /* Time stamps in processor cycles: EngQueryPerformanceCounter reads the ACPI
  * power management timer on these HALs, an emulated port that QEMU answers
@@ -320,12 +347,18 @@ static LONGLONG cycle_rate(void)
     return rate;
 }
 
-static ULONG flush_draws(void)
+static ULONG flush_draws(ULONG reason)
 {
     DISPLAY *d = drawQueueDisplay;
     ULONG written = 0, error;
     LONGLONG start, end;
     if (!drawQueueBytes) return 0;
+#if RB2K_DEVCHECKS
+    ++batchStats.flush[reason];
+    batchStats.bytes += drawQueueBytes;
+#else
+    (void)reason;
+#endif
     start = cycles();
     error = EngDeviceIoControl(d->miniport, IOCTL_RB2K_D3D7_DRAWS, drawQueue, drawQueueBytes, NULL, 0, &written);
     end = cycles();
@@ -351,7 +384,7 @@ static ULONG flush_draws(void)
 /* Every other miniport request from this file goes through here. */
 static ULONG miniport(DISPLAY *d, ULONG code, PVOID in, ULONG inSize, PVOID out, ULONG outSize, ULONG *written)
 {
-    flush_draws();
+    flush_draws(RbBatchRequest);
     *written = 0;
     return EngDeviceIoControl(d->miniport, code, in, inSize, out, outSize, written);
 }
@@ -448,6 +481,8 @@ void rb_d7_disable(DISPLAY *d)
         if (textures[i].display == d) release_texture(&textures[i], TRUE);
     for (i = 0; buffers && i < MaxBuffers; ++i)
         if (buffers[i].display == d && buffers[i].handle) release_buffer(&buffers[i], TRUE);
+    for (i = 0; bufferWrites && i < MaxBuffers; ++i)
+        if (bufferWrites[i].display == d) RtlZeroMemory(&bufferWrites[i], sizeof(bufferWrites[i]));
     EngReleaseSemaphore(registry);
 }
 
@@ -787,6 +822,158 @@ static D8_BUFFER *find_buffer(PDD_DIRECTDRAW_LOCAL local, ULONG handle)
     return NULL;
 }
 
+/* The registry semaphore also covers these callbacks and DrawPrimitives2.
+ * A zero stamp means the buffer has no completed observable write. On
+ * counter exhaustion touched allocations simply resume checking their bytes. */
+static ULONG next_buffer_write(void)
+{
+    return writeSerial == ~0UL ? 0 : ++writeSerial;
+}
+
+static BUFFER_WRITES *buffer_writes(DISPLAY *d, PDD_SURFACE_GLOBAL g)
+{
+    ULONG slot = g->dwReserved1;
+    BUFFER_WRITES *w;
+    if (!bufferWrites || !slot || slot > MaxBuffers) return NULL;
+    w = &bufferWrites[slot - 1];
+    return w->global == g && w->display == d ? w : NULL;
+}
+
+static DWORD APIENTRY can_create_buffer(PDD_CANCREATESURFACEDATA a)
+{
+    a->ddRVal = DD_OK;
+    return DDHAL_DRIVER_HANDLED;
+}
+
+static DWORD APIENTRY create_buffer(PDD_CREATESURFACEDATA a)
+{
+    DISPLAY *d = (DISPLAY *)a->lpDD->dhpdev;
+    ULONG i, slot;
+    for (i = 0; i < a->dwSCnt; ++i) {
+        if (!a->lplpSList[i]->lpGbl->dwLinearSize) {
+            a->ddRVal = DDERR_INVALIDPARAMS;
+            return DDHAL_DRIVER_HANDLED;
+        }
+    }
+    EngAcquireSemaphore(registry);
+    for (i = 0; i < a->dwSCnt; ++i) {
+        PDD_SURFACE_LOCAL l = a->lplpSList[i];
+        PDD_SURFACE_GLOBAL g = l->lpGbl;
+        ULONG hints = l->lpSurfMore ? l->lpSurfMore->ddsCapsEx.dwCaps2 : 0;
+        ++writeStats.created;
+        g->dwUserMemSize = g->dwLinearSize;
+        g->fpVidMem = DDHAL_PLEASEALLOC_USERMEM;
+        g->dwReserved1 = 0;
+        if (!(hints & DDSCAPS2_HINTSTATIC) || (l->ddsCaps.dwCaps & DDSCAPS_SYSTEMMEMORY)) continue;
+        for (slot = 0; slot < MaxBuffers && bufferWrites[slot].global; ++slot) {}
+        if (slot == MaxBuffers) continue;
+        bufferWrites[slot].global = g;
+        bufferWrites[slot].display = d;
+        g->dwReserved1 = slot + 1;
+        ++writeStats.tracked;
+    }
+    EngReleaseSemaphore(registry);
+    a->ddRVal = DD_OK;
+    return DDHAL_DRIVER_NOTHANDLED;     /* DirectDraw supplies the user mapping */
+}
+
+static DWORD APIENTRY destroy_buffer(PDD_DESTROYSURFACEDATA a)
+{
+    DISPLAY *d = (DISPLAY *)a->lpDD->dhpdev;
+    PDD_SURFACE_GLOBAL g = a->lpDDSurface->lpGbl;
+    BUFFER_WRITES *w;
+    ULONG i;
+    EngAcquireSemaphore(registry);
+    for (i = 0; buffers && i < MaxBuffers; ++i)
+        if (buffers[i].global == g && buffers[i].display == d) release_buffer(&buffers[i], TRUE);
+    w = buffer_writes(d, g);
+    if (w) RtlZeroMemory(w, sizeof(*w));
+    g->dwReserved1 = 0;
+    EngReleaseSemaphore(registry);
+    a->ddRVal = DD_OK;
+    return DDHAL_DRIVER_NOTHANDLED;     /* DirectDraw owns the mapping */
+}
+
+static DWORD APIENTRY lock_buffer(PDD_LOCKDATA a)
+{
+    DISPLAY *d = (DISPLAY *)a->lpDD->dhpdev;
+    PDD_SURFACE_GLOBAL g = a->lpDDSurface->lpGbl;
+    BUFFER_WRITES *w;
+    /* CreateD3DBuffer requested a process mapping for this buffer. Letting
+     * DirectDraw finish the lock would add its full-screen framebuffer base
+     * to that address. The vertex/index runtime adds the byte-range offset. */
+    if (!g->fpVidMem || g->fpVidMem == DDHAL_PLEASEALLOC_USERMEM) {
+        a->ddRVal = DDERR_SURFACELOST;
+        return DDHAL_DRIVER_HANDLED;
+    }
+    a->lpSurfData = (PVOID)g->fpVidMem;
+    a->ddRVal = DD_OK;
+    if (!g->dwReserved1) return DDHAL_DRIVER_HANDLED;
+    EngAcquireSemaphore(registry);
+    w = buffer_writes(d, g);
+    if (w) {
+        ++writeStats.locks;
+        ++w->locks;
+        if (!(a->dwFlags & DDLOCK_READONLY)) w->writable = TRUE;
+    }
+    EngReleaseSemaphore(registry);
+    return DDHAL_DRIVER_HANDLED;
+}
+
+static DWORD APIENTRY unlock_buffer(PDD_UNLOCKDATA a)
+{
+    DISPLAY *d = (DISPLAY *)a->lpDD->dhpdev;
+    PDD_SURFACE_GLOBAL g = a->lpDDSurface->lpGbl;
+    BUFFER_WRITES *w;
+    a->ddRVal = DD_OK;
+    if (!g->dwReserved1) return DDHAL_DRIVER_NOTHANDLED;
+    EngAcquireSemaphore(registry);
+    w = buffer_writes(d, g);
+    if (w && w->locks) {
+        ++writeStats.unlocks;
+        if (!--w->locks && w->writable) {
+            w->memory = g->fpVidMem;
+            w->write = next_buffer_write();
+            w->writable = FALSE;
+        }
+    }
+    EngReleaseSemaphore(registry);
+    return DDHAL_DRIVER_NOTHANDLED;
+}
+
+/* The Direct3D 8 runtime copies managed vertex and index data from a system
+ * buffer into its video-memory buffer through D3DDP2OP_BUFFERBLT. A copy can
+ * sit between two draws in one command list. Forget both within-call caches. */
+static HRESULT buffer_blt(D7_CONTEXT *c, const RB_DP2_BUFFER_BLT *copy)
+{
+    D8_BUFFER *src = find_buffer(c->local, copy->source), *dst = find_buffer(c->local, copy->dest);
+    ULONG at = copy->range[0], bytes = copy->range[1], out = copy->offset;
+    BYTE *to;
+    const BYTE *from;
+    BUFFER_WRITES *w;
+    if (!src || !dst || src->owner != c->owner || dst->owner != c->owner ||
+        !src->global->fpVidMem || !dst->global->fpVidMem ||
+        at > src->global->dwLinearSize || bytes > src->global->dwLinearSize - at ||
+        out > dst->global->dwLinearSize || bytes > dst->global->dwLinearSize - out) return DDERR_INVALIDPARAMS;
+    if (!bytes) return DD_OK;
+    to = (BYTE *)dst->global->fpVidMem + out;
+    from = (const BYTE *)src->global->fpVidMem + at;
+    w = buffer_writes(c->display, dst->global);
+    if (w) {
+        w->memory = dst->global->fpVidMem;
+        w->write = next_buffer_write();
+    }
+    if (!++dp2Call) ++dp2Call;   /* another handle may refer to the same storage */
+    dst->scanCount = 0;
+    __try {
+        EngProbeForRead((PVOID)from, bytes, 1);
+        EngProbeForReadAndWrite(to, bytes, 1);
+        RtlMoveMemory(to, from, bytes);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return DDERR_INVALIDPARAMS; }
+    ++writeStats.blits;
+    return DD_OK;
+}
+
 /* The runtime registers a buffer again with a zero address when it goes. */
 static void register_buffer(DISPLAY *d, PDD_DIRECTDRAW_LOCAL local, PDD_SURFACE_LOCAL l)
 {
@@ -795,8 +982,12 @@ static void register_buffer(DISPLAY *d, PDD_DIRECTDRAW_LOCAL local, PDD_SURFACE_
     if (!buffers || !handle) return;
     b = find_buffer(local, handle);
     if (b && l->lpGbl->fpVidMem && b->host && b->display == d && b->hostBytes == l->lpGbl->dwLinearSize) {
-        /* Registered again with memory of the same size: its copy on the host stays, and the
-         * sums find what differs. */
+        BUFFER_WRITES *w = buffer_writes(d, l->lpGbl);
+        /* The host copy stays, but the runtime can replace its backing with
+         * another mapping of the same size and address. Recheck the chunks
+         * on first use, including those cached under a second handle. */
+        if (w && w->write) w->write = next_buffer_write();
+        b->checkedCall = b->checkedWrite = b->streamedCall = b->scanCount = 0;
         b->global = l->lpGbl;
         b->owner = EngGetCurrentProcessId();
         host_log(d, RB2K_HOST_LOG_REGISTER, handle, (ULONG)l->lpGbl->fpVidMem, l->lpGbl->dwLinearSize, 1, 0, 0, 0);
@@ -1827,6 +2018,60 @@ static void point_state(const D7_CONTEXT *c, ULONG per, ULONG *size, ULONG *flag
 /* Vertices per primitive: three for triangles, two for lines, one for points. */
 static ULONG prim_per(const PRIMS *p) { return p->kind == Points ? 1 : p->kind == LineList || p->kind == LineStrip ? 2 : 3; }
 
+static void packed_bounds(const WORD *indices, const ULONG *wide, ULONG count, ULONG *low, ULONG *high)
+{
+    ULONG i, lo = ~0UL, hi = 0;
+    if (indices) {
+        for (i = 0; i < count; ++i) {
+            ULONG v = indices[i];
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+        }
+    } else {
+        for (i = 0; i < count; ++i) {
+            ULONG v = wide[i];
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+        }
+    }
+    *low = lo;
+    *high = hi;
+}
+
+/* The span to validate before drawing. Strip winding, shared fan vertices and
+ * the flat shading source affect emission, but all use entries in this span. */
+static void prim_bounds(const PRIMS *p, ULONG *low, ULONG *high)
+{
+    ULONGLONG count = p->primitives;
+    if (p->gathered) {
+        *low = 0;
+        *high = p->streamBytes / p->streamStride - 1;
+        return;
+    }
+    switch (p->kind) {
+    case Strip: case Fan: count += 2; break;
+    case LineStrip: ++count; break;
+    default: count *= prim_per(p); break;
+    }
+    if (!p->indices && !p->indices32) {
+        *low = 0;
+        *high = count - 1 > 0xffffffffULL ? ~0UL : (ULONG)(count - 1);
+    } else if (p->indexStride == 4) {
+        ULONG t, i, lo = ~0UL, hi = 0;
+        for (t = 0; t < p->primitives; ++t)
+            for (i = 0; i < 3; ++i) {   /* the fourth WORD is edge flags */
+                ULONG v = p->indices[4 * t + i];
+                if (v < lo) lo = v;
+                if (v > hi) hi = v;
+            }
+        *low = lo;
+        *high = hi;
+    } else {
+        /* The command or index-buffer snapshot already bounds count. */
+        packed_bounds(p->indices, p->indices32, (ULONG)count, low, high);
+    }
+}
+
 static ULONG prim_vertex(const PRIMS *p, ULONG t, ULONG corner, ULONG *flat)
 {
     ULONG n;
@@ -1925,27 +2170,48 @@ static HRESULT refused(DISPLAY *d, ULONG site, LPD3DNTHAL_DRAWPRIMITIVES2DATA a,
     return DDERR_INVALIDPARAMS;
 }
 
-/* Queue one draw of count vertices; a full queue, or one for another
- * target, goes to the miniport first. */
-static HRESULT queue_record(D7_CONTEXT *c, const void *record, ULONG bytes, ULONG kind, ULONG triangles)
+/* Draws and uploads share one ordered request. Older miniports accept 64 KiB.
+ * Keep that size as the fallback if the larger allocation fails. */
+static HRESULT make_draw_room(DISPLAY *d, ULONG target, ULONG bytes)
 {
-    DISPLAY *d = c->display;
-    ULONG target = *(const ULONG *)record;
+    ULONG limit = d->largeDrawQueue ? RB2K_D7_LARGE_DRAWS_BYTES : RB2K_D7_DRAWS_BYTES;
     if (!drawQueue) {
-        drawQueue = EngAllocMem(0, sizeof(ULONG) + RB2K_D7_DRAWS_BYTES, 'q7bR');
+        drawQueueCapacity = limit;
+        drawQueue = EngAllocMem(0, sizeof(ULONG) + limit, 'q7bR');
+        if (!drawQueue && limit > RB2K_D7_DRAWS_BYTES) {
+            drawQueueCapacity = RB2K_D7_DRAWS_BYTES;
+            drawQueue = EngAllocMem(0, sizeof(ULONG) + drawQueueCapacity, 'q7bR');
+        }
         if (!drawQueue) return DDERR_OUTOFMEMORY;
     }
-    if (drawQueueBytes && (drawQueueDisplay != d || *(const ULONG *)drawQueue != target ||
-                           drawQueueBytes + sizeof(ULONG) + bytes > sizeof(ULONG) + RB2K_D7_DRAWS_BYTES) &&
-        flush_draws()) return DDERR_GENERIC;
+    limit = min(limit, drawQueueCapacity);
+    if (bytes > limit - sizeof(ULONG)) return DDERR_INVALIDPARAMS;
+    if (drawQueueBytes) {
+        BOOL same = drawQueueDisplay == d && *(const ULONG *)drawQueue == target;
+        if ((!same || drawQueueBytes > limit - bytes) &&
+            flush_draws(same ? RbBatchFull : RbBatchTarget)) return DDERR_GENERIC;
+    }
     if (!drawQueueBytes) {
         *(ULONG *)drawQueue = target;
         drawQueueBytes = sizeof(ULONG);
         drawQueueDisplay = d;
     }
+    return DD_OK;
+}
+
+static HRESULT queue_record(D7_CONTEXT *c, const void *record, ULONG bytes, ULONG kind, ULONG triangles)
+{
+    DISPLAY *d = c->display;
+    HRESULT hr = make_draw_room(d, *(const ULONG *)record, bytes);
+    if (FAILED(hr)) return hr;
     *(ULONG *)(drawQueue + drawQueueBytes) = bytes | kind;
     RtlCopyMemory(drawQueue + drawQueueBytes + sizeof(ULONG), record, bytes);
     drawQueueBytes += sizeof(ULONG) + bytes;
+#if RB2K_DEVCHECKS
+    if (!kind) ++batchStats.records7;
+    else if (((const RB2K_D3D8_DRAW *)record)->transform == 3) ++batchStats.buffered;
+    else ++batchStats.records8;
+#endif
     c->queued = TRUE;
     d->d7draw.drawn += triangles;
     ++useClock;
@@ -2102,7 +2368,7 @@ static HRESULT triangles(D7_CONTEXT *c, LPD3DNTHAL_DRAWPRIMITIVES2DATA a, ULONG 
     D7_TEXTURE *tex = NULL, *tex1 = NULL;
     ULONG fvf = p->stream ? p->fvf : a->dwVertexType, offset = 16, diffuse = 0, specular = 0, coord = 0, coordFloats = 0, normal = 0;
     ULONG coord1 = 0, coord1Floats = 0, fogAt = 0;
-    ULONG sets, i, t, low = 0xffffffff, high = 0, address = 0, count = 0, flatSource = 0;
+    ULONG sets, i, t, low, high, address = 0, count = 0;
     ULONG limit = 0xffffffff;              /* highest index inside the runtime's window */
     ULONG position;
     BOOL texture, needTexture, needTexture1 = FALSE, objectSpace;
@@ -2249,13 +2515,7 @@ static HRESULT triangles(D7_CONTEXT *c, LPD3DNTHAL_DRAWPRIMITIVES2DATA a, ULONG 
     }
 
     /* Check the whole vertex window before the first host draw. */
-    for (t = 0; t < p->primitives; ++t) {
-        for (i = 0; i < per; ++i) {
-            ULONG v = prim_vertex(p, t, i, &flatSource);
-            if (v < low) low = v;
-            if (v > high) high = v;
-        }
-    }
+    prim_bounds(p, &low, &high);
     record_state(c, draw, fvf, tex ? tex->format : 0, p->primitives);
     if (!p->inline_ && !p->stream) {
         if (p->first < c->minStart) c->minStart = p->first;
@@ -2480,6 +2740,13 @@ static D8_VSHADER *new_vshader(D7_CONTEXT *c)
 static void release_shaders(D7_CONTEXT *c)
 {
     ULONG i;
+    for (i = 0; i <= RB2K_D8_STAGES; ++i)
+        if (c->tlPrograms[i])
+            request(c->display, IOCTL_RB2K_D3D8_PROGRAM_FREE, &c->tlPrograms[i], sizeof(ULONG), NULL, 0);
+    RtlZeroMemory(c->tlPrograms, sizeof(c->tlPrograms));
+    if (c->tlScratch) EngFreeMem(c->tlScratch);
+    c->tlScratch = NULL;
+    c->tlScratchBytes = 0;
     for (i = 0; i < c->shaderCount; ++i) if (c->shaders[i].handle) release_shader(c, &c->shaders[i]);
     for (i = 0; i < c->vshaderCount; ++i) if (c->vshaders[i].handle) release_vshader(c, &c->vshaders[i]);
     if (c->shaders) EngFreeMem(c->shaders);
@@ -2882,6 +3149,15 @@ static void bump_constants(const D7_CONTEXT *c, RB2K_D3D8_DRAW *draw)
     }
 }
 
+typedef struct {
+    ULONG diffuse, specular, fog;
+    const ULONG *coordOffsets, *coordSizes;
+    BOOL fixed;
+} TL_SOURCE;
+
+static BOOL stream_tl(D7_CONTEXT *c, const PRIMS *p, const BYTE *base, const DD_SLOT *target,
+                      const TL_SOURCE *src, HRESULT *hr);
+
 static HRESULT shader_triangles(D7_CONTEXT *c, const PRIMS *p)
 {
     ULONG per = prim_per(p);   /* vertices a primitive has: 3, 2 for lines, 1 for points */
@@ -2897,7 +3173,7 @@ static HRESULT shader_triangles(D7_CONTEXT *c, const PRIMS *p)
     ULONG used = 0, words, psize = 0, carrier = 0, rawSize = 0, fogAt = 0;
     BOOL sized = FALSE;
     ULONG coordOffset[RB2K_D8_STAGES], coordFloats[RB2K_D8_STAGES];
-    ULONG low = 0xffffffff, high = 0, count = 0, flatSource = 0;
+    ULONG low, high, count = 0;
     BOOL objectSpace;
     const BYTE *base;
     LONGLONG lo, hi;
@@ -3012,12 +3288,7 @@ static HRESULT shader_triangles(D7_CONTEXT *c, const PRIMS *p)
             RtlCopyMemory(draw->lights, lit->lights, sizeof(draw->lights));
         }
     }
-    for (t = 0; t < p->primitives; ++t)
-        for (i = 0; i < per; ++i) {
-            ULONG v = prim_vertex(p, t, i, &flatSource);
-            if (v < low) low = v;
-            if (v > high) high = v;
-        }
+    prim_bounds(p, &low, &high);
     lo = p->streamFirst + (LONGLONG)low * stride;
     hi = p->streamFirst + (LONGLONG)high * stride + offset;
     if (lo < 0 || hi > p->streamBytes) {
@@ -3027,8 +3298,27 @@ static HRESULT shader_triangles(D7_CONTEXT *c, const PRIMS *p)
         return DD_OK;
     }
     base = p->streamData + p->streamFirst;
+#if RB2K_DEVCHECKS
+    if (!objectSpace) {
+        ULONG range = high - low + 1, emitted = p->primitives * per;
+        ++batchStats.tlDraws;
+        batchStats.indexed16 += p->indices != NULL;
+        batchStats.indexed32 += p->indices32 != NULL;
+        batchStats.userDraws += c->streamUser != 0;
+        batchStats.gatheredDraws += p->gathered != 0;
+        batchStats.sparseDraws += range > emitted;
+        batchStats.rangeVertices += range;
+        batchStats.emittedVertices += emitted;
+    }
+#endif
     __try {
         if (!p->gathered) EngProbeForRead((PVOID)(base + low * stride), (high - low) * stride + offset, 1);
+        if (!objectSpace && d->hostBuffers && per == 3 && c->shade != D3DSHADE_FLAT) {
+            TL_SOURCE src;
+            src.diffuse = diffuse; src.specular = specular; src.fog = fogAt;
+            src.coordOffsets = coordOffset; src.coordSizes = coordFloats; src.fixed = fixed;
+            if (stream_tl(c, p, base, s, &src, &hr)) return hr;
+        }
         for (t = 0; t < p->primitives; ++t) {
             ULONG *out = draw->vertices + count * words;
             ULONG flat;
@@ -3097,7 +3387,7 @@ static HRESULT program_triangles(D7_CONTEXT *c, const PRIMS *p)
     D8_SHADER *sh = find_shader(c, c->pixelShader), stages;
     DD_SLOT *s, *z;
     ULONG program = 0, vprogram = 0, fog = 0, flags = 0, stride = p->streamStride, words, i, t, count = 0;
-    ULONG low = 0xffffffff, high = 0, flat, n, total = 0, mask = vs ? vs->streams : 1;
+    ULONG low, high, flat, n, total = 0, mask = vs ? vs->streams : 1;
     ULONG *out;
     /* Each stream the declaration reads: its data from vertex zero on, its
      * size from there, stride, and the word of the record it starts at. */
@@ -3197,12 +3487,7 @@ static HRESULT program_triangles(D7_CONTEXT *c, const PRIMS *p)
     draw->viewport[5] = c->zRange[1];
     RtlCopyMemory(draw->vertices, c->vsConst, vs->constants * 16);
     out = draw->vertices + 4 * vs->constants;
-    for (t = 0; t < p->primitives; ++t)
-        for (i = 0; i < per; ++i) {
-            ULONG v = prim_vertex(p, t, i, &flat);
-            if (v < low) low = v;
-            if (v > high) high = v;
-        }
+    prim_bounds(p, &low, &high);
     for (n = 0; n < RB_VS_STREAMS; ++n) {
         if (!(mask & (1UL << n))) continue;
         lo = (LONGLONG)low * strides[n] + (n ? 0 : p->streamFirst);
@@ -3664,7 +3949,7 @@ static BOOL stream_zero(D7_CONTEXT *c, LPD3DNTHAL_DRAWPRIMITIVES2DATA a, PRIMS *
  * the host has the buffers' bytes, and the draw names host buffers, the first vertex or index
  * and the count. The vertex program reads vertex attributes.
  *
- * The program writes its buffers without telling the driver, so each draw looks at what it
+ * For buffers the program can write without telling the driver, each draw looks at what it
  * reads. A buffer has a copy on the host, its mirror: the draw sums every BufferChunk bytes it
  * reads and uploads the chunks the host does not hold yet. The uploads go into the draw queue
  * before the draw.
@@ -3712,11 +3997,11 @@ static BOOL host_buffer(D7_CONTEXT *c, D8_BUFFER *b, ULONG kind)
     if (b->host) request(c->display, IOCTL_RB2K_D8_BUFFER_FREE, &b->host, sizeof(b->host), NULL, 0);
     b->host = 0;
     if (b->sums && b->hostBytes != bytes) { EngFreeMem(b->sums); b->sums = NULL; }
-    if (!b->sums) b->sums = EngAllocMem(0, chunks * 2 * sizeof(ULONG), 'h8bR');
+    if (!b->sums) b->sums = EngAllocMem(0, chunks * sizeof(*b->sums), 'h8bR');
     if (!b->sums) return FALSE;
-    RtlZeroMemory(b->sums, chunks * 2 * sizeof(ULONG));
+    RtlZeroMemory(b->sums, chunks * sizeof(*b->sums));
     b->scanCount = 0;
-    b->checkedCall = 0;
+    b->checkedCall = b->checkedWrite = 0;
     b->stale = FALSE;
     create.bytes = bytes;
     create.kind = kind;
@@ -3754,18 +4039,7 @@ static BOOL queue_upload(D7_CONTEXT *c, ULONG target, ULONG host, ULONG at, cons
     DISPLAY *d = c->display;
     RB2K_D8_UPLOAD_HEADER *u;
     ULONG padded = (bytes + 3) & ~3UL, size = sizeof(*u) + padded;
-    if (!drawQueue) {
-        drawQueue = EngAllocMem(0, sizeof(ULONG) + RB2K_D7_DRAWS_BYTES, 'q7bR');
-        if (!drawQueue) return FALSE;
-    }
-    if (drawQueueBytes && (drawQueueDisplay != d || *(const ULONG *)drawQueue != target ||
-                           drawQueueBytes + sizeof(ULONG) + size > sizeof(ULONG) + RB2K_D7_DRAWS_BYTES) &&
-        flush_draws()) return FALSE;
-    if (!drawQueueBytes) {
-        *(ULONG *)drawQueue = target;
-        drawQueueBytes = sizeof(ULONG);
-        drawQueueDisplay = d;
-    }
+    if (FAILED(make_draw_room(d, target, size))) return FALSE;
     *(ULONG *)(drawQueue + drawQueueBytes) = size | RB2K_D8_UPLOAD;
     u = (RB2K_D8_UPLOAD_HEADER *)(drawQueue + drawQueueBytes + sizeof(ULONG));
     u->target = target;
@@ -3775,6 +4049,9 @@ static BOOL queue_upload(D7_CONTEXT *c, ULONG target, ULONG host, ULONG at, cons
     *(ULONG *)((BYTE *)(u + 1) + padded - sizeof(ULONG)) = 0;
     RtlCopyMemory(u + 1, data, bytes);
     drawQueueBytes += sizeof(ULONG) + size;
+#if RB2K_DEVCHECKS
+    ++batchStats.uploads;
+#endif
     c->queued = TRUE;
     ++d->d7draw.hostUploads;
     d->d7draw.hostUploadBytes += bytes;
@@ -3791,12 +4068,17 @@ static ULONG sync_buffer(D7_CONTEXT *c, ULONG target, D8_BUFFER *b, ULONG lo, UL
 {
     const BYTE *data = (const BYTE *)b->global->fpVidMem;
     ULONG first = lo / BufferChunk, last = (hi - 1) / BufferChunk, k, run = ~0UL, sum[2], result = SyncMirror;
+    BUFFER_WRITES *w = buffer_writes(c->display, b->global);
+    ULONG write = w && !w->locks && w->memory == b->global->fpVidMem ? w->write : 0;
+    BOOL same = b->checkedWrite == write && (write || b->checkedCall == dp2Call);
     if (b->rewrittenLeft) {
         --b->rewrittenLeft;
         return SyncStream;
     }
-    if (b->checkedCall == dp2Call && first >= b->checkedFirst && last <= b->checkedLast) {
-        ++c->display->d7draw.hostSumSkips;      /* summed earlier in this call */
+    if (same && first >= b->checkedFirst && last <= b->checkedLast) {
+        if (b->checkedCall != dp2Call) writeStats.cleanChunks += last - first + 1;
+        else ++c->display->d7draw.hostSumSkips;
+        b->checkedCall = dp2Call;
         return SyncMirror;
     }
     __try {
@@ -3804,17 +4086,22 @@ static ULONG sync_buffer(D7_CONTEXT *c, ULONG target, D8_BUFFER *b, ULONG lo, UL
         /* One step past the last chunk closes a run that reaches it. */
         for (k = first; k <= last + 1 && result == SyncMirror; ++k) {
             BOOL fresh = FALSE;     /* a changed chunk the host does not hold yet */
-            if (k <= last && !(b->checkedCall == dp2Call && k >= b->checkedFirst && k <= b->checkedLast)) {
+            if (k <= last && !(same && k >= b->checkedFirst && k <= b->checkedLast)) {
                 ULONG at = k * BufferChunk;
-                chunk_sums(data + at, min((ULONG)BufferChunk, b->hostBytes - at), sum);
-                ++c->display->d7draw.hostSummed;
-                if (sum[0] != b->sums[2 * k] || sum[1] != b->sums[2 * k + 1]) {
-                    if (b->sums[2 * k] || b->sums[2 * k + 1]) result = SyncStream;   /* held, and rewritten */
-                    else {
-                        fresh = TRUE;
-                        b->sums[2 * k] = sum[0];
-                        b->sums[2 * k + 1] = sum[1];
-                        if (run == ~0UL) run = k;
+                BUFFER_CHUNK *chunk = &b->sums[k];
+                if (write && chunk->write == write) ++writeStats.cleanChunks;
+                else {
+                    chunk_sums(data + at, min((ULONG)BufferChunk, b->hostBytes - at), sum);
+                    ++c->display->d7draw.hostSummed;
+                    chunk->write = write;
+                    if (sum[0] != chunk->sum[0] || sum[1] != chunk->sum[1]) {
+                        if (chunk->sum[0]) result = SyncStream;   /* held, and rewritten */
+                        else {
+                            fresh = TRUE;
+                            chunk->sum[0] = sum[0];
+                            chunk->sum[1] = sum[1];
+                            if (run == ~0UL) run = k;
+                        }
                     }
                 }
             }
@@ -3828,12 +4115,14 @@ static ULONG sync_buffer(D7_CONTEXT *c, ULONG target, D8_BUFFER *b, ULONG lo, UL
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         result = SyncFailed;
     }
-    if (result != SyncMirror) b->checkedCall = 0;
-    else if (b->checkedCall == dp2Call && first <= b->checkedLast + 1 && last + 1 >= b->checkedFirst) {
+    if (result != SyncMirror) b->checkedCall = b->checkedWrite = 0;
+    else if (same && first <= b->checkedLast + 1 && last + 1 >= b->checkedFirst) {
+        b->checkedCall = dp2Call;
         if (first < b->checkedFirst) b->checkedFirst = first;
         if (last > b->checkedLast) b->checkedLast = last;
     } else {
         b->checkedCall = dp2Call;
+        b->checkedWrite = write;
         b->checkedFirst = first;
         b->checkedLast = last;
     }
@@ -3875,26 +4164,162 @@ static BOOL arena_room(D7_CONTEXT *c, ULONG kind, ULONG need)
     return TRUE;
 }
 
-/* bytes at data (the program's memory) into the stream arena of a kind, after what it holds, at
- * a multiple of align. Returns where they are, or ~0 when the memory cannot be read or the
- * queue failed. */
-static ULONG arena_put(D7_CONTEXT *c, ULONG target, ULONG kind, const BYTE *data, ULONG bytes, ULONG align)
+/* Append to an arena. A caller supplying process memory must guard the copy. */
+static ULONG arena_copy(D7_CONTEXT *c, ULONG target, ULONG kind, const BYTE *data, ULONG bytes, ULONG align)
 {
     ULONG at = (c->arenas[kind].used + align - 1) / align * align, done, piece;
-    BOOL ok = c->arenas[kind].host && at <= ArenaBytes && bytes <= ArenaBytes - at;
-    if (!ok) return ~0UL;
+    if (!c->arenas[kind].host || at > ArenaBytes || bytes > ArenaBytes - at) return ~0UL;
     c->arenas[kind].used = at + bytes;
+    for (done = 0; done < bytes; done += piece) {
+        piece = min(bytes - done, (ULONG)UploadBytes);
+        if (!c->arenas[kind].host || !queue_upload(c, target, c->arenas[kind].host, at + done, data + done, piece))
+            return ~0UL;
+    }
+    return c->arenas[kind].host ? at : ~0UL;
+}
+
+static ULONG arena_put(D7_CONTEXT *c, ULONG target, ULONG kind, const BYTE *data, ULONG bytes, ULONG align)
+{
+    ULONG at;
     __try {
         EngProbeForRead((PVOID)data, bytes, 1);
-        for (done = 0; done < bytes && ok; done += piece) {
-            piece = min(bytes - done, (ULONG)UploadBytes);
-            /* A failed flush on the way drops the arena. */
-            ok = c->arenas[kind].host && queue_upload(c, target, c->arenas[kind].host, at + done, data + done, piece);
-        }
+        at = arena_copy(c, target, kind, data, bytes, align);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        ok = FALSE;
+        at = ~0UL;
     }
-    return ok && c->arenas[kind].host ? at : ~0UL;
+    return at;
+}
+
+/* The same half-pixel offset and reciprocal W as the transformed shader in
+ * gpu_triangle.c, with attributes in place of per-vertex shader constants. */
+static ULONG tl_program(D7_CONTEXT *c, ULONG sets)
+{
+    static const char text[] =
+        "VERT\nDCL IN[0..10]\nDCL CONST[0]\nDCL TEMP[0..1]\nDCL OUT[0], POSITION\n"
+        "DCL OUT[1], GENERIC[0]\nDCL OUT[2], GENERIC[1]\nDCL OUT[3], GENERIC[2]\n"
+        "DCL OUT[4], GENERIC[3]\nDCL OUT[5], GENERIC[4]\nDCL OUT[6], GENERIC[5]\n"
+        "DCL OUT[7], GENERIC[6]\nDCL OUT[8], GENERIC[7]\nDCL OUT[9], GENERIC[8]\nDCL OUT[10], GENERIC[9]\n"
+        "IMM[0] FLT32 {0x3f000000, 0x3f800000, 0x40000000, 0x00000000}\n"
+        "0: MOV TEMP[0], IN[0]\n1: RCP TEMP[1].x, CONST[0].xxxx\n2: RCP TEMP[1].y, CONST[0].yyyy\n"
+        "3: ADD TEMP[0].xy, TEMP[0], IMM[0].xxxx\n4: MUL TEMP[0].xy, TEMP[0], TEMP[1]\n"
+        "5: MAD TEMP[0].xyz, TEMP[0], IMM[0].zzzz, -IMM[0].yyyy\n6: RCP TEMP[1].w, TEMP[0].wwww\n"
+        "7: MUL OUT[0].xyz, TEMP[0], TEMP[1].wwww\n8: MOV OUT[0].w, TEMP[1].wwww\n"
+        "9: MOV OUT[1], IN[1].zyxw\n10: MOV OUT[2], IN[2].zyxw\n11: MOV OUT[3], IN[3]\n"
+        "12: MOV OUT[4], IN[4]\n13: MOV OUT[5], IN[5]\n14: MOV OUT[6], IN[6]\n15: MOV OUT[7], IN[7]\n"
+        "16: MOV OUT[8], IN[8]\n17: MOV OUT[9], IN[9]\n18: MOV OUT[10], IN[10]\n19: END\n";
+    ULONG k, id, written;
+    if (c->tlPrograms[sets]) return c->tlPrograms[sets];
+    if (!vprogramScratch) return 0;
+    vprogramScratch->elementCount = 3 + RB2K_D8_STAGES;
+    RtlZeroMemory(vprogramScratch->elements, sizeof(vprogramScratch->elements));
+    vprogramScratch->elements[0] = RB_VS_ELEMENT(3, 0, 0);
+    vprogramScratch->elements[1] = RB_VS_ELEMENT(4, 0, 16);
+    vprogramScratch->elements[2] = RB_VS_ELEMENT(4, 0, 20);
+    for (k = 0; k < RB2K_D8_STAGES; ++k)
+        vprogramScratch->elements[3 + k] = RB_VS_ELEMENT(3, 0, (k < sets ? 24 + k * 16 : 0));
+    RtlCopyMemory(vprogramScratch->text, text, sizeof(text));
+    if (miniport(c->display, IOCTL_RB2K_D3D8_VPROGRAM, vprogramScratch,
+                 FIELD_OFFSET(RB2K_D3D8_VPROGRAM, text) + sizeof(text), &id, sizeof(id), &written) ||
+        written != sizeof(id)) return 0;
+    c->tlPrograms[sets] = id;
+    return id;
+}
+
+/* Only the referenced positions are read. The small lookup is per draw and
+ * shared under the registry semaphore. A collision just emits a vertex again. */
+enum { TlCacheSlots = 512, TlScratchLimit = 2 << 20 };
+static struct { ULONG draw, source, slot; } tlCache[TlCacheSlots];
+static ULONG tlDraw;
+
+static BOOL stream_tl(D7_CONTEXT *c, const PRIMS *p, const BYTE *base, const DD_SLOT *target,
+                      const TL_SOURCE *src, HRESULT *hr)
+{
+    RB2K_D3D8_DRAW *draw = &c->draw8;
+    RB2K_D8_BUFFER_DRAW bd;
+    ULONG sets = draw->coordSets, words = 6 + 4 * sets, input, size, k, i, n = 0, program, vertexAt, indexAt = 0;
+    BOOL indexed = p->indices || p->indices32;
+    WORD *indices;
+    if (p->primitives > 0xffff) return FALSE;
+    input = p->kind == List ? 3 * p->primitives : p->primitives + 2;
+    if (input > 0xffff) return FALSE;
+    size = input * (words * sizeof(ULONG) + (indexed ? sizeof(WORD) : 0));
+    if (size > TlScratchLimit) return FALSE;
+    if (size > c->tlScratchBytes) {
+        ULONG room = (size + 4095) & ~4095UL;
+        ULONG *mem = EngAllocMem(0, room, 'vTbR');
+        if (!mem) return FALSE;
+        if (c->tlScratch) EngFreeMem(c->tlScratch);
+        c->tlScratch = mem;
+        c->tlScratchBytes = room;
+    }
+    indices = (WORD *)(c->tlScratch + input * words);
+    if (++tlDraw == 0) { RtlZeroMemory(tlCache, sizeof(tlCache)); ++tlDraw; }
+    for (i = 0; i < input; ++i) {
+        ULONG key = p->indices ? p->indices[i] : p->indices32 ? p->indices32[i] : i;
+        ULONG slot = key % TlCacheSlots, *out;
+        const BYTE *v;
+        if (indexed) {
+            if (tlCache[slot].draw == tlDraw && tlCache[slot].source == key) {
+                indices[i] = (WORD)tlCache[slot].slot;
+                continue;
+            }
+            tlCache[slot].draw = tlDraw;
+            tlCache[slot].source = key;
+            tlCache[slot].slot = n;
+            indices[i] = (WORD)n;
+        }
+        v = base + key * p->streamStride;
+        out = c->tlScratch + n++ * words;
+        RtlCopyMemory(out, v, 16);
+        if (bad_position((const RB2K_D3D7_VERTEX *)out)) return FALSE;
+        out[4] = src->diffuse ? *(const ULONG *)(v + src->diffuse) : 0xffffffff;
+        out[5] = src->specular ? *(const ULONG *)(v + src->specular) : 0;
+        if (src->fog) out[5] = fog_alpha(out[5], *(const ULONG *)(v + src->fog));
+        for (k = 0; k < sets; ++k) {
+            ULONG *tc = out + 6 + k * 4, used = src->coordSizes[k], j;
+            for (j = 0; j < used; ++j) tc[j] = *(const ULONG *)(v + src->coordOffsets[k] + j * 4);
+            for (; j < 4; ++j)
+                tc[j] = (src->fixed && (c->stages[k].transform & 255) ? j == used : j == 3) ? 0x3f800000 : 0;
+        }
+    }
+    /* If every lookup missed, the vertices already follow the original topology. */
+    indexed = n != input;
+    program = tl_program(c, sets);
+    size = n * words * sizeof(ULONG);
+    if (!program || !arena_room(c, RB2K_D8_BUFFER_VERTEX, size + 3) ||
+        (indexed && !arena_room(c, RB2K_D8_BUFFER_INDEX, input * sizeof(WORD) + 1))) return FALSE;
+    vertexAt = arena_copy(c, draw->target, RB2K_D8_BUFFER_VERTEX, (const BYTE *)c->tlScratch, size, 4);
+    if (indexed) indexAt = arena_copy(c, draw->target, RB2K_D8_BUFFER_INDEX, (const BYTE *)indices, input * sizeof(WORD), 2);
+    if (vertexAt == ~0UL || indexAt == ~0UL) { *hr = DDERR_GENERIC; return TRUE; }
+    RtlZeroMemory(&bd, sizeof(bd));
+    bd.mode = p->kind == Strip ? RbTriangleStrip : p->kind == Fan ? RbTriangleFan : RbTriangleList;
+    bd.count = input;
+    bd.streams = 1;
+    bd.stream[0].buffer = c->arenas[RB2K_D8_BUFFER_VERTEX].host;
+    bd.stream[0].stride = words * sizeof(ULONG);
+    bd.stream[0].offset = vertexAt;
+    if (indexed) {
+        bd.indexBuffer = c->arenas[RB2K_D8_BUFFER_INDEX].host;
+        bd.indexOffset = indexAt;
+        bd.indexSize = sizeof(WORD);
+        bd.maxIndex = n - 1;
+    }
+    draw->transform = 3;
+    draw->vertexProgram = program;
+    draw->viewport[2] = target->width;
+    draw->viewport[3] = target->height;
+    draw->viewport[5] = 0x3f800000;
+    draw->count = input;
+    RtlCopyMemory(draw->vertices, &bd, sizeof(bd));
+    ++c->display->d7draw.hostDraws;
+    ++c->display->d7draw.psDraws;
+#if RB2K_DEVCHECKS
+    ++batchStats.gpuDraws;
+    batchStats.inputVertices += input;
+    batchStats.packedVertices += n;
+#endif
+    *hr = queue_record(c, draw, FIELD_OFFSET(RB2K_D3D8_DRAW, vertices) + sizeof(bd), RB2K_D8_RECORD, p->primitives);
+    return TRUE;
 }
 
 /* bytes from byte from of a rewritten buffer into the context's stream arena, at a multiple of
@@ -3926,29 +4351,39 @@ static ULONG stream_put(D7_CONTEXT *c, ULONG target, ULONG kind, D8_BUFFER *b, U
 static BOOL index_range(D7_CONTEXT *c, D8_BUFFER *b, ULONG at, ULONG count, ULONG width, BOOL fresh, BOOL keep,
                         ULONG *low, ULONG *high)
 {
-    ULONG lo = 0xffffffff, hi = 0, i;
+    WRITTEN_INDEX_RANGE *range = NULL;
+    ULONG lo, hi;
     if (keep && !fresh && b->scanCount == count && b->scanAt == at && b->scanWidth == width) {
         *low = b->scanLow;
         *high = b->scanHigh;
         ++c->display->d7draw.hostScanHits;
         return TRUE;
     }
+    if (keep && b->checkedWrite) {
+        ULONG hash = (at >> 1) * 2654435761UL ^ count * 2246822519UL ^ b->checkedWrite * 3266489917UL;
+        range = &writtenRanges[hash >> (32 - IndexRangeBits)];
+        if (!fresh && range->write == b->checkedWrite && range->at == at && range->count == count && range->width == width) {
+            *low = range->low;
+            *high = range->high;
+            ++c->display->d7draw.hostScanHits;
+            return TRUE;
+        }
+    }
     b->scanCount = 0;
     __try {
         const BYTE *from = (const BYTE *)b->global->fpVidMem + at;
         EngProbeForRead((PVOID)from, count * width, 1);
-        if (width == 2) {
-            const WORD *x = (const WORD *)from;
-            for (i = 0; i < count; ++i) { if (x[i] < lo) lo = x[i]; if (x[i] > hi) hi = x[i]; }
-        } else {
-            const ULONG *x = (const ULONG *)from;
-            for (i = 0; i < count; ++i) { if (x[i] < lo) lo = x[i]; if (x[i] > hi) hi = x[i]; }
-        }
+        packed_bounds(width == 2 ? (const WORD *)from : NULL, (const ULONG *)from, count, &lo, &hi);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return FALSE;
     }
     ++c->display->d7draw.hostScans;
     if (keep) { b->scanAt = at; b->scanCount = count; b->scanWidth = width; b->scanLow = lo; b->scanHigh = hi; }
+    if (range) {
+        range->write = b->checkedWrite;
+        range->at = at; range->count = count; range->width = width;
+        range->low = lo; range->high = hi;
+    }
     *low = lo;
     *high = hi;
     return TRUE;
@@ -4367,12 +4802,7 @@ static HRESULT stream_draw(D7_CONTEXT *c, LPD3DNTHAL_DRAWPRIMITIVES2DATA a, ULON
         BYTE *vertices;
         HRESULT hr;
         if (indexed) {      /* the vertices the indices name, and the indices counted from the first of them */
-            lo = 0xffffffff; hi = 0;
-            for (k = 0; k < indices; ++k) {
-                ULONG v = width == 4 ? ((const ULONG *)indexScratch)[k] : ((const WORD *)indexScratch)[k];
-                if (v < lo) lo = v;
-                if (v > hi) hi = v;
-            }
+            packed_bounds(prims.indices, prims.indices32, indices, &lo, &hi);
             for (k = 0; k < indices; ++k)
                 if (width == 4) ((ULONG *)indexScratch)[k] -= lo;
                 else ((WORD *)indexScratch)[k] = (WORD)(((WORD *)indexScratch)[k] - lo);
@@ -5498,7 +5928,12 @@ static HRESULT commands(D7_CONTEXT *c, LPD3DNTHAL_DRAWPRIMITIVES2DATA a, ULONG s
                         h->bCommand == RbDp2AddDirtyRect ? sizeof(RB_DP2_DIRTY_RECT) : sizeof(RB_DP2_DIRTY_BOX));
             if (used > remaining) return DDERR_INVALIDPARAMS;
             trace8(c, a, h->bCommand, n, p, remaining);
-            if (h->bCommand == RbDp2VolumeBlt) {
+            if (h->bCommand == RbDp2BufferBlt) {
+                const RB_DP2_BUFFER_BLT *b = (const RB_DP2_BUFFER_BLT *)p;
+                ULONG k;
+                for (k = 0; k < n; ++k)
+                    if (FAILED(buffer_blt(c, b + k))) return DDERR_INVALIDPARAMS;
+            } else if (h->bCommand == RbDp2VolumeBlt) {
                 const RB_DP2_VOLUME_BLT *b = (const RB_DP2_VOLUME_BLT *)p;
                 ULONG k;
                 for (k = 0; k < n; ++k) volume_blt(c, b + k);
@@ -5710,7 +6145,7 @@ static DWORD APIENTRY dp2(LPD3DNTHAL_DRAWPRIMITIVES2DATA a)
         if (!c->inScene) ++textureEpoch;
         if ((!c->inScene || FAILED(a->ddrval)) && FAILED(finish_scene(c)) && SUCCEEDED(a->ddrval))
             a->ddrval = DDERR_SURFACELOST;
-        if (flush_draws() && SUCCEEDED(a->ddrval)) a->ddrval = DDERR_GENERIC;
+        if (flush_draws(RbBatchReturn) && SUCCEEDED(a->ddrval)) a->ddrval = DDERR_GENERIC;
         /* A DirectX 9 runtime reads dwErrorOffset after success as the size of the driver's
          * responses, which this driver does not write. */
         if (SUCCEEDED(a->ddrval) && c->dx9Ddi) a->dwErrorOffset = 0;
@@ -5809,10 +6244,19 @@ static const D3DNTHAL_CALLBACKS cb = {
     .ContextDestroy = destroy_context
 };
 
-void rb_d7_caps(DD_HALINFO *info, BOOL depth)
+void rb_d7_caps(DD_HALINFO *info, BOOL depth, BOOL hostBuffers)
 {
     static D3DNTHAL_GLOBALDRIVERDATA withDepth;
+    static DD_D3DBUFCALLBACKS bufferCallbacks = {
+        .dwSize = sizeof(DD_D3DBUFCALLBACKS), .CanCreateD3DBuffer = can_create_buffer,
+        .CreateD3DBuffer = create_buffer, .DestroyD3DBuffer = destroy_buffer,
+        .LockD3DBuffer = lock_buffer, .UnlockD3DBuffer = unlock_buffer
+    };
     if (!registry) return;
+    if (hostBuffers && bufferWrites) {
+        info->lpD3DBufCallbacks = &bufferCallbacks;
+        info->ddCaps.ddsCaps.dwCaps |= DDSCAPS_EXECUTEBUFFER;
+    }
     info->ddCaps.dwCaps |= DDCAPS_3D;
     info->lpD3DGlobalDriverData = (PVOID)&global;
     if (depth) {
@@ -5903,6 +6347,8 @@ static void d8_caps(const DISPLAY *d, RB_D3DCAPS8 *c, const D3DNTHAL_D3DEXTENDED
     /* Not texturing from system memory: only video-memory textures are registered
      * and uploaded, so the runtime is to keep a video-memory copy of each. */
     c->devCaps = hw->dwDevCaps & ~(D3DDEVCAPS_FLOATTLVERTEX | D3DDEVCAPS_TEXTURESYSTEMMEMORY);
+    if (d->hostBuffers && bufferWrites)
+        c->devCaps |= 0x02000000UL | 0x04000000UL;   /* D3DDEVCAPS_HWVERTEXBUFFER, HWINDEXBUFFER */
     c->primitiveMiscCaps = tri->dwMiscCaps | 0x80;   /* D3DPMISCCAPS_COLORWRITEENABLE */
     c->rasterCaps = tri->dwRasterCaps & ~D3DPRASTERCAPS_SUBPIXEL;
     c->srcBlendCaps = tri->dwSrcBlendCaps;
@@ -6275,6 +6721,20 @@ ULONG rb_d7_skips(DISPLAY *d, ULONG bytes, PVOID out)
 
 ULONG rb_d7_drawstats(DISPLAY *d, ULONG bytes, PVOID out)
 {
+#if RB2K_DEVCHECKS
+    if (registry && (bytes == sizeof(batchStats) || bytes == FIELD_OFFSET(RB2K_D7_BATCHSTATS, gpuDraws))) {
+        EngAcquireSemaphore(registry);
+        RtlCopyMemory(out, &batchStats, bytes);
+        EngReleaseSemaphore(registry);
+        return 1;
+    }
+#endif
+    if (registry && bytes == sizeof(writeStats)) {
+        EngAcquireSemaphore(registry);
+        RtlCopyMemory(out, &writeStats, bytes);
+        EngReleaseSemaphore(registry);
+        return 1;
+    }
     if (!registry || !d->ddLock || bytes != sizeof(RB2K_D7_DRAWSTATS)) return 0;
     EngAcquireSemaphore(registry);
     EngAcquireSemaphore(d->ddLock);

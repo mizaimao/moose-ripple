@@ -46,6 +46,7 @@
 #define RB2K_POINT_SIZE_MAX 0x42800000UL    /* 64.0 */
 #define RB2K_DD_D3D9_DDI 256        /* the Direct3D 9 driver interface (with vertex shaders) */
 #define RB2K_DD_HOST_BUFFERS 512    /* vertex and index buffers kept on the host (with vertex shaders) */
+#define RB2K_DD_LARGE_DRAW_QUEUE 1024   /* accepts a 256 KiB payload in D3D7_DRAWS */
 #define RB2K_DD_IOCTL(n) CTL_CODE(FILE_DEVICE_VIDEO,n,METHOD_BUFFERED,FILE_ANY_ACCESS)
 #define IOCTL_RB2K_DD_QUERY   RB2K_DD_IOCTL(0x901)
 #define IOCTL_RB2K_DD_CREATE  RB2K_DD_IOCTL(0x902)
@@ -76,6 +77,7 @@
  * count and an RB2K_D3D7_DRAW holding that many bytes (header and vertices). */
 #define IOCTL_RB2K_D3D7_DRAWS RB2K_DD_IOCTL(0x91e)
 #define RB2K_D7_DRAWS_BYTES (64UL * 1024)
+#define RB2K_D7_LARGE_DRAWS_BYTES (256UL * 1024)
 /* Direct3D 8 pixel shaders. PROGRAM takes an RB2K_D3D8_PROGRAM and returns
  * the program id; PROGRAM_FREE takes the id. A shader draw goes into the
  * same queue as an RB2K_D3D8_DRAW whose byte count has RB2K_D8_RECORD set. */

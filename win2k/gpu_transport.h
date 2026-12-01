@@ -34,6 +34,8 @@ typedef struct {
      * (its slot plus one; 0 after a fixed-function fragment shader). */
     ULONG programMade[RB2K_D8_PROGRAMS];
     ULONG boundProgram;
+    ULONG psConstantProgram, psConstantCount, psFog, psFogColor, psFogStart, psFogEnd, psFogDensity;
+    ULONG psConstants[32][4];
     /* Draws from host buffers: a vertex program's elements are an object of their own at
      * ElementsBase plus its slot (elementsMade, a bit a slot); boundElements is the slot plus
      * one of the object bound, 0 for the empty one of the draws that carry their vertices. */
@@ -163,6 +165,7 @@ typedef struct {
     ULONG d7Next;
     BOOLEAN d7WaitCurrent;
     RB2K_D7_PROFILE d7Profile;
+    RB2K_PS_CONSTANT_STATS psConstantStats;
     RB2K_D7_TIME *d7Measure; /* set only during a serialized native operation */
     BOOLEAN glEnabled;
     ULONG presents, presentReadbacks, presentBytes;
