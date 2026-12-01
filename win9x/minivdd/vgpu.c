@@ -334,6 +334,8 @@ struct buffer {
     u32 width, height, scanout;
 };
 static u32 ctx_owner[MAX_CONTEXTS] = { 0 };
+static u32 fence_done[MAX_CONTEXTS];            /* newest renderer fence the host answered, by context */
+static u32 last_fence;                          /* the one render_fence made last */
 static u32 win_attached[MAX_CONTEXTS];       /* the desktop image a context may copy into (RVD_PRESENT_WINDOW) */
 static struct buffer *buffers = 0;
 static u32 *page_table = 0;                     /* scratch: one entry per page of a new buffer */
@@ -487,6 +489,10 @@ static void drain_control(void)
                         dbg("rvd: queued render fence failed, switching to waited fences\r\n");
                     async_failed = 1;
                 }
+                /* Answered, well or badly: nobody may wait for it any longer. */
+                if (s->cmd.hdr.type == GPU_CMD_SUBMIT_3D && s->cmd.hdr.ctx_id < MAX_CONTEXTS &&
+                    (long)(s->cmd.hdr.fence_lo - fence_done[s->cmd.hdr.ctx_id]) > 0)
+                    fence_done[s->cmd.hdr.ctx_id] = s->cmd.hdr.fence_lo;
                 fences_busy &= ~(1UL << slot);
             }
         }
@@ -1085,13 +1091,19 @@ static int render_fence(u32 ctx)
     if (s) {
         s->cmd.hdr.type = GPU_CMD_SUBMIT_3D;
         s->cmd.hdr.ctx_id = ctx;
+        last_fence = s->cmd.hdr.fence_lo;
         send_fence(s, sizeof(s->cmd.submit));
         return 1;
     }
     /* Back-pressure: the normal pair always fits, even with all async descriptors in use. */
     submit = (struct gpu_submit *)request(GPU_CMD_SUBMIT_3D, ctx, sizeof(*submit));
     fence_request(&submit->hdr);
-    return simple(sizeof(*submit));
+    last_fence = submit->hdr.fence_lo;
+    if (!simple(sizeof(*submit)))
+        return 0;
+    if (ctx < MAX_CONTEXTS)
+        fence_done[ctx] = last_fence;
+    return 1;
 }
 
 static int set_scanout(u32 id, u32 w, u32 h)
@@ -2606,6 +2618,7 @@ static u32 dispatch(struct dioc *p)
             return failure();
         }
         ctx_owner[i] = p->process;
+        fence_done[i] = next_fence;             /* nothing of the number's last user is waited for */
         dbg("rvd: context "); dbg_hex(i); dbg(" for process "); dbg_hex(p->process); dbg("\r\n");
         *(u32 *)p->out = i;
         n = 4;
@@ -2640,11 +2653,38 @@ static u32 dispatch(struct dioc *p)
         r = (struct gpu_submit *)request(GPU_CMD_SUBMIT_3D, s->context, sizeof(*r));
         r->size = s->bytes;
         copy(r + 1, s + 1, s->bytes);
-        /* Mesa can recycle the vertex and index buffers as soon as RVD_SUBMIT returns.
-           Wait for the renderer to finish reading them before allowing another upload. */
-        fence_request(&r->hdr);
-        if (!fence_ok(command(sizeof(*r) + s->bytes, sizeof(r->hdr)), r->hdr.fence_lo))
+        /* The host writes a buffer's new contents without waiting for the draws it still has
+           to do from it (virglrenderer maps it unsynchronized), so a buffer these commands
+           name must not be written again before the GPU is through with them: 3DMark03's
+           second CPU test drew triangles from recycled buffers. A renderer fence is queued
+           behind every submission and its number handed back; the caller keeps the named
+           buffers as busy until RVD_FENCE says the fence has come back. Waiting for it here
+           instead cost a host that looks at its fences only about every 10 ms (QEMU 9.2 with
+           virglrenderer 0.10) four fifths of its speed. */
+        if (!simple(sizeof(*r) + s->bytes) || !render_fence(s->context))
             return failure();
+        if (p->out && p->out_len >= sizeof(u32)) {
+            *(u32 *)p->out = last_fence;
+            n = sizeof(u32);
+        }
+        break;
+    }
+    case RVD_FENCE: {
+        const struct rvd_fence_query *q = (const struct rvd_fence_query *)p->in;
+        u32 start, spins = 0;
+        if (p->in_len < sizeof(*q) || p->out_len < sizeof(u32) || !valid_context(q->context))
+            return ERROR_INVALID_PARAMETER;
+        drain_control();
+        if (q->wait) {
+            start = vmm_time_ms();
+            while ((long)(fence_done[q->context] - q->fence) < 0 && !stalled) {
+                drain_control();
+                if ((++spins & 0xFFF) == 0 && vmm_time_ms() - start > timeout_ms)
+                    break;
+            }
+        }
+        *(u32 *)p->out = (long)(fence_done[q->context] - q->fence) >= 0;
+        n = sizeof(u32);
         break;
     }
     case RVD_TRANSFER: {
