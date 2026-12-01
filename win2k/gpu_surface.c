@@ -45,7 +45,8 @@ static VP_STATUS query(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
                                  (gpu->d3d8 ? RB2K_DD_D3D8 : 0) | (gpu->d3d8 && gpu->vertexShaders ? RB2K_DD_VERTEX_SHADERS : 0) |
                                  (gpu->d3d8 && gpu->vertexShaders && gpu->d3d9Ddi ? RB2K_DD_D3D9_DDI : 0) |
                                  (gpu->d3d8 && gpu->vertexShaders && gpu->hostBuffers ? RB2K_DD_HOST_BUFFERS : 0) |
-                                 RB2K_DD_Z24S8 | RB2K_DD_LARGE_DRAW_QUEUE;
+                                 RB2K_DD_Z24S8 | RB2K_DD_LARGE_DRAW_QUEUE |
+                                 (gpu->drawsByCopy ? 0 : RB2K_DD_DRAWS_AT);
     }
     packet->StatusBlock->Information = sizeof(*caps);
     return NO_ERROR;
@@ -704,6 +705,20 @@ static VP_STATUS image_request(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
     RB2K_IMAGE *image;
     RB2K_GPU_RESULT result;
     BOOLEAN success;
+    VIDEO_REQUEST_PACKET at;
+    if (packet->IoControlCode == IOCTL_RB2K_D3D7_DRAWS_AT) {
+        /* The draws request with its payload in the display driver's own queue: from here on it
+         * is that request. The address must be a kernel one; the display driver is the only
+         * caller and waits for this to return. */
+        const RB2K_D7_DRAWS_AT *where = packet->InputBuffer;
+        if (packet->InputBufferLength != sizeof(*where) || packet->OutputBufferLength ||
+            (ULONG_PTR)where->queue < 0x80000000UL || where->bytes < sizeof(id)) return ERROR_INVALID_PARAMETER;
+        at = *packet;
+        at.IoControlCode = IOCTL_RB2K_D3D7_DRAWS;
+        at.InputBuffer = (PVOID)where->queue;
+        at.InputBufferLength = where->bytes;
+        packet = &at;
+    }
     if (packet->InputBufferLength < sizeof(id)) return ERROR_INVALID_PARAMETER;
     id = *(PULONG)packet->InputBuffer;
     image = find_image(gpu, id);
@@ -1166,7 +1181,8 @@ VP_STATUS rb_gpu_surface_io(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
         case IOCTL_RB2K_D3D7_CLEAR:
         case IOCTL_RB2K_D3D7_ZCLEAR: op = RB2K_D7_CLEAR; break;
         case IOCTL_RB2K_D3D7_DRAW:
-        case IOCTL_RB2K_D3D7_DRAWS: op = RB2K_D7_DRAW; break;
+        case IOCTL_RB2K_D3D7_DRAWS:
+        case IOCTL_RB2K_D3D7_DRAWS_AT: op = RB2K_D7_DRAW; break;
         case IOCTL_RB2K_DD_READ: op = RB2K_D7_READ; break;
         case IOCTL_RB2K_DD_PRESENT: op = RB2K_D7_PRESENT; break;
         case IOCTL_RB2K_DD_WRITE:

@@ -47,6 +47,7 @@
 #define RB2K_DD_D3D9_DDI 256        /* the Direct3D 9 driver interface (with vertex shaders) */
 #define RB2K_DD_HOST_BUFFERS 512    /* vertex and index buffers kept on the host (with vertex shaders) */
 #define RB2K_DD_LARGE_DRAW_QUEUE 1024   /* accepts a 256 KiB payload in D3D7_DRAWS */
+#define RB2K_DD_DRAWS_AT 2048           /* accepts IOCTL_RB2K_D3D7_DRAWS_AT */
 #define RB2K_DD_IOCTL(n) CTL_CODE(FILE_DEVICE_VIDEO,n,METHOD_BUFFERED,FILE_ANY_ACCESS)
 #define IOCTL_RB2K_DD_QUERY   RB2K_DD_IOCTL(0x901)
 #define IOCTL_RB2K_DD_CREATE  RB2K_DD_IOCTL(0x902)
@@ -76,6 +77,11 @@
 /* Several draws to one target: the target id, then records of a ULONG byte
  * count and an RB2K_D3D7_DRAW holding that many bytes (header and vertices). */
 #define IOCTL_RB2K_D3D7_DRAWS RB2K_DD_IOCTL(0x91e)
+/* The same request with the payload left where it is: the input names the display driver's
+ * queue. A buffered request copies its input once more, 20 MB a frame in 3DMark03's CPU Test 2.
+ * The miniport reads the queue in the calling thread, at PASSIVE_LEVEL, before it returns. */
+#define IOCTL_RB2K_D3D7_DRAWS_AT RB2K_DD_IOCTL(0x93f)
+typedef struct { const void *queue; ULONG bytes; } RB2K_D7_DRAWS_AT;
 #define RB2K_D7_DRAWS_BYTES (64UL * 1024)
 #define RB2K_D7_LARGE_DRAWS_BYTES (256UL * 1024)
 /* Direct3D 8 pixel shaders. PROGRAM takes an RB2K_D3D8_PROGRAM and returns
