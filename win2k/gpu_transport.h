@@ -127,6 +127,7 @@ typedef struct {
 /* A scene packet: 256 KB, as large as Mesa's own virgl command buffers. Each
  * submit costs a fence, a host batch and a round trip; with draws carrying their
  * vertices as constants, 64 KB held only about ten draws. */
+#define RB2K_D7_EARLY_WORDS 2048     /* 8 KB: the measured setting (3DMark03 on the rig, 1 Dec 2026) */
 #define RB2K_D7_FRAME_WORDS ((256UL * 1024 - 128) / sizeof(ULONG))
 
 typedef struct {
@@ -177,7 +178,7 @@ typedef struct {
         ULONG scratch[1280];
     } d8Tail;
     BOOLEAN d8RepeatStates;
-    ULONG d7EarlyWords;      /* RippleD3D7EarlyWords: send an open frame's words ahead from this many on; 0 never */
+    ULONG d7EarlyWords;      /* send an open frame's words ahead from this many on; 0 never */
     RB2K_D7_TIME *d7Measure; /* set only during a serialized native operation */
     BOOLEAN glEnabled;
     ULONG presents, presentReadbacks, presentBytes;

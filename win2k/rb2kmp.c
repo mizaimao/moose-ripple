@@ -153,6 +153,9 @@ static VP_STATUS find_adapter(PVOID ext, PVOID context, PWSTR args,
     a->gpu.vertexShaders = TRUE;
     a->gpu.d3d9Ddi = TRUE;
     a->gpu.hostBuffers = TRUE;   /* and vertex and index buffers kept on the host */
+    /* A frame's draws go to an idle host ahead of the frame's end from this many command words
+     * on (rb_gpu_frame_reserve); RippleD3D7EarlyWords = 0 keeps them for the end. */
+    a->gpu.d7EarlyWords = RB2K_D7_EARLY_WORDS;
     VideoPortGetRegistryParameters(a, L"RippleDirectDrawGpuSurfaces", FALSE, registry_flag, &a->gpu.plainSurfaces);
     VideoPortGetRegistryParameters(a, L"RippleGpuDesktop", FALSE, registry_flag, &a->gpu.glEnabled);
     VideoPortGetRegistryParameters(a, L"RippleHardwareCursor", FALSE, registry_flag, &a->gpu.cursorEnabled);

@@ -202,10 +202,20 @@ ULONG *rb_gpu_frame_reserve(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image
     if (gpu->d7Frame.target != image && !rb_gpu_frame_flush(gpu, r)) return NULL;
     if (count > capacity-gpu->d7Frame.count && !submit_frame(gpu, r, FALSE)) return NULL;
     /* Send what the frame has so far, so that the host runs it while the guest builds the
-     * rest. The words asked for here stay behind for the frame's last, fenced packet. */
+     * rest, but only to a host that has taken every earlier packet: a notification to a busy
+     * QEMU stands still until it is done, and a frame cut into many small packets pays that
+     * each time (CPU Test 2 fell from 33 to 21 fps without this condition). The words asked
+     * for here stay behind for the frame's last, fenced packet. */
     if (gpu->d7EarlyWords && gpu->d7Frame.count >= gpu->d7EarlyWords) {
-        if (!submit_frame(gpu, r, FALSE)) return NULL;
-        ++gpu->queueWait.earlySubmits;
+        if (gpu->d7Flight.pending) {
+            r->stage = RB2K_STAGE_TRANSFER;
+            r->status = rb_gpu_poll_scenes(gpu);
+            if (r->status) return NULL;
+        }
+        if (!gpu->d7Flight.pending) {
+            if (!submit_frame(gpu, r, FALSE)) return NULL;
+            ++gpu->queueWait.earlySubmits;
+        }
     }
     words = gpu->d7Frame.words + gpu->d7Frame.count;
     gpu->d7Frame.count += count;
