@@ -360,7 +360,14 @@ static ULONG flush_draws(ULONG reason)
     (void)reason;
 #endif
     start = cycles();
-    error = EngDeviceIoControl(d->miniport, IOCTL_RB2K_D3D7_DRAWS, drawQueue, drawQueueBytes, NULL, 0, &written);
+    if (d->drawsAt) {
+        /* The queue stays where it is: the miniport reads it before this returns. */
+        RB2K_D7_DRAWS_AT at;
+        at.queue = drawQueue;
+        at.bytes = drawQueueBytes;
+        error = EngDeviceIoControl(d->miniport, IOCTL_RB2K_D3D7_DRAWS_AT, &at, sizeof(at), NULL, 0, &written);
+    } else
+        error = EngDeviceIoControl(d->miniport, IOCTL_RB2K_D3D7_DRAWS, drawQueue, drawQueueBytes, NULL, 0, &written);
     end = cycles();
     d->d7draw.drawTicks += end - start;
     ++d->d7draw.drawRequests;

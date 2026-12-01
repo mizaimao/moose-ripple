@@ -166,6 +166,7 @@ static VP_STATUS find_adapter(PVOID ext, PVOID context, PWSTR args,
     VideoPortGetRegistryParameters(a, L"RippleD3D7WaitCurrent", FALSE, registry_flag, &a->gpu.d7WaitCurrent);
     VideoPortGetRegistryParameters(a, L"RippleD3D7EarlyWords", FALSE, registry_number, &a->gpu.d7EarlyWords);
     VideoPortGetRegistryParameters(a, L"RippleStallWait", FALSE, registry_flag, &a->gpu.stallWait);
+    VideoPortGetRegistryParameters(a, L"RippleDrawsByCopy", FALSE, registry_flag, &a->gpu.drawsByCopy);
     VideoPortGetRegistryParameters(a, L"RippleD3D8", FALSE, registry_flag, &a->gpu.d3d8);
     VideoPortGetRegistryParameters(a, L"RippleHostDxt", FALSE, registry_flag, &a->gpu.hostDxt);
     VideoPortGetRegistryParameters(a, L"RippleVertexShaders", FALSE, registry_flag, &a->gpu.vertexShaders);
@@ -718,6 +719,7 @@ static BOOLEAN start_io(PVOID ext, PVIDEO_REQUEST_PACKET r)
     case IOCTL_RB2K_D3D7_CLEAR:
     case IOCTL_RB2K_D3D7_DRAW:
     case IOCTL_RB2K_D3D7_DRAWS:
+    case IOCTL_RB2K_D3D7_DRAWS_AT:
     case IOCTL_RB2K_D3D7_TEXTURE:
     case IOCTL_RB2K_D3D7_ZCLEAR:
     case IOCTL_RB2K_D3D7_TEXTURE_FREE:
