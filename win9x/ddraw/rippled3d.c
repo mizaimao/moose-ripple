@@ -630,7 +630,54 @@ static DWORD next_session(void)
    does), and kernel32's own lock, which the environment functions take, is held by threads in
    DllMain that may in turn wait for the 16-bit lock: the system would stop. */
 #define MAX_KNOWN 32
-static struct { DWORD pid, session; } known[MAX_KNOWN];
+#define NO_TLS 0xFFFFFFFFUL
+static struct { DWORD pid, session, tls; } known[MAX_KNOWN];
+
+/* A program that uses DirectDraw never loads this DLL itself (DirectDraw's helper process
+   does), so DllMain does not see it and me() found its session in its environment at every
+   call into the driver: GetEnvironmentVariable walks the whole environment under kernel32's
+   lock, and in 3DMark03's first game test that was a seventh of the processor's time. Such a
+   process is entered in the table too, at its first call. Nothing tells the driver when it
+   ends, and a later process can have the same id, so its entry carries a proof that the
+   caller is the process that made it: a thread-local slot of that process holding a value
+   made from the session. A process that only has the id finds nothing in that slot (and a
+   new thread of the right process finds nothing either): both go the slow way once.
+   TlsGetValue takes no lock. */
+#define TLS_PROOF(session) ((LPVOID)((session) ^ 0xB00B5E55UL))
+
+/* A free place in the table. The table is in the DLL's shared data and processes come here
+   without a common lock: a place is taken by one locked instruction (its pid from 0 to a value
+   no process has), then filled, the pid last, so that a reader never finds its pid next to
+   another process's session. */
+static void known_add(DWORD pid, DWORD session, DWORD tls)
+{
+    int i, pass;
+
+    for (pass = 0; pass < 2; pass++) {
+        for (i = 0; i < MAX_KNOWN; i++) {
+            DWORD *slot = &known[i].pid, was;
+            __asm {
+                mov     ecx, slot
+                xor     eax, eax
+                mov     edx, 0FFFFFFFFh
+                lock cmpxchg [ecx], edx
+                mov     was, eax
+            }
+            if (!was) {
+                known[i].session = session;
+                known[i].tls = tls;
+                known[i].pid = pid;
+                return;
+            }
+        }
+        /* Full: the places of processes that have ended (nothing told us) become free. */
+        for (i = 0; i < MAX_KNOWN; i++) {
+            DWORD p = known[i].pid;
+            if (p && p != 0xFFFFFFFFUL && known[i].tls != NO_TLS && !process_alive(p))
+                known[i].pid = 0;
+        }
+    }
+}
 
 /* DllMain, process attach (begin) or detach (end). A new process may have the id of one that
    has just ended: what that one left goes. But a process that DirectDraw's calls brought here
@@ -644,27 +691,21 @@ void d3d_process(int begin)
     static const char name[] = "RIPPLE_D3D_SESSION";
     DWORD pid = GetCurrentProcessId(), session = 0;
     char buf[24];
-    int i, free = -1;
+    int i;
 
     if (begin && GetEnvironmentVariable(name, buf, sizeof buf) == 17 && buf[8] == ':' &&
         hex8(buf) == pid)
         session = hex8(buf + 9);
-    for (i = 0; i < MAX_KNOWN; i++) {
+    for (i = 0; i < MAX_KNOWN; i++)
         if (known[i].pid == pid)
             known[i].pid = 0;
-        if (!known[i].pid && free < 0)
-            free = i;
-    }
     if (!begin)
         return;
     if (!session) {
         owner_forget(pid);
         session = next_session();
     }
-    if (free >= 0) {
-        known[free].session = session;
-        known[free].pid = pid;
-    }
+    known_add(pid, session, NO_TLS);            /* gone again at the detach: no proof needed */
 }
 
 /* The current process. */
@@ -673,26 +714,47 @@ static OWNER me(void)
     static const char name[] = "RIPPLE_D3D_SESSION";
     char buf[24];
     OWNER o;
-    int i;
+    DWORD tls;
+    int i, entry = -1;
 
     o.pid = GetCurrentProcessId();
     for (i = 0; i < MAX_KNOWN; i++)
         if (known[i].pid == o.pid) {
-            o.session = known[i].session;
-            return o;
+            DWORD session = known[i].session, slot = known[i].tls;
+            if (slot == NO_TLS || TlsGetValue(slot) == TLS_PROOF(session)) {
+                o.session = session;
+                return o;
+            }
+            entry = i;                          /* this id's entry, but not proven ours */
+            break;
         }
-    /* A process DllMain didn't see (or the table was full): its number in its environment. */
+    /* A process DllMain didn't see, at its first call (or one of its threads at its first, or
+       the table was full): its number in its environment. */
     if (GetEnvironmentVariable(name, buf, sizeof buf) == 17 && buf[8] == ':' &&
         hex8(buf) == o.pid) {
         o.session = hex8(buf + 9);
+        if (entry >= 0 && known[entry].session == o.session && known[entry].tls != NO_TLS) {
+            TlsSetValue(known[entry].tls, TLS_PROOF(o.session));    /* another thread of ours */
+        } else {
+            if (entry >= 0)
+                known[entry].pid = 0;           /* an ended process's, with our id */
+            tls = TlsAlloc();
+            if (tls != NO_TLS && TlsSetValue(tls, TLS_PROOF(o.session)))
+                known_add(o.pid, o.session, tls);
+        }
         return o;
     }
+    if (entry >= 0)
+        known[entry].pid = 0;                   /* an ended process's, with our id */
     /* First use in this process (a child process inherits its parent's variable, with the
        parent's id): a new number. Records left under this id belong to an ended process. */
     o.session = next_session();
     wsprintf(buf, "%08lx:%08lx", o.pid, o.session);
     SetEnvironmentVariable(name, buf);
     owner_forget(o.pid);
+    tls = TlsAlloc();
+    if (tls != NO_TLS && TlsSetValue(tls, TLS_PROOF(o.session)))
+        known_add(o.pid, o.session, tls);
     return o;
 }
 
