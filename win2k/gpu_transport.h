@@ -127,7 +127,7 @@ typedef struct {
 /* A scene packet: 256 KB, as large as Mesa's own virgl command buffers. Each
  * submit costs a fence, a host batch and a round trip; with draws carrying their
  * vertices as constants, 64 KB held only about ten draws. */
-#define RB2K_PRESENT_INTERVAL_MS 17   /* a 60 Hz screen's frame: what the Windows 98 driver uses */
+#define RB2K_PRESENT_INTERVAL_US 16667   /* a 60 Hz screen's frame */
 #define RB2K_D7_EARLY_WORDS 2048     /* 8 KB: the measured setting (3DMark03 on the rig, 1 Dec 2026) */
 #define RB2K_D7_FRAME_WORDS ((256UL * 1024 - 128) / sizeof(ULONG))
 
@@ -169,18 +169,21 @@ typedef struct {
     RB2K_D7_PROFILE d7Profile;
     RB2K_PS_CONSTANT_STATS psConstantStats;
     RB2K_QUEUE_WAIT_STATS queueWait;
-    /* A live flip chain on the VGA primary shows at most one present per presentIntervalMs
-     * (gpu_surface.c): a present inside the interval is held (the newest one replaces an older),
-     * and so is the flip that follows it. The next present past the interval, a lock or fill of
-     * the pages, or the timer (presentDefer) shows what is held. */
-    ULONG presentIntervalMs;         /* RipplePresentIntervalMs; 0 shows every present */
+    /* A live flip chain on the VGA primary puts a frame on the screen once per
+     * presentIntervalUs (gpu_surface.c): of a program's presents the one nearest each due time
+     * is shown, into the page that is off the screen, and the others are held and replaced.
+     * The page Windows was told is visible (logicalPage) and the one the display start
+     * selects (visiblePage) are therefore two things. */
+    ULONG presentIntervalUs;         /* from RipplePresentIntervalMs; 0: every present, as asked */
     PVOID presentDefer;
     BOOLEAN presentArmed, chainLive, presentHeld;
-    ULONG presentHeldPage, heldFlip; /* heldFlip: the held flip's page + 1, 0 none */
-    ULONG presentLastPage;           /* the page of the chain's last present, held or shown */
-    ULONG visiblePage;               /* the page the VGA display start selects */
-    RB2K_DD_PRESENT presentPending;
-    LONGLONG presentShown;           /* when the chain's last present was shown, in counter ticks */
+    BOOLEAN newestValid;             /* presentPending's image still holds that frame */
+    BOOLEAN cpuPage[2];              /* written by the processor or a part present: its flip is real */
+    BOOLEAN frameMarks;              /* RippleFrameMarks: F and U bytes on port 0xEA */
+    ULONG newestPage, presentSerial, pageSerial[2];
+    ULONG visiblePage, logicalPage;
+    RB2K_DD_PRESENT presentPending;  /* the chain's newest whole-page present */
+    LONGLONG presentDue, presentPrev;   /* the next due time; the last present's time (counter ticks) */
     void (*selectPage)(PVOID adapter, ULONG page);
     PVOID adapter;
     BOOLEAN stallWait;       /* RippleStallWait: wait with VideoPortStallExecution as before (gpu_transport.c) */
@@ -401,6 +404,7 @@ BOOLEAN rb_gpu_destroy_image(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG id);
 VP_STATUS rb_gpu_surface_io(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet);
 VP_STATUS rb_gpu_surface_reset(RB2K_GPU *gpu);
 VP_STATUS rb_gpu_present_catch_up(RB2K_GPU *gpu);
+VP_STATUS rb_gpu_present_page(RB2K_GPU *gpu, ULONG page);
 VP_STATUS rb_gpu_rvd_io(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet);
 void rb_gpu_rvd_sweep(RB2K_GPU *gpu);
 #endif

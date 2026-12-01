@@ -288,11 +288,11 @@ static int report(void)
                 if (ExtEscape(dc, RB2K_D3D7_PROFILE_ESCAPE, 0, NULL, sizeof(w), (LPSTR)&w) > 0 && w.frequency > 0)
                     printf("D7WAIT readbacks=%lu attach_us=%I64d transfer_us=%I64d detach_us=%I64d copy_us=%I64d "
                            "kicks=%lu kick_us=%I64d nudges=%lu nudge_us=%I64d polls=%lu flips=%lu flip_us=%I64d "
-                           "early_submits=%lu presents_held=%lu presents_late=%lu\n", w.readbacks, w.attachTicks * 1000000 / w.frequency,
+                           "early_submits=%lu presents_held=%lu presents_late=%lu presents_shown=%lu\n", w.readbacks, w.attachTicks * 1000000 / w.frequency,
                            w.transferTicks * 1000000 / w.frequency, w.detachTicks * 1000000 / w.frequency,
                            w.copyTicks * 1000000 / w.frequency, w.kicks, w.kickTicks * 1000000 / w.frequency,
                            w.nudges, w.nudgeTicks * 1000000 / w.frequency, w.polls, w.flips,
-                           w.flipTicks * 1000000 / w.frequency, w.earlySubmits, w.presentsHeld, w.presentsLate);
+                           w.flipTicks * 1000000 / w.frequency, w.earlySubmits, w.presentsHeld, w.presentsLate, w.presentsShown);
             }
             {
                 RB2K_PS_CONSTANT_STATS c;
