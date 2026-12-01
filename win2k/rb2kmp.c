@@ -178,13 +178,15 @@ static VP_STATUS find_adapter(PVOID ext, PVOID context, PWSTR args,
     if (megabytes > RB2K_D7_TEXTURE_MB_MOST) megabytes = RB2K_D7_TEXTURE_MB_MOST;
     a->gpu.textureBudget = megabytes << 20;
     a->gpu.lock = rb_lock_create();
-    /* A fullscreen flip chain shows at most one present per interval; a timer shows the last. */
-    a->gpu.presentIntervalMs = RB2K_PRESENT_INTERVAL_MS;
-    VideoPortGetRegistryParameters(a, L"RipplePresentIntervalMs", FALSE, registry_number, &a->gpu.presentIntervalMs);
-    if (a->gpu.presentIntervalMs > 100) a->gpu.presentIntervalMs = 100;
+    /* A fullscreen flip chain puts a frame on the screen once per interval; a timer shows the last. */
+    megabytes = 0xffffffffUL;     /* not set */
+    VideoPortGetRegistryParameters(a, L"RipplePresentIntervalMs", FALSE, registry_number, &megabytes);
+    a->gpu.presentIntervalUs = megabytes == 0xffffffffUL ? RB2K_PRESENT_INTERVAL_US :
+                               (megabytes > 100 ? 100 : megabytes) * 1000;
+    VideoPortGetRegistryParameters(a, L"RippleFrameMarks", FALSE, registry_flag, &a->gpu.frameMarks);
     a->gpu.adapter = a;
     a->gpu.selectPage = show_page;
-    if (a->gpu.lock && a->gpu.presentIntervalMs) a->gpu.presentDefer = rb_defer_create(present_deferred, a);
+    if (a->gpu.lock && a->gpu.presentIntervalUs) a->gpu.presentDefer = rb_defer_create(present_deferred, a);
     /* GDI's drawing on a desktop in memory is sent by a worker a few milliseconds later. */
     if (a->gpu.primaryInMemory && a->gpu.lock)
         a->gpu.memoryDefer = rb_defer_create(rb_memory_primary_deferred, &a->gpu);
@@ -335,8 +337,10 @@ static VP_STATUS scanout_info(ADAPTER *a, RB2K_DD_FLIP_INFO *info)
         view_span(info->pageBytes) <= a->gpu.primary.bytes &&
         VideoPortReadRegisterUshort(a->vbe + VbeHeight) >= 2 * info->height ? 2 : 1;
     info->yOffset = VideoPortReadRegisterUshort(a->vbe + VbeOffsetY);
-    /* While a flip is held with its present, Windows has been told that page is the visible one. */
-    if (a->gpu.heldFlip) info->yOffset = (a->gpu.heldFlip - 1) * info->height;
+    /* A paced chain shows frames in whichever page is off the screen: Windows is told the page
+     * it last flipped to. */
+    if (a->gpu.chainLive && a->gpu.presentIntervalUs && a->gpu.presentDefer)
+        info->yOffset = a->gpu.logicalPage * info->height;
     info->visiblePage = info->yOffset == 0 ? 0 :
         (info->pageCount == 2 && info->yOffset == info->height ? 1 : (ULONG)-1);
     info->flips = a->flips;
@@ -355,15 +359,21 @@ static VP_STATUS select_page(ADAPTER *a, ULONG page, const RB2K_DD_FLIP_INFO *in
         if (!status) ++a->flips;
         return status;
     }
-    /* The page's present is held (gpu_surface.c): its flip waits with it. */
-    if (a->gpu.presentHeld && a->gpu.presentHeldPage == page) {
-        a->gpu.heldFlip = page + 1;
+    /* A paced chain (gpu_surface.c) puts frames on the screen itself; the flip of a page the
+     * program only presented to changes what Windows is told and nothing else. */
+    if (a->gpu.chainLive && a->gpu.presentIntervalUs && a->gpu.presentDefer && !a->gpu.cpuPage[page]) {
+        a->gpu.logicalPage = page;
         ++a->flips;
         return NO_ERROR;
     }
-    a->gpu.heldFlip = 0;
+    /* The processor wrote this page: it is what shows, not a frame held from before. */
+    a->gpu.presentHeld = FALSE;
+    a->gpu.logicalPage = page;
     offset = (USHORT)(page * info->height);
-    if (offset == VideoPortReadRegisterUshort(a->vbe + VbeOffsetY)) return NO_ERROR;
+    if (offset == VideoPortReadRegisterUshort(a->vbe + VbeOffsetY)) {
+        a->gpu.visiblePage = page;
+        return NO_ERROR;
+    }
     start = rb_counter_ticks(NULL);
     VideoPortWriteRegisterUshort(a->vbe + VbeOffsetY, offset);
     if (VideoPortReadRegisterUshort(a->vbe + VbeOffsetY) != offset) return ERROR_WRITE_FAULT;
@@ -374,7 +384,7 @@ static VP_STATUS select_page(ADAPTER *a, ULONG page, const RB2K_DD_FLIP_INFO *in
     return NO_ERROR;
 }
 
-/* A held flip's turn (rb_gpu_present_catch_up): the VGA display start, as in select_page. */
+/* A shown frame's page (present in gpu_surface.c): the VGA display start, as in select_page. */
 static void show_page(PVOID context, ULONG page)
 {
     ADAPTER *a = context;
@@ -395,13 +405,14 @@ static void present_deferred(PVOID context)
     rb_lock(gpu->lock);
     gpu->presentArmed = FALSE;
     if (gpu->presentHeld) {
-        LONGLONG hz = 0, now = rb_counter_ticks(&hz), ms = hz > 0 ? (now - gpu->presentShown) * 1000 / hz : gpu->presentIntervalMs;
-        if (ms >= (LONGLONG)gpu->presentIntervalMs) rb_gpu_present_catch_up(gpu);
+        LONGLONG hz = 0, now = rb_counter_ticks(&hz);
+        LONGLONG late = hz > 0 ? gpu->presentDue + hz * gpu->presentIntervalUs / 1000000 : 0;
+        if (hz <= 0 || now >= late - hz / 1000) rb_gpu_present_catch_up(gpu);
         else {
             gpu->presentArmed = TRUE;
-            rb_defer_arm(gpu->presentDefer, gpu->presentIntervalMs - (ULONG)ms + 1);
+            rb_defer_arm(gpu->presentDefer, (ULONG)((late - now) * 1000 / hz) + 1);
         }
-    } else if (gpu->heldFlip) rb_gpu_present_catch_up(gpu);
+    }
     rb_unlock(gpu->lock);
 }
 
@@ -448,10 +459,10 @@ static VP_STATUS acquire_pages(ADAPTER *a)
     a->chainOwner = owner;
     clear_back_page(a, &info);
     if (a->gpu.memoryWidth) rb_memory_primary_chain(&a->gpu, TRUE);
-    a->gpu.presentHeld = FALSE;
-    a->gpu.heldFlip = 0;
-    a->gpu.presentShown = 0;
-    a->gpu.visiblePage = 0;
+    a->gpu.presentHeld = a->gpu.newestValid = FALSE;
+    a->gpu.presentDue = 0;
+    a->gpu.visiblePage = a->gpu.logicalPage = 0;
+    a->gpu.cpuPage[0] = a->gpu.cpuPage[1] = TRUE;    /* until a frame is presented to it */
     a->gpu.chainLive = !a->gpu.memoryWidth;
     return NO_ERROR;
 }
@@ -462,8 +473,7 @@ static VP_STATUS release_pages(ADAPTER *a, BOOLEAN keepView)
     VP_STATUS status = keepView ? NO_ERROR : revoke_view(a);
     if (status) return status;
     /* The chain ends: nothing held is shown any more, the desktop's page comes back. */
-    a->gpu.presentHeld = FALSE;
-    a->gpu.heldFlip = 0;
+    a->gpu.presentHeld = a->gpu.newestValid = FALSE;
     a->gpu.chainLive = FALSE;
     if (!scanout_info(a, &info)) {
         status = select_page(a, 0, &info);
