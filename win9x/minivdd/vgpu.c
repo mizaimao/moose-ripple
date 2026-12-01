@@ -366,6 +366,9 @@ static struct rvd_info info = { 0 };
 struct buffer {
     u32 context, mem_handle, pages; u8 *mem;    /* context: 0 free, or ZOMBIE */
     u32 width, height, scanout;
+    u32 dying;                                  /* released while a submission was out (late_work) */
+    u32 unborn;                                 /* made while one was out: the host has not heard of it */
+    struct rvd_buffer_create make;              /* ...and what to tell it */
 };
 static u32 ctx_owner[MAX_CONTEXTS] = { 0 };
 static u32 fence_done[MAX_CONTEXTS];            /* newest renderer fence the host answered, by context */
@@ -570,6 +573,8 @@ static void drain_control(void)
 }
 
 /* Before anything else goes to the device: the submission that is out has to be answered. */
+static void late_work(void);
+
 static int wait_submit(void)
 {
     u32 start = vmm_time_ms(), spins = 0;
@@ -954,9 +959,35 @@ static void drop_gpu_page(void)
 
 /* The host forgets the buffer; then its memory is free again. While the device is stalled the
    buffer becomes a zombie instead, its memory kept: the request still out may write into it. */
+/* Making or releasing a buffer while a submission is out would have to wait for it: the host
+   learns of a buffer, and forgets it, by requests of their own, and those go after the
+   submission. Mesa releases the buffers of a batch and asks for new ones right after sending it
+   (3DMark03's second CPU test: five of each a frame; 6.9 and 2.1 of 41 ms standing in those two
+   calls on the host with the slower processor), so the guest stood still for as long as the host
+   worked on the batch. Instead such a buffer is only marked: a new one has its memory and its
+   handle at once (unborn) and the host is told later; a released one (dying) keeps both until
+   the host has been told. late_work() does the telling: at the start of the next call that
+   finds the submission answered, before a request that needs the host to know (a transfer, a
+   present), and in the next RVD_SUBMIT once it has waited for the one before, so the host knows
+   every buffer before commands that name it. Never from inside command(): a request is being
+   put together in the one request buffer by then. A failure to make a buffer on the host is
+   therefore reported late, in the log only. */
+#define LATE_MAX 512
+static u16 late[LATE_MAX];
+static u32 nlate, late_busy;
+
 static void buffer_destroy(struct buffer *b, int detach)
 {
     u32 id = (u32)(b - buffers) + 1;
+
+    b->dying = 0;                               /* (late_work must not take it a second time) */
+    if (b->unborn) {                            /* the host never heard of it */
+        b->unborn = 0;
+        vmm_free_pages(b->mem_handle);
+        b->context = 0;
+        b->mem = 0;
+        return;
+    }
 
     if (id == gpu_page || id == visible) {
         drop_gpu_page();
@@ -980,11 +1011,73 @@ static void buffer_destroy(struct buffer *b, int detach)
     b->mem = 0;
 }
 
-static u32 buffer_create(const struct rvd_buffer_create *c, struct rvd_buffer *out)
+static int attach_backing(u32 id, u8 *mem, u32 pages);
+
+/* Tell the host of a buffer that has its memory. 0, or the error; the buffer is gone or a
+   zombie then. */
+static u32 host_make(struct buffer *b, const struct rvd_buffer_create *c)
 {
     struct gpu_resource_create_3d *rc;
+    u32 id = (u32)(b - buffers) + 1;
+
+    rc = (struct gpu_resource_create_3d *)request(GPU_CMD_RESOURCE_CREATE_3D, c->context, sizeof(*rc));
+    rc->id = id;
+    rc->target = c->target;         rc->format = c->format;         rc->bind = c->bind;
+    rc->width = c->width;           rc->height = c->height;         rc->depth = c->depth;
+    rc->array_size = c->array_size; rc->last_level = c->last_level; rc->nr_samples = c->nr_samples;
+    rc->flags = c->flags;
+    if (!simple(sizeof(*rc))) {
+        if (stalled) {                          /* the host may make it yet */
+            b->context = ZOMBIE;
+            return ERROR_TIMEOUT;
+        }
+        vmm_free_pages(b->mem_handle);
+        b->mem = 0;
+        b->context = 0;
+        return ERROR_GEN_FAILURE;
+    }
+    if (!attach_backing(id, b->mem, b->pages) ||
+        !one_id(GPU_CMD_CTX_ATTACH_RESOURCE, c->context, id)) {
+        b->context = c->context;
+        buffer_destroy(b, 0);
+        return failure();
+    }
+    return 0;
+}
+
+static void late_work(void)
+{
+    u32 i, n = nlate;
+
+    if (!n || late_busy || stalled)
+        return;
+    late_busy = 1;                              /* the requests below come back through command() */
+    nlate = 0;
+    for (i = 0; i < n && !stalled; i++) {
+        struct buffer *b = &buffers[late[i] - 1];
+        if (!b->context || b->context == ZOMBIE)
+            continue;
+        if (b->unborn) {
+            if (b->dying) {                     /* made and released in the same stretch */
+                buffer_destroy(b, 0);
+                continue;
+            }
+            b->unborn = 0;
+            if (host_make(b, &b->make)) {
+                dbg("rvd: the host did not make buffer "); dbg_hex(late[i]); dbg("\r\n");
+                continue;
+            }
+        }
+        if (b->dying)
+            buffer_destroy(b, 1);
+    }
+    late_busy = 0;
+}
+
+static u32 buffer_create(const struct rvd_buffer_create *c, struct rvd_buffer *out)
+{
     struct buffer *b;
-    u32 i, id, pages;
+    u32 i, id, pages, err;
 
     if (!valid_context(c->context))
         return ERROR_INVALID_PARAMETER;
@@ -1006,28 +1099,18 @@ static u32 buffer_create(const struct rvd_buffer_create *c, struct rvd_buffer *o
     if (!b->mem)
         return ERROR_NOT_ENOUGH_MEMORY;
     b->pages = pages;                           /* counted by RVD_GET_STATS, zombie or not */
-
-    rc = (struct gpu_resource_create_3d *)request(GPU_CMD_RESOURCE_CREATE_3D, c->context, sizeof(*rc));
-    rc->id = id;
-    rc->target = c->target;         rc->format = c->format;         rc->bind = c->bind;
-    rc->width = c->width;           rc->height = c->height;         rc->depth = c->depth;
-    rc->array_size = c->array_size; rc->last_level = c->last_level; rc->nr_samples = c->nr_samples;
-    rc->flags = c->flags;
-    if (!simple(sizeof(*rc))) {
-        if (stalled) {                          /* the host may make it yet */
-            b->context = ZOMBIE;
-            return ERROR_TIMEOUT;
-        }
-        vmm_free_pages(b->mem_handle);
-        b->mem = 0;
-        return ERROR_GEN_FAILURE;
-    }
-
-    if (!attach_backing(id, b->mem, pages) ||
-        !one_id(GPU_CMD_CTX_ATTACH_RESOURCE, c->context, id)) {
-        b->context = c->context;
-        buffer_destroy(b, 0);
-        return failure();
+    b->dying = b->unborn = 0;
+    if (submit_flying)
+        drain_control();
+    if (submit_flying && !stalled && !late_busy && nlate < LATE_MAX) {
+        b->unborn = 1;                          /* the host is told later (late_work) */
+        b->make = *c;
+        late[nlate++] = (u16)id;
+    } else {
+        b->context = c->context;                /* (host_make clears it again on failure) */
+        err = host_make(b, c);
+        if (err)
+            return err;
     }
     b->context = c->context;
     b->width = c->width;
@@ -2611,6 +2694,11 @@ static u32 dispatch(struct dioc *p)
             *p->returned = n;
         return 0;
     }
+    if (nlate && !late_busy) {                  /* buffers released while a submission was out */
+        drain_control();
+        if (!submit_flying)
+            late_work();
+    }
     if (p->code == RVD_GAMMA) {                 /* the ramp in force: no device needed */
         struct rvd_gamma g;
         g.serial = gamma_serial;
@@ -2708,6 +2796,18 @@ static u32 dispatch(struct dioc *p)
                             p->code == RVD_BUFFER_CREATE || p->code == RVD_SUBMIT ||
                             p->code == RVD_TRANSFER || p->code == RVD_PRESENT))
         return ERROR_TIMEOUT;
+    /* a request about a buffer the host has not heard of yet: tell it first */
+    if (nlate && !late_busy) {
+        struct buffer *lb = 0;
+        if (p->code == RVD_TRANSFER && p->in_len >= sizeof(struct rvd_transfer))
+            lb = find_buffer(((const struct rvd_transfer *)p->in)->buffer);
+        else if (p->code == RVD_PRESENT && p->in_len >= sizeof(struct rvd_present))
+            lb = find_buffer(((const struct rvd_present *)p->in)->buffer);
+        else if (p->code == RVD_PRESENT_WINDOW && p->in_len >= sizeof(struct rvd_window))
+            lb = find_buffer(((const struct rvd_window *)p->in)->buffer);
+        if (((lb && lb->unborn) || p->code == RVD_CONTEXT_DESTROY) && wait_submit())
+            late_work();
+    }
     switch (p->code) {
     case RVD_GET_INFO:
         if (p->out_len < sizeof(info))
@@ -2774,6 +2874,14 @@ static u32 dispatch(struct dioc *p)
         struct buffer *b;
         if (p->in_len < 4 || !(b = find_buffer(*(u32 *)p->in)))
             return ERROR_INVALID_PARAMETER;
+        if (submit_flying)
+            drain_control();
+        i = (u32)(b - buffers) + 1;
+        if (submit_flying && !stalled && !b->dying && nlate < LATE_MAX && i != gpu_page && i != visible) {
+            b->dying = 1;                       /* released later (late_work) */
+            late[nlate++] = (u16)i;
+            break;
+        }
         buffer_destroy(b, 1);
         break;
     }
@@ -2792,6 +2900,9 @@ static u32 dispatch(struct dioc *p)
            the time the commands themselves are still out (below). */
         if (sub_buf && ctrlq.size == QUEUE_SIZE && timeout_ms != RVD_TIMEOUT_AT_ONCE && !async_failed) {
             if (stalled || !wait_submit())
+                return failure();
+            late_work();
+            if (stalled)
                 return failure();
             if (submit_failed) {                 /* the one before: reported one call late */
                 submit_failed = 0;

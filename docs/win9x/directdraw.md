@@ -213,6 +213,14 @@ measured with a ladder (a trial HAL that answers draw calls at once, or does eve
 the GL draw calls): the runtime and benchmark alone 10.6 ms, the HAL 6.4 ms, the GL draw calls
 and everything behind them 15.9 ms of a 32.9 ms frame, against the GeForce 9600 GT's 9.9 ms.
 
+Since 2026-12-01 the mini-VDD does not make the guest wait when a buffer is made or released
+while a submission is out ([vxd-interface.md](vxd-interface.md)). Mesa releases the buffers of
+a batch and asks for new ones right after sending it; both calls stood until the host had
+finished the batch (measured with the cycle counter in 3DMark03's second CPU test: 6.9 and
+2.1 ms of a 41 ms frame on a host with a slow processor), so guest and host still took turns
+in that scene. Delaying only the releases moved the wait to the creations and gained nothing;
+both have to go.
+
 #### Measuring frame pacing
 
 `tools/pacing/` holds the method of issue 353 for this driver. Give the guest a second debug
