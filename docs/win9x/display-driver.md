@@ -249,6 +249,43 @@ OpenGL, such as [OpenGlide](https://sourceforge.net/projects/openglide/), and it
 this driver's OpenGL. It is not bundled and none of its code is used here: OpenGlide is LGPL,
 and this project stays MIT. DOS Glide games are out of reach of a Windows wrapper.
 
+## The guest's clock under load (2026-12-01)
+
+Windows 98 loses clock time while its processor stands blocked inside QEMU for longer than a
+timer tick: a benchmark then reads too high (3DMark03's fill rate tests by 30 to 90% on a
+headless Proxmox host, its game tests 2 to 4 by 2 to 4%) and a game runs slow by the same
+share. A processor is blocked like that when it touches a device register that QEMU answers
+in its main thread while that thread is busy drawing. Found with KVM's trace events on the
+host (time between `kvm_exit` and `kvm_entry`, by port and address). Two such registers
+mattered:
+
+1. **The driver's own notification to the host.** A request sent while QEMU still worked on
+   the one before did not come back from its notification write until QEMU was done: up to
+   92 ms per display update in the single-texturing test, 83% of the guest's time. The
+   mini-VDD now tells the host once per batch (a fence and the display update behind it go
+   with one notification) and waits for answers inside the guest, where the ticks keep
+   coming. In the same test the time blocked in the notification went from 83% to 0.0%.
+2. **The USB controller.** Windows 98's driver for the UHCI controller reads its frame
+   number register a few times a second, with or without a USB device, and each read stands
+   still for as long as QEMU is drawing (up to 72 ms measured). No display driver can prevent
+   that. **If the guest uses no USB device, switch the controller off:** Device Manager,
+   Universal Serial Bus controllers, the host controller's Properties, "Disable in this
+   hardware profile", restart. Or give the VM no USB controller where the host lets you.
+
+3DMark03 3.1.3 on a headless Proxmox host (Core i9-9900K, UHD 630), guest clock against the
+host's over each whole scene:
+
+| | Game tests 1 / 2 / 3 / 4 | Single / multi texturing | All eleven scenes | 3DMarks shown | 3DMarks at the true clock |
+|---|---|---|---:|---:|---:|
+| Before | 0.997 / 0.956 / 0.965 / 0.978 | 0.702 / 1.000 | 0.974 | 29,703 | 28,807 |
+| One notification per batch | 1.000 / 0.976 / 0.981 / 0.989 | 0.760 / 0.991 | 0.984 | 29,162 | 28,699 |
+| The same, VM without a USB controller | 1.000 / 1.000 / 1.000 / 0.999 | 1.000 / 1.000 | 1.000 | 28,676 | 28,668 |
+| The same, controller disabled in Device Manager | 1.000 / 0.999 / 1.000 / 0.999 | 1.000 / 1.000 | 1.000 | 28,697 | 28,682 |
+
+Time a benchmark only with the controller off, and check the clock anyway: the guest's
+elapsed time for a scene against the host's (the once-a-second `RFRAMES ms=` lines of
+`rframes.exe` in the debug log, stamped with the host's clock).
+
 ## Things learnt the hard way
 
 - **A selector for the frame buffer:** `AllocSelector(0)` gives an empty descriptor that can't
