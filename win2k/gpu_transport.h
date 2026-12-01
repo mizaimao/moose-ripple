@@ -187,6 +187,8 @@ typedef struct {
     void (*selectPage)(PVOID adapter, ULONG page);
     PVOID adapter;
     BOOLEAN tlPacked;        /* RippleTlPacked: passed on to the display driver (RB2K_DD_TL_PACKED) */
+    BOOLEAN earlyIdleOnly;   /* RippleD3D7EarlyIdleOnly: no early packet while a frame's end is in flight */
+    BOOLEAN depthMoveWait;   /* RippleDepthMoveWait: a depth buffer leaving a target waits for that target's frame */
     BOOLEAN drawsByCopy;     /* RippleDrawsByCopy: do not offer IOCTL_RB2K_D3D7_DRAWS_AT */
     BOOLEAN stallWait;       /* RippleStallWait: wait with VideoPortStallExecution as before (gpu_transport.c) */
     ULONG d7EarlyWords;      /* send an open frame's words ahead from this many on; 0 never */
@@ -273,6 +275,7 @@ VP_STATUS rb_gpu_submit_extents(RB2K_GPU *gpu, const void *request, ULONG bytes,
 VP_STATUS rb_gpu_submit_scene(RB2K_GPU *gpu, const ULONG *words, ULONG count, const RB2K_D3D7_COMPLETED *work,
                               BOOLEAN fenced);
 VP_STATUS rb_gpu_poll_scenes(RB2K_GPU *gpu);
+BOOLEAN rb_gpu_scenes_only_fenced(const RB2K_GPU *gpu);
 VP_STATUS rb_gpu_wait_image(RB2K_GPU *gpu, const RB2K_IMAGE *image);
 VP_STATUS rb_gpu_reserve_staging(RB2K_GPU *gpu, ULONG bytes);
 VP_STATUS rb_gpu_start(RB2K_GPU *gpu, RB2K_GPU_RESULT *result);

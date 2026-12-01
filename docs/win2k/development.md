@@ -3118,6 +3118,29 @@ page selections (`flips`, `flip_us`), first notifications of a request (`kicks`,
 repeats while waiting (`nudges`, `nudge_us`), the stalls between looks at the queue (`polls`)
 and the packets sent ahead (`early_submits`). All are totals since the guest started.
 
+### A depth buffer stays with every colour target that has used it
+
+Each colour target has its own host context, and a depth buffer was attached to one context at
+a time. A flip chain's depth buffer therefore moved at the start of every frame from the last
+back buffer to the next (twice a frame in a scene that also draws to a texture), and a move was
+three waits: for the old target's frame to finish on the GPU, for the detach, for the attach.
+The first frame request of a frame, usually its Clear, stood for all of the previous frame:
+2.2 of 5.4 ms a frame in 3DMark03's Battle of Proxycon (rig profile, `clear` line of
+`d7draw profile`).
+
+A depth buffer now stays attached to every colour context that has used it, each with its own
+view. The host runs the contexts' commands in the order they were queued, so two targets
+drawing into one depth buffer in turn need nothing done when the turn changes; the image's
+`depthOwner` is the target that drew into it last, which is the one a read of it waits for. It
+leaves a context when that target takes another depth buffer or none, and leaves all of them
+when it is destroyed. `RippleDepthMoveWait = 1` moves it with the waits as before.
+
+With that wait gone the previous frame's fenced last packet is usually still in flight while
+the next frame is built, and the rule of the section above (early packets only to a host with
+nothing in flight) held most of them back. An early packet now also goes out while the only
+packets in flight are fenced ones and a slot is free; `RippleD3D7EarlyIdleOnly = 1` keeps the
+old rule.
+
 ### The step of a wait
 
 A request that is waited for looks at the control queue's used ring in a loop. The loop used

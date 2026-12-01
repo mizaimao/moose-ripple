@@ -98,9 +98,15 @@ example:
 ```
 qemu-system-x86_64 -accel kvm -machine pc -cpu pentium3 -m 512 \
     -rtc base=localtime,driftfix=slew \
-    -vga none -device virtio-vga-gl -display sdl,gl=on \
+    -vga none -device virtio-vga-gl,ioeventfd=on -display sdl,gl=on \
     -drive file=winxp.qcow2,if=ide
 ```
+
+`ioeventfd=on` is optional and makes the driver faster. The device's default is off (QEMU 9.2
+and 11.1), and then every notification the driver sends stops the guest's processor until
+QEMU, which may be busy drawing, has taken it. With it on, 3DMark03 under XP on our test rig
+(KVM, Intel UHD 630) ran 1 to 6% faster in every test: 23,838 against 23,385 3DMarks, CPU Test
+1 193.3 against 182.6 fps. Measured with KVM only.
 
 `-display gtk,gl=on` works too on some hosts (it showed a black window on an
 NVIDIA desktop where `sdl,gl=on` worked); `egl-headless` with a VNC display
@@ -146,8 +152,8 @@ change.
 | `RippleTextureMB` | 256 | host memory for Direct3D textures, in megabytes (16 to 1024); past it the textures drawn longest ago are freed and uploaded again when next drawn |
 
 `RippleHardwareCursor`, `RippleGpuDesktop`, `RippleDirectDrawGpuSurfaces`,
-`RippleD3D7WaitCurrent`, `RippleStallWait`, `RippleFrameMarks`, `RippleDrawsByCopy` and
-`RippleTlPacked` are for tests and stay 0.
+`RippleD3D7WaitCurrent`, `RippleStallWait`, `RippleFrameMarks`, `RippleDrawsByCopy`,
+`RippleTlPacked`, `RippleDepthMoveWait` and `RippleD3D7EarlyIdleOnly` are for tests and stay 0.
 
 `RipplePrimaryInMemory` 1 (being built, issue 121) keeps every 32-bit desktop in
 guest memory instead of the 8 MB of VGA memory, which adds 1920x1080 and

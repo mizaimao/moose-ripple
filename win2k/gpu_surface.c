@@ -937,8 +937,9 @@ static VP_STATUS image_request(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
     case IOCTL_RB2K_DD_DESTROY:
         if (packet->InputBufferLength != sizeof(id) || packet->OutputBufferLength)
             return ERROR_INVALID_PARAMETER;
-        if (image->depthOwner && !rb_gpu_depth_target(gpu, &result, image->depthOwner, NULL))
-            return command_error(gpu, &result);
+        /* A depth buffer leaves every target that still has it. */
+        while (image->depthOwner)
+            if (!rb_gpu_depth_target(gpu, &result, image->depthOwner, NULL)) return command_error(gpu, &result);
         if (image->depthBuffer && !rb_gpu_depth_target(gpu, &result, image, NULL))
             return command_error(gpu, &result);
         /* Another target's open frame may sample this image as a texture: its draws go to the
