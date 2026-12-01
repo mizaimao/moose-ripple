@@ -302,6 +302,7 @@ struct gpu_capset_info { struct gpu_ctrl_hdr hdr; u32 id, max_version, max_size,
 /* Head 0 always belongs to the regular request. Additional pairs carry independent
    fenced submissions and at most one desktop upload. */
 #define FENCE_SLOTS (QUEUE_SIZE / 2 - 1)
+#define SUBMIT_HEAD (QUEUE_SIZE - 2)            /* the last pair: RVD_SUBMIT's own (the fences' slot there stays unused) */
 union fence_request_data {
     struct gpu_ctrl_hdr hdr;
     struct gpu_submit submit;
@@ -331,6 +332,14 @@ static struct vq ctrlq = { 0 }, cursorq = { 0 };
 #define RESP_BYTES  (RESP_PAGES * 4096UL)
 static u8  *req_buf = 0, *resp_buf = 0;
 static u32  req_phys = 0, resp_phys = 0;
+/* RVD_SUBMIT's commands go out from a buffer and a descriptor pair of their own and the caller
+   is not kept until the host has done them: the program builds its next commands while the host
+   draws these. One submission is out at a time. Everything else that goes to the device waits
+   for it first (command(), the next RVD_SUBMIT), so the order of requests is what it was. The
+   reply's header lies in the page after the commands. */
+static u8  *sub_buf = 0;
+static u32  sub_phys = 0, submit_flying = 0, submit_failed = 0;
+#define SUB_REPLY   REQ_BYTES
 static u32  features = 0;
 /* A request that got no answer in time is still the device's: its late answer must not be taken
    for the next request's, and the request buffer must not be written until it comes. Until
@@ -486,7 +495,8 @@ static int setup_queue(struct vq *q, u16 index)
     return 1;
 }
 
-static void enqueue_pair(u16 head, u32 req_pa, u32 req_len, u32 resp_pa, u32 resp_len)
+/* Put a request in the queue; the host is told by kick(), which may follow more than one. */
+static void enqueue_quiet(u16 head, u32 req_pa, u32 req_len, u32 resp_pa, u32 resp_len)
 {
     struct vq *q = &ctrlq;
     struct vq_desc *d = &q->desc[head];
@@ -496,7 +506,17 @@ static void enqueue_pair(u16 head, u32 req_pa, u32 req_len, u32 resp_pa, u32 res
     d[1].flags = VQ_DESC_WRITE; d[1].next = 0;
     q->avail->ring[q->avail->idx % q->size] = head;
     q->avail->idx++;
-    wr16(q->notify, 0, q->index);
+}
+
+static void kick(void)
+{
+    wr16(ctrlq.notify, 0, ctrlq.index);
+}
+
+static void enqueue_pair(u16 head, u32 req_pa, u32 req_len, u32 resp_pa, u32 resp_len)
+{
+    enqueue_quiet(head, req_pa, req_len, resp_pa, resp_len);
+    kick();
 }
 
 /* Fenced work may complete after the flush queued behind it. Only the head ID identifies a
@@ -512,6 +532,13 @@ static void drain_control(void)
         if (!id) {
             regular_bytes = e->len;
             regular_done = 1;
+        } else if (id == SUBMIT_HEAD && submit_flying) {
+            const struct gpu_ctrl_hdr *r = (const struct gpu_ctrl_hdr *)(sub_buf + SUB_REPLY);
+            if (e->len != sizeof(*r) || r->type != GPU_RESP_OK_NODATA) {
+                dbg("rvd: a submission was answered "); dbg_hex(r->type); dbg("\r\n");
+                submit_failed = 1;
+            }
+            submit_flying = 0;
         } else if (!(id & 1) && id + 1 < q->size && id < QUEUE_SIZE) {
             u32 slot = id / 2 - 1;
             if (fences_busy & (1UL << slot)) {
@@ -536,7 +563,25 @@ static void drain_control(void)
         }
         q->last_used++;
     }
-    (void)rd8(isr, 0);
+    /* Not while a submission is out: a register read stands still until the host has done it,
+       and the caller may only be asking whether a fence is back. */
+    if (!submit_flying)
+        (void)rd8(isr, 0);
+}
+
+/* Before anything else goes to the device: the submission that is out has to be answered. */
+static int wait_submit(void)
+{
+    u32 start = vmm_time_ms(), spins = 0;
+    while (submit_flying) {
+        drain_control();
+        if (submit_flying && (++spins & 0xFFF) == 0 && vmm_time_ms() - start > timeout_ms) {
+            dbg("rvd: no answer yet to a submission: nothing goes to the device until it comes\r\n");
+            stalled = 1;
+            return 0;
+        }
+    }
+    return 1;
 }
 
 /* The main request remains synchronous. Its dedicated descriptors and pages can be reused
@@ -545,7 +590,7 @@ static u32 command(u32 req_len, u32 resp_len)
 {
     struct vq *q = &ctrlq;
     u32 start, spins = 0;
-    if (stalled)
+    if (stalled || !wait_submit())
         return 0;
     regular_done = 0;
     enqueue_pair(0, req_phys, req_len, resp_phys, resp_len);
@@ -658,6 +703,7 @@ static int start_transport(void)
     if (rd8(common, CC_DEVICE_STATUS) != 0)
         return 0;
     fences_busy = regular_done = async_failed = 0;
+    submit_flying = submit_failed = 0;
     wr8(common, CC_DEVICE_STATUS, STATUS_ACKNOWLEDGE);
     wr8(common, CC_DEVICE_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
     wr32(common, CC_DEVICE_FEATURE_SELECT, 0);
@@ -684,6 +730,8 @@ static int start_transport(void)
     }
     if (!req_buf)
         req_buf = (u8 *)vmm_alloc_contig(REQ_PAGES, &req_phys);
+    if (!sub_buf)                               /* without it submissions are waited for, as before */
+        sub_buf = (u8 *)vmm_alloc_contig(REQ_PAGES + 1, &sub_phys);
     if (!resp_buf)
         resp_buf = (u8 *)vmm_alloc_contig(RESP_PAGES, &resp_phys);
     if (!buffers)
@@ -1052,7 +1100,7 @@ static int device_ready(void)
     if (timeout_ms == RVD_TIMEOUT_AT_ONCE)
         return 0;
     drain_control();
-    if (!regular_done)
+    if (!regular_done || submit_flying)
         return 0;
     if (unref_pending)
         finish_late_unref();
@@ -1098,6 +1146,8 @@ static struct fence_slot *new_fence(void)
 {
     u32 i, slots = ctrlq.size / 2 - 1;
     drain_control();
+    if (ctrlq.size == QUEUE_SIZE)
+        slots--;                                 /* SUBMIT_HEAD's pair */
     if (slots && !async_failed && timeout_ms != RVD_TIMEOUT_AT_ONCE) {
         if (!fences)
             fences = (struct fence_slot *)vmm_alloc_contig(
@@ -1122,17 +1172,23 @@ static void send_fence(struct fence_slot *s, u32 bytes)
 }
 
 /* The renderer fence pushes out the preceding GL work before the display command. */
+static int render_fence_queued(u32 ctx)
+{
+    struct fence_slot *s = new_fence();
+    if (!s)
+        return 0;
+    s->cmd.hdr.type = GPU_CMD_SUBMIT_3D;
+    s->cmd.hdr.ctx_id = ctx;
+    last_fence = s->cmd.hdr.fence_lo;
+    send_fence(s, sizeof(s->cmd.submit));
+    return 1;
+}
+
 static int render_fence(u32 ctx)
 {
     struct gpu_submit *submit;
-    struct fence_slot *s = new_fence();
-    if (s) {
-        s->cmd.hdr.type = GPU_CMD_SUBMIT_3D;
-        s->cmd.hdr.ctx_id = ctx;
-        last_fence = s->cmd.hdr.fence_lo;
-        send_fence(s, sizeof(s->cmd.submit));
+    if (render_fence_queued(ctx))
         return 1;
-    }
     /* Back-pressure: the normal pair always fits, even with all async descriptors in use. */
     submit = (struct gpu_submit *)request(GPU_CMD_SUBMIT_3D, ctx, sizeof(*submit));
     fence_request(&submit->hdr);
@@ -2086,8 +2142,10 @@ void __cdecl vgpu_leave_windows(void)
 
 static int publish_gpu(u32 id, struct buffer *b)
 {
-    u32 serial = display_serial, start = vmm_time_ms();
+    u32 serial = display_serial, start;
     pending_gpu = 0;
+    wait_submit();                               /* not counted as the update's own time */
+    start = vmm_time_ms();
     if (b && b->width == display_w && b->height == display_h && display_bpp &&
         render_fence(b->context) && set_scanout(id, b->width, b->height) &&
         flush_scanout(id, b->width, b->height, 0) && display_serial == serial) {
@@ -2708,19 +2766,43 @@ static u32 dispatch(struct dioc *p)
         if (p->in_len < sizeof(*s) || s->bytes > p->in_len - sizeof(*s) ||
             s->bytes > info.max_submit || (s->bytes & 3) || !valid_context(s->context))
             return ERROR_INVALID_PARAMETER;
-        r = (struct gpu_submit *)request(GPU_CMD_SUBMIT_3D, s->context, sizeof(*r));
-        r->size = s->bytes;
-        copy(r + 1, s + 1, s->bytes);
         /* The host writes a buffer's new contents without waiting for the draws it still has
            to do from it (virglrenderer maps it unsynchronized), so a buffer these commands
            name must not be written again before the GPU is through with them: 3DMark03's
            second CPU test drew triangles from recycled buffers. A renderer fence is queued
            behind every submission and its number handed back; the caller keeps the named
-           buffers as busy until RVD_FENCE says the fence has come back. Waiting for it here
-           instead cost a host that looks at its fences only about every 10 ms (QEMU 9.2 with
-           virglrenderer 0.10) four fifths of its speed. */
-        if (!simple(sizeof(*r) + s->bytes) || !render_fence(s->context))
-            return failure();
+           buffers as busy until RVD_FENCE says the fence has come back. The same fence covers
+           the time the commands themselves are still out (below). */
+        if (sub_buf && ctrlq.size == QUEUE_SIZE && timeout_ms != RVD_TIMEOUT_AT_ONCE && !async_failed) {
+            if (stalled || !wait_submit())
+                return failure();
+            if (submit_failed) {                 /* the one before: reported one call late */
+                submit_failed = 0;
+                return failure();
+            }
+            r = (struct gpu_submit *)sub_buf;
+            zero(r, sizeof(*r));
+            r->hdr.type = GPU_CMD_SUBMIT_3D;
+            r->hdr.ctx_id = s->context;
+            r->size = s->bytes;
+            copy(r + 1, s + 1, s->bytes);
+            submit_flying = 1;
+            enqueue_quiet(SUBMIT_HEAD, sub_phys, sizeof(*r) + s->bytes, sub_phys + SUB_REPLY,
+                          sizeof(struct gpu_ctrl_hdr));
+            /* Its fence right behind it, one word to the host for both. With no fence slot
+               free the waited kind follows: it waits for the submission first. */
+            if (!render_fence_queued(s->context)) {
+                kick();
+                if (!render_fence(s->context))
+                    return failure();
+            }
+        } else {
+            r = (struct gpu_submit *)request(GPU_CMD_SUBMIT_3D, s->context, sizeof(*r));
+            r->size = s->bytes;
+            copy(r + 1, s + 1, s->bytes);
+            if (!simple(sizeof(*r) + s->bytes) || !render_fence(s->context))
+                return failure();
+        }
         if (p->out && p->out_len >= sizeof(u32)) {
             *(u32 *)p->out = last_fence;
             n = sizeof(u32);
