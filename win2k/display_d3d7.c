@@ -45,6 +45,7 @@ typedef struct {
  * samples and reads, and its miniport programs, one per fog setting
  * (program zero when it could not be translated). */
 enum { ShaderVariants = 4 };
+enum { TlLayouts = 12 };    /* vertex layouts of transformed draws with a program of their own (tl_layout_program) */
 typedef struct {
     ULONG handle, samplers, coords, tokenCount, constants;   /* constants: 8, or 32 for shader model 2 */
     ULONG *tokens;
@@ -139,6 +140,9 @@ typedef struct {
      * be reset under them. */
     struct { ULONG host, used; } arenas[RB2K_D8_BUFFER_KINDS];
     ULONG tlPrograms[RB2K_D8_STAGES + 1], *tlScratch, tlScratchBytes;
+    /* Vertex programs for transformed vertices left in the runtime's own layout (tl_layout_program):
+     * where the colours and each coordinate set lie in a vertex, and the program made for that. */
+    struct { ULONG used, id, layout[2 + 2 * RB2K_D8_STAGES]; } tlLayouts[TlLayouts];
     BOOL inScene, queued;
     ULONG minStart, maxEnd;     /* diagnostics for one command buffer */
     RB2K_D3D7_DRAW draw;        /* the batch being filled */
@@ -2750,6 +2754,10 @@ static void release_shaders(D7_CONTEXT *c)
     for (i = 0; i <= RB2K_D8_STAGES; ++i)
         if (c->tlPrograms[i])
             request(c->display, IOCTL_RB2K_D3D8_PROGRAM_FREE, &c->tlPrograms[i], sizeof(ULONG), NULL, 0);
+    for (i = 0; i < TlLayouts; ++i)
+        if (c->tlLayouts[i].used && c->tlLayouts[i].id)
+            request(c->display, IOCTL_RB2K_D3D8_PROGRAM_FREE, &c->tlLayouts[i].id, sizeof(ULONG), NULL, 0);
+    RtlZeroMemory(c->tlLayouts, sizeof(c->tlLayouts));
     RtlZeroMemory(c->tlPrograms, sizeof(c->tlPrograms));
     if (c->tlScratch) EngFreeMem(c->tlScratch);
     c->tlScratch = NULL;
@@ -4232,6 +4240,75 @@ static ULONG tl_program(D7_CONTEXT *c, ULONG sets)
     return id;
 }
 
+/* The program for transformed vertices that stay in the runtime's own layout: the same as
+ * tl_program's, with each input fetched from where the vertex has it. A colour the vertex lacks is
+ * white (diffuse) or zero (specular); a coordinate set of fewer than four floats is filled with
+ * 0, 0, 0, 1 by the host. NULL layout rules this out for the draw: per-vertex fog, which lies
+ * in a float of its own and belongs in the specular alpha, and a fixed-function texture
+ * transform, whose missing coordinate is filled differently (stream_tl packs those). 0 when the
+ * table is full or the miniport refuses. */
+static ULONG tl_layout_program(D7_CONTEXT *c, const TL_SOURCE *src, ULONG sets)
+{
+    static const char head[] =
+        "VERT\nDCL IN[0..10]\nDCL CONST[0]\nDCL TEMP[0..1]\nDCL OUT[0], POSITION\n"
+        "DCL OUT[1], GENERIC[0]\nDCL OUT[2], GENERIC[1]\nDCL OUT[3], GENERIC[2]\n"
+        "DCL OUT[4], GENERIC[3]\nDCL OUT[5], GENERIC[4]\nDCL OUT[6], GENERIC[5]\n"
+        "DCL OUT[7], GENERIC[6]\nDCL OUT[8], GENERIC[7]\nDCL OUT[9], GENERIC[8]\nDCL OUT[10], GENERIC[9]\n"
+        "IMM[0] FLT32 {0x3f000000, 0x3f800000, 0x40000000, 0x00000000}\n"
+        "0: MOV TEMP[0], IN[0]\n1: RCP TEMP[1].x, CONST[0].xxxx\n2: RCP TEMP[1].y, CONST[0].yyyy\n"
+        "3: ADD TEMP[0].xy, TEMP[0], IMM[0].xxxx\n4: MUL TEMP[0].xy, TEMP[0], TEMP[1]\n"
+        "5: MAD TEMP[0].xyz, TEMP[0], IMM[0].zzzz, -IMM[0].yyyy\n6: RCP TEMP[1].w, TEMP[0].wwww\n"
+        "7: MUL OUT[0].xyz, TEMP[0], TEMP[1].wwww\n8: MOV OUT[0].w, TEMP[1].wwww\n";
+    static const char diffuseIn[] = "9: MOV OUT[1], IN[1].zyxw\n", diffuseWhite[] = "9: MOV OUT[1], IMM[0].yyyy\n";
+    static const char specularIn[] = "10: MOV OUT[2], IN[2].zyxw\n", specularNone[] = "10: MOV OUT[2], IMM[0].wwww\n";
+    static const char tail[] =
+        "11: MOV OUT[3], IN[3]\n"
+        "12: MOV OUT[4], IN[4]\n13: MOV OUT[5], IN[5]\n14: MOV OUT[6], IN[6]\n15: MOV OUT[7], IN[7]\n"
+        "16: MOV OUT[8], IN[8]\n17: MOV OUT[9], IN[9]\n18: MOV OUT[10], IN[10]\n19: END\n";
+    ULONG layout[2 + 2 * RB2K_D8_STAGES], k, i, id, written, at = 0, spare = TlLayouts;
+    const char *parts[4];
+    ULONG sizes[4];
+    if (!vprogramScratch || sets > RB2K_D8_STAGES) return 0;
+    RtlZeroMemory(layout, sizeof(layout));
+    layout[0] = src->diffuse;
+    layout[1] = src->specular;
+    for (k = 0; k < sets; ++k) {
+        if (!src->coordSizes[k] || src->coordSizes[k] > 4) return 0;
+        layout[2 + 2 * k] = src->coordOffsets[k];
+        layout[3 + 2 * k] = src->coordSizes[k];
+    }
+    for (i = 0; i < TlLayouts; ++i) {
+        if (!c->tlLayouts[i].used) { if (spare == TlLayouts) spare = i; continue; }
+        for (k = 0; k < sizeof(layout) / sizeof(layout[0]) && c->tlLayouts[i].layout[k] == layout[k]; ++k) {}
+        if (k == sizeof(layout) / sizeof(layout[0])) return c->tlLayouts[i].id;
+    }
+    if (spare == TlLayouts) return 0;
+    vprogramScratch->elementCount = 3 + RB2K_D8_STAGES;
+    RtlZeroMemory(vprogramScratch->elements, sizeof(vprogramScratch->elements));
+    vprogramScratch->elements[0] = RB_VS_ELEMENT(3, 0, 0);
+    vprogramScratch->elements[1] = RB_VS_ELEMENT(4, 0, src->diffuse);       /* not read without one */
+    vprogramScratch->elements[2] = RB_VS_ELEMENT(4, 0, src->specular);
+    for (k = 0; k < RB2K_D8_STAGES; ++k)
+        vprogramScratch->elements[3 + k] = k < sets ? RB_VS_ELEMENT(src->coordSizes[k] - 1, 0, src->coordOffsets[k]) :
+                                                      RB_VS_ELEMENT(3, 0, 0);
+    parts[0] = head; sizes[0] = sizeof(head) - 1;
+    parts[1] = src->diffuse ? diffuseIn : diffuseWhite; sizes[1] = (src->diffuse ? sizeof(diffuseIn) : sizeof(diffuseWhite)) - 1;
+    parts[2] = src->specular ? specularIn : specularNone; sizes[2] = (src->specular ? sizeof(specularIn) : sizeof(specularNone)) - 1;
+    parts[3] = tail; sizes[3] = sizeof(tail);    /* with its end */
+    for (i = 0; i < 4; ++i) {
+        if (sizes[i] > sizeof(vprogramScratch->text) - at) return 0;
+        RtlCopyMemory(vprogramScratch->text + at, parts[i], sizes[i]);
+        at += sizes[i];
+    }
+    if (miniport(c->display, IOCTL_RB2K_D3D8_VPROGRAM, vprogramScratch,
+                 FIELD_OFFSET(RB2K_D3D8_VPROGRAM, text) + at, &id, sizeof(id), &written) ||
+        written != sizeof(id)) return 0;
+    c->tlLayouts[spare].used = 1;
+    c->tlLayouts[spare].id = id;
+    RtlCopyMemory(c->tlLayouts[spare].layout, layout, sizeof(layout));
+    return id;
+}
+
 /* Only the referenced positions are read. The small lookup is per draw and
  * shared under the registry semaphore. A collision just emits a vertex again. */
 enum { TlCacheSlots = 512, TlScratchLimit = 2 << 20 };
@@ -4243,10 +4320,21 @@ static BOOL stream_tl(D7_CONTEXT *c, const PRIMS *p, const BYTE *base, const DD_
 {
     RB2K_D3D8_DRAW *draw = &c->draw8;
     RB2K_D8_BUFFER_DRAW bd;
-    ULONG sets = draw->coordSets, words = 6 + 4 * sets, input, size, k, i, n = 0, program, vertexAt, indexAt = 0;
-    BOOL indexed = p->indices || p->indices32;
+    ULONG sets = draw->coordSets, words = 6 + 4 * sets, input, size, k, i, n = 0, program = 0, vertexAt, indexAt = 0;
+    BOOL indexed = p->indices || p->indices32, own = FALSE;
     WORD *indices;
     if (p->primitives > 0xffff) return FALSE;
+    /* The vertices go as the runtime made them where that can be drawn as it is: one copy of each
+     * instead of a field at a time, and fewer bytes on their way to the host. */
+    if (!c->display->tlPacked && !src->fog && p->streamStride >= 16 && !(p->streamStride & 3) &&
+        p->streamStride <= 4 * (6 + 4 * RB2K_D8_STAGES)) {
+        for (k = 0; k < sets && !(src->fixed && (c->stages[k].transform & 255)); ++k) {}
+        if (k == sets) program = tl_layout_program(c, src, sets);
+        if (program) {
+            own = TRUE;
+            words = p->streamStride / 4;
+        }
+    }
     input = p->kind == List ? 3 * p->primitives : p->primitives + 2;
     if (input > 0xffff) return FALSE;
     size = input * (words * sizeof(ULONG) + (indexed ? sizeof(WORD) : 0));
@@ -4277,6 +4365,11 @@ static BOOL stream_tl(D7_CONTEXT *c, const PRIMS *p, const BYTE *base, const DD_
         }
         v = base + key * p->streamStride;
         out = c->tlScratch + n++ * words;
+        if (own) {
+            for (k = 0; k < words; ++k) out[k] = ((const ULONG *)v)[k];
+            if (bad_position((const RB2K_D3D7_VERTEX *)out)) return FALSE;
+            continue;
+        }
         RtlCopyMemory(out, v, 16);
         if (bad_position((const RB2K_D3D7_VERTEX *)out)) return FALSE;
         out[4] = src->diffuse ? *(const ULONG *)(v + src->diffuse) : 0xffffffff;
@@ -4291,7 +4384,7 @@ static BOOL stream_tl(D7_CONTEXT *c, const PRIMS *p, const BYTE *base, const DD_
     }
     /* If every lookup missed, the vertices already follow the original topology. */
     indexed = n != input;
-    program = tl_program(c, sets);
+    if (!own) program = tl_program(c, sets);
     size = n * words * sizeof(ULONG);
     if (!program || !arena_room(c, RB2K_D8_BUFFER_VERTEX, size + 3) ||
         (indexed && !arena_room(c, RB2K_D8_BUFFER_INDEX, input * sizeof(WORD) + 1))) return FALSE;

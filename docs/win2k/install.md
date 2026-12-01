@@ -146,8 +146,8 @@ change.
 | `RippleTextureMB` | 256 | host memory for Direct3D textures, in megabytes (16 to 1024); past it the textures drawn longest ago are freed and uploaded again when next drawn |
 
 `RippleHardwareCursor`, `RippleGpuDesktop`, `RippleDirectDrawGpuSurfaces`,
-`RippleD3D7WaitCurrent`, `RippleStallWait`, `RippleFrameMarks` and `RippleDrawsByCopy` are for
-tests and stay 0.
+`RippleD3D7WaitCurrent`, `RippleStallWait`, `RippleFrameMarks`, `RippleDrawsByCopy` and
+`RippleTlPacked` are for tests and stay 0.
 
 `RipplePrimaryInMemory` 1 (being built, issue 121) keeps every 32-bit desktop in
 guest memory instead of the 8 MB of VGA memory, which adds 1920x1080 and

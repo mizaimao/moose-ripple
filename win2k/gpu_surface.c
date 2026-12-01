@@ -46,7 +46,8 @@ static VP_STATUS query(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
                                  (gpu->d3d8 && gpu->vertexShaders && gpu->d3d9Ddi ? RB2K_DD_D3D9_DDI : 0) |
                                  (gpu->d3d8 && gpu->vertexShaders && gpu->hostBuffers ? RB2K_DD_HOST_BUFFERS : 0) |
                                  RB2K_DD_Z24S8 | RB2K_DD_LARGE_DRAW_QUEUE |
-                                 (gpu->drawsByCopy ? 0 : RB2K_DD_DRAWS_AT);
+                                 (gpu->drawsByCopy ? 0 : RB2K_DD_DRAWS_AT) |
+                                 (gpu->tlPacked ? RB2K_DD_TL_PACKED : 0);
     }
     packet->StatusBlock->Information = sizeof(*caps);
     return NO_ERROR;
