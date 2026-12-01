@@ -573,6 +573,7 @@ static HRESULT fill_page(DISPLAY *d, ULONG page, const RECTL *r, ULONG color)
     BYTE *row;
     if (d->lockedPages & (1UL << page)) return DDERR_SURFACEBUSY;
     if (!rect_inside(r, d->mode.VisScreenWidth, d->mode.VisScreenHeight)) return DDERR_INVALIDRECT;
+    if (!d->memoryPrimary) rb_memory_primary_read(d, page);    /* a held present comes before this fill */
     row = (BYTE *)d->mapping + page * d->pageBytes + r->top * d->mode.ScreenStride +
           r->left * (d->mode.BitsPerPlane / 8);
     width = r->right - r->left;
@@ -748,7 +749,7 @@ static DWORD APIENTRY lock_surface(PDD_LOCKDATA data)
             if (data->bHasRect)
                 offset = data->rArea.top * g->lPitch + data->rArea.left * (d->mode.BitsPerPlane / 8);
             /* With the desktop in guest memory, presents may have left the page stale. */
-            if (d->memoryPrimary) rb_memory_primary_read(d, page);
+            rb_memory_primary_read(d, page);    /* also shows a held present of a live chain */
             /* NT supplies the user-mode view created by our DdMapMemory. */
             data->lpSurfData = (BYTE *)data->fpProcess + page * d->pageBytes + offset;
             d->lockedPages |= 1UL << page;
