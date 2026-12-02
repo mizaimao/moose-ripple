@@ -102,11 +102,15 @@ qemu-system-x86_64 -accel kvm -machine pc -cpu pentium3 -m 512 \
     -drive file=winxp.qcow2,if=ide
 ```
 
-`ioeventfd=on` is optional and makes the driver faster. The device's default is off (QEMU 9.2
-and 11.1), and then every notification the driver sends stops the guest's processor until
-QEMU, which may be busy drawing, has taken it. With it on, 3DMark03 under XP on our test rig
-(KVM, Intel UHD 630) ran 1 to 6% faster in every test: 23,838 against 23,385 3DMarks, CPU Test
-1 193.3 against 182.6 fps. Measured with KVM only.
+Keep `ioeventfd=on` on the device: it makes the driver faster and costs nothing. The device's
+default is off (QEMU 9.2 and 11.1), and then every notification the driver sends stops the
+guest's processor until QEMU, which may be busy drawing, has taken it. With it on, 3DMark03
+under XP on our test rig (KVM, Intel UHD 630, driver of 2 December 2026) ran faster in every
+test: CPU Test 2 44.1 against 41.1 fps (7%), CPU Test 1 222.2 against 212.5 (5%), Wings of Fury
+402.6 against 388.2, 24,107 against 23,589 3DMarks. Measured with KVM only; under emulation
+without KVM (UTM on Apple silicon) it is not measured. Proxmox VE's `vga: virtio-gl` leaves it
+off; there the line `args: -global virtio-vga-gl.ioeventfd=on` in the VM's configuration sets it
+(the form a Snow Leopard trial used; not tried with this driver).
 
 `-display gtk,gl=on` works too on some hosts (it showed a black window on an
 NVIDIA desktop where `sdl,gl=on` worked); `egl-headless` with a VNC display

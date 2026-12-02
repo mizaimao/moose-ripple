@@ -171,6 +171,12 @@ This branch also holds a display driver for x86 Windows 2000 and Windows XP gues
 kind of virtual GPU (QEMU's `virtio-vga-gl`): the desktop, DirectDraw, Direct3D 7, 8 and 9 and
 OpenGL, drawn by the host GPU. Its releases are tagged `win2k-vX.Y.Z`.
 
+Where you write QEMU's arguments yourself, give the device `ioeventfd=on`
+(`-device virtio-vga-gl,ioeventfd=on`), for every guest: a notification from the guest then
+returns at once instead of waiting for QEMU, which leaves it off by default. Measured with KVM
+in 3DMark03: 5 to 7% in the CPU tests on Windows XP, about 2% on Windows 98; not measured on
+Vista, 7 and Snow Leopard, nor under emulation without KVM.
+
 - **Works:** Direct3D 7 with hardware transform and lighting; Direct3D 8 and 9 with pixel
   shaders up to 2.0 and vertex shaders on the host GPU. 3DMark 2001 SE, 3DMark03 and 3DMark05
   run to the end on XP, and every 3DMark03 test draws the right picture (checked against

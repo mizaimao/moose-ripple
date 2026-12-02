@@ -139,8 +139,11 @@ DirectDraw and Direct3D driver; these four `build.sh` makes, in `build/win9x/`) 
   Checked 2026-11-15 on a Windows 98 SE install that had run on a Cirrus card, before
   `rippledd.dll` was in the INF: after the restart the desktop runs on our driver and OpenGL
   programs find `ripplegl.dll` (on a host without 3D, Mesa's software renderer).
-  Where you write QEMU's arguments yourself, add `ioeventfd=on` to that device (a per cent or two in
-  processor-bound programs, see "Trips to the host that only cost time").
+  Where you write QEMU's arguments yourself, put `ioeventfd=on` on that device
+  (`-device virtio-vga-gl,ioeventfd=on`): a notification then returns at once instead of waiting
+  for QEMU, which leaves it off by default. Measured on Windows 98 with KVM: about 2% in
+  3DMark03's CPU tests (262.2 to 267.5 and 41.6 to 42.3 fps, see "Trips to the host that only
+  cost time"); on XP with the same device 5 to 7%. Not measured under emulation without KVM (UTM).
 - **Replacing another display driver:** Display Properties > Settings > Advanced > Adapter >
   Change > Have Disk, and the same folder.
 - **UTM (macOS, x86 emulated):** display `virtio-vga-gl`, machine `pc` (i440fx), one CPU, and
