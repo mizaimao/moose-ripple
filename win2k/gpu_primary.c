@@ -146,7 +146,17 @@ static VP_STATUS transfer(RB2K_GPU *gpu, ULONG type, ULONG page, const RB2K_RECT
     /* The resource's backing starts at its page. */
     c.transfer.offset = ((ULONGLONG)r->top * gpu->memoryWidth + r->left) * sizeof(ULONG);
     c.transfer.stride = gpu->memoryWidth * sizeof(ULONG);
-    return send(gpu, &c, sizeof(c.transfer), NULL);
+    {
+        /* Counted as the VGA primary's present is (RB2K_QUEUE_WAIT_STATS): a read back as its
+         * transfer, an upload as its copy into the page. */
+        LONGLONG start = rb_counter_ticks(NULL);
+        VP_STATUS status = send(gpu, &c, sizeof(c.transfer), NULL);
+        if (type == VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D) {
+            gpu->queueWait.transferTicks += rb_counter_ticks(NULL) - start;
+            ++gpu->queueWait.readbacks;
+        } else gpu->queueWait.copyTicks += rb_counter_ticks(NULL) - start;
+        return status;
+    }
 }
 
 static VP_STATUS flush(RB2K_GPU *gpu, ULONG page, const RB2K_RECT *r)
@@ -158,7 +168,20 @@ static VP_STATUS flush(RB2K_GPU *gpu, ULONG page, const RB2K_RECT *r)
     c.flush.r.y = r->top;
     c.flush.r.width = r->right - r->left;
     c.flush.r.height = r->bottom - r->top;
-    return send(gpu, &c, sizeof(c.flush), NULL);
+    {
+        /* Not waited for: the host answers a flush only when its GPU has finished everything
+         * drawn into the resource and its display has taken the picture, about 2 ms a frame
+         * on the Intel host. The queue keeps the order; a flush the host refused shows as a
+         * failure at the next one. Counted as the VGA primary's page selections. */
+        LONGLONG start = rb_counter_ticks(NULL);
+        const void *request = &c;
+        ULONG bytes = sizeof(c.flush);
+        VP_STATUS status = rb_gpu_async_begin(gpu, &request, &bytes, 1);
+        if (!status && gpu->asyncFailed) { gpu->asyncFailed = FALSE; ++gpu->memoryFailures; }
+        gpu->queueWait.flipTicks += rb_counter_ticks(NULL) - start;
+        ++gpu->queueWait.flips;
+        return status;
+    }
 }
 
 /* The page's resource, made (with all of the page sent) if the host has none. A
@@ -289,7 +312,8 @@ VP_STATUS rb_memory_primary_present(RB2K_GPU *gpu, ULONG image, ULONG srcX, ULON
     } else {
         status = transfer(gpu, VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D, page, &r);
     }
-    if (!status) status = flush(gpu, page, &r);
+    /* A page that is off the screen is flushed by the flip that shows it. */
+    if (!status && page == gpu->memoryVisible) status = flush(gpu, page, &r);
     if (status) { ++gpu->memoryFailures; return status; }
     ++gpu->memoryPresents;
     return NO_ERROR;

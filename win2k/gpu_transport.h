@@ -175,6 +175,11 @@ typedef struct {
      * frame's words are written once, where the host reads them. */
     RB2K_DMA_SEGMENT d7Packets[RB2K_D7_FLIGHT_SLOTS + 1];
     ULONG d7Fill;
+    /* Requests sent together and not waited for (rb_gpu_async_begin): how many are still
+     * unanswered, whether one was refused, and their buffer. */
+    ULONG asyncPending;
+    BOOLEAN asyncFailed;
+    RB2K_DMA_SEGMENT asyncDma;
     RB2K_D7_FLIGHT d7Flight;
     ULONG d7Next;
     BOOLEAN d7WaitCurrent;
@@ -289,6 +294,9 @@ VP_STATUS rb_gpu_submit_extents(RB2K_GPU *gpu, const void *request, ULONG bytes,
                                 const RB2K_GPU_EXTENT *extents, ULONG count,
                                 void *reply, ULONG capacity, PULONG received);
 ULONG *rb_gpu_scene_words(RB2K_GPU *gpu);
+VP_STATUS rb_gpu_async_begin(RB2K_GPU *gpu, const void *const *requests, const ULONG *bytes, ULONG count);
+BOOLEAN rb_gpu_async_pending(RB2K_GPU *gpu);
+VP_STATUS rb_gpu_async_wait(RB2K_GPU *gpu);
 VP_STATUS rb_gpu_submit_scene(RB2K_GPU *gpu, ULONG count, const RB2K_D3D7_COMPLETED *work,
                               BOOLEAN fenced);
 VP_STATUS rb_gpu_poll_scenes(RB2K_GPU *gpu);

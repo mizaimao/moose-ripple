@@ -676,6 +676,45 @@ What was checked before any change of that default (rig, XP, 2 December 2026):
 program, its state and wait reason, its processor times, and the code addresses on its stack
 as module+offset. It is a scan of the stack, not an unwind, so stale addresses can appear.
 
+### The screen flush is not waited for
+
+`D7WAIT` (`d7draw.exe`) now also counts the desktop in memory: a read back as `transfer_us`, an
+upload as `copy_us`, a `RESOURCE_FLUSH` as `flips` and `flip_us`. Those counters showed two
+waited flushes for every frame put on the screen, one after the host copy into the page that
+is off the screen and one after the flip, about 2 ms each in 3DMark03's game tests on the rig.
+The host answers a flush only when its GPU has finished everything drawn into the resource
+and its display has taken the picture, so the guest stood still for that time: 86.8 s of one
+benchmark run.
+
+- A present into a page that is off the screen is no longer flushed; the flip that shows the
+  page flushes it. Alone this changes nothing: the one flush left waits as long as both did
+  (3.06 ms a frame).
+- The flush is sent without waiting for its answer (`rb_gpu_async_begin` in
+  `gpu_transport.c`: up to three requests on their own descriptors of the control queue, which
+  grows from 16 to 32 entries; their answers are collected with the scene packets'). The queue
+  keeps the order. One such group is in flight at a time: the next flush first waits for an
+  unanswered one, which bounds what the guest can queue. A refused flush is counted as a
+  failure at the next one.
+
+Rig, XP, 3DMark03, `ioeventfd=on`, 2 December 2026, one boot each, two runs with the change:
+
+| fps | VGA primary | Mode, flush waited for | Mode, flush not waited for |
+| --- | ---: | ---: | ---: |
+| Wings of Fury | 398.8 | 440.0 | 451.6, 448.0 |
+| Battle of Proxycon | 186.3 | 192.8 | 198.0, 196.9 |
+| Troll's Lair | 158.5 | 163.9 | 168.2, 167.1 |
+| Mother Nature | 173.7 | 171.4 | 178.9, 177.4 |
+| CPU Test 1 | 221.1 | 241.5 | 245.9, 246.6 |
+| CPU Test 2 | 43.8 | 44.5 | 45.8, 44.7 |
+| 3DMarks | 23,990 | 24,696 | 25,465, 25,291 |
+
+The VGA primary's column is the same build; it is unchanged by this (it reads frames back and
+has no flush). Checks with the change: the Direct3D suites against the reference rasterizer
+match the known list in both modes, the DirectDraw probes above are unchanged, 14 frames
+grabbed over VNC 30 s apart through a run show each scene right, skips 0. `glpresent`'s swap
+times in the mode did not move (463 ms for 240 full-screen swaps): the OpenGL cost above is
+not this wait.
+
 ## Experimental GPU presentation for OpenGL
 
 The ordinary renderer downloads a completed frame and passes it to GDI.
