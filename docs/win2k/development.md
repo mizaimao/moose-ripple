@@ -649,15 +649,16 @@ scene moving. The mode stays off by default.
 
 What was checked before any change of that default (rig, XP, 2 December 2026):
 
-- **The benchmark takes 19 s longer in this mode (535.6 against 516.4 s), all of it after the
-  last test.** Frame marks give the same time from the first to the last frame in both modes.
-  After `guiclick` closes the result windows, 3DMark03 ends at once on the VGA primary; in this
-  mode it stays alive with no window and the tool gives up after its 30 s limit. The guest is
-  idle meanwhile, and a thread dump (`pstacks.exe 3DMark03.exe`) shows the program's main
-  thread waiting in its own message loop and no thread in a driver call. Closing again every
-  two seconds, hidden windows included, does not end it; no other process appears. Starting
-  and closing the program without a test run ends it at once. Why a run in this mode leaves
-  it that way is not found.
+- **The benchmark took 19 s longer in this mode (535.6 against 516.4 s), all of it after the
+  last test, and that was the test tool's doing.** `guiclick` sent a close to every window at
+  once, also to 3DMark03's main window while its result dialogs had it disabled. 3DMark03's
+  window loop (3DMark03.exe+0x11204, read with `pstacks`) takes a quit message and returns
+  without passing it on, and the same loop runs under each dialog and as the main loop: a quit
+  that arrives while a dialog's loop still runs is lost, and the program waits with no window
+  left. Which loop got it was a matter of timing, and in this mode it was always the wrong
+  one. `guiclick` now closes only windows a user could close (enabled ones), again every
+  round until the program ends. With that 3DMark03 ends by itself in both modes (516.7 s in
+  the mode, 516.8 s on the VGA primary).
 - **DirectDraw at 8, 16 and 32 bits behaves the same.** `w2kprobe` `/pattern`, `/ddraw`,
   `/ddraw-full`, `/window`, `/flip`, `/flip16`, `/flip8`, `/pattern16`, `/pattern8` and
   `flipcycle` print the same results line for line in both modes.
@@ -670,11 +671,17 @@ What was checked before any change of that default (rig, XP, 2 December 2026):
   not mix. The mode used to switch the GPU desktop off; now a GPU desktop asked for by name
   keeps the desktop in VGA memory. With both set, 1920×1080 is not offered and
   `RIPPLE_GL_PRESENT=1` presents from the GPU in a window (`glpresent` passes).
-- Windows 2000 has not been run in this mode since the pacing.
+- **Windows 2000 SP4 passes the same in both modes** (nano, headless, with the flush change
+  below): the Direct3D suites, the Direct3D 7 paths and the install from the first boot. No
+  timed run and no OpenGL or indexed DirectDraw probes there yet.
 
 `pstacks.exe <program.exe>` (`win2k/tools/pstacks.c`) prints, for each thread of a running
 program, its state and wait reason, its processor times, and the code addresses on its stack
 as module+offset. It is a scan of the stack, not an unwind, so stale addresses can appear.
+After the threads it lists the program's top-level windows, hidden ones too, with owner and
+whether each is enabled. `pstacks.exe <program.exe> <hex offset> <hex bytes>` prints the
+program's own code at that offset as hex (up to 0x1000 bytes), for a disassembler on the host
+(`objdump -D -b binary -m i386`).
 
 ### The screen flush is not waited for
 
