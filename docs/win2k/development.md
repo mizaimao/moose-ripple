@@ -623,6 +623,31 @@ On XP under KVM on the Intel host, with the host alone:
 
 Windows 2000 has not been checked with the switch on yet.
 
+
+### A flip chain's frames at the screen's rate
+
+A Direct3D present to the desktop in memory used to make the host copy every frame the program
+drew into the page's resource and flush it, where the VGA primary shows about 60 frames a
+second and holds the rest (`present` in `gpu_surface.c`). With that pacing in the default path
+and not here, the mode had become the slower one: on the rig 3DMark03's Wings of Fury ran at
+265.8 fps against 406.5.
+
+The same pacing now covers both. A whole-page present of a live chain is held until one is
+due; a due one is copied by the host into the page that is off the screen
+(`rb_memory_primary_present`) and that page goes on the screen (`rb_memory_primary_flip`).
+Windows is told the page it last flipped to (`logicalPage`), the program's flip of a page it
+only presented to changes nothing else, and a page the processor is about to read or write
+first gets the newest frame presented to it and then comes back from its resource
+(`RB2K_RVD_OP_PRIMARY_READ`). Nothing is read back for the screen.
+
+Rig, XP, 3DMark03, `ioeventfd=on`, one boot, 2 December 2026, this mode against the VGA primary:
+Wings of Fury 437.7 against 404.8 fps, Battle of Proxycon 192.6 against 186.8, Troll's Lair
+163.6 against 159.4, Mother Nature 171.4 against 173.7, CPU Test 1 240.9 against 223.4, CPU
+Test 2 44.4 against 44.3, 24,663 against 24,098 3DMarks. Frame marks show 60.0 screen updates
+a second in the game tests and CPU Test 1, and frames grabbed over VNC 1.5 s apart show the
+scene moving. The whole benchmark took 19 s longer in this mode (535.6 against 516.4 s); what
+outside the timed scenes is slower is not found yet. The mode stays off by default.
+
 ## Experimental GPU presentation for OpenGL
 
 The ordinary renderer downloads a completed frame and passes it to GDI.

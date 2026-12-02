@@ -330,7 +330,10 @@ static VP_STATUS scanout_info(ADAPTER *a, RB2K_DD_FLIP_INFO *info)
         info->pitch = info->width * sizeof(ULONG);
         info->pageBytes = info->pitch * info->height;
         info->pageCount = 2 * info->pageBytes <= a->gpu.memoryBytes ? 2 : 1;
-        info->visiblePage = a->gpu.memoryVisible;
+        /* A paced chain shows frames in whichever page is off the screen: Windows is told the
+         * page it last flipped to (as below for the VGA primary). */
+        info->visiblePage = a->gpu.memoryChain && a->gpu.presentIntervalUs && a->gpu.presentDefer ?
+                            a->gpu.logicalPage : a->gpu.memoryVisible;
         info->yOffset = info->visiblePage * info->height;
         info->flips = a->flips;
         return NO_ERROR;
@@ -366,9 +369,17 @@ static VP_STATUS select_page(ADAPTER *a, ULONG page, const RB2K_DD_FLIP_INFO *in
     if (page >= info->pageCount) return ERROR_INVALID_PARAMETER;
     if (a->gpu.memoryWidth) {
         VP_STATUS status;
-        if (page == info->visiblePage) return NO_ERROR;
+        /* As below: a paced chain puts frames on the screen itself. */
+        if (a->gpu.memoryChain && a->gpu.presentIntervalUs && a->gpu.presentDefer && !a->gpu.cpuPage[page]) {
+            a->gpu.logicalPage = page;
+            ++a->flips;
+            return NO_ERROR;
+        }
+        a->gpu.presentHeld = FALSE;
+        a->gpu.logicalPage = page;
+        if (page == a->gpu.memoryVisible) { a->gpu.visiblePage = page; return NO_ERROR; }
         status = rb_memory_primary_flip(&a->gpu, page);
-        if (!status) ++a->flips;
+        if (!status) { a->gpu.visiblePage = page; ++a->flips; }
         return status;
     }
     /* A paced chain (gpu_surface.c) puts frames on the screen itself; the flip of a page the
@@ -487,6 +498,7 @@ static VP_STATUS release_pages(ADAPTER *a, BOOLEAN keepView)
     /* The chain ends: nothing held is shown any more, the desktop's page comes back. */
     a->gpu.presentHeld = a->gpu.newestValid = FALSE;
     a->gpu.chainLive = FALSE;
+    a->gpu.cpuPage[0] = a->gpu.cpuPage[1] = TRUE;   /* the flip back to page 0 below is a real one */
     if (!scanout_info(a, &info)) {
         status = select_page(a, 0, &info);
         if (!status) clear_back_page(a, &info);
