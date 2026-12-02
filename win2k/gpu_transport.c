@@ -297,6 +297,10 @@ VP_STATUS rb_gpu_start(RB2K_GPU *gpu, RB2K_GPU_RESULT *result)
     VideoPortZeroMemory(gpu->dma, gpu->allocated < bytes ? DmaBytes : bytes);
     gpu->index = gpu->usedIndex = gpu->cursorIndex = 0;
     gpu->d7Next = 0;
+    /* Packet buffer 0 takes the first frame; each flight slot starts with one of the others. */
+    gpu->d7Fill = 0;
+    gpu->d7Frame.open.words = NULL;
+    for (i = 0; i < RB2K_D7_FLIGHT_SLOTS; ++i) gpu->d7Submitted[i].buffer = i + 1;
     gpu->fence = gpu->fenceDone = 0;
     gpu->doorbell = configure_queue(gpu, 0, QueueEntries, 0);
     if (!gpu->doorbell) return ERROR_INVALID_DATA;
