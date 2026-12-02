@@ -115,7 +115,8 @@ qemu-system-x86_64 \
 of waiting for QEMU; the device's default is off. It is in every QEMU line we recommend: with
 our Windows drivers on the same device it is worth 5 to 7% in 3DMark03's CPU tests on XP and
 about 2% on Windows 98 (KVM). Under Snow Leopard its gain is not measured. Proxmox's
-`vga: virtio-gl` and UTM's display card choice leave it off.
+`vga: virtio-gl` and UTM's display card choice leave it off; on Proxmox the line
+`args: -global virtio-vga-gl.ioeventfd=on` in the VM's configuration sets it.
 
 `-display gtk,gl=on` works too, but with display scaling above 100% (WSLg on a 4K screen, for
 example) its pointer lands away from where you click. Proxmox uses `-display egl-headless,gl=core`
