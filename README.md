@@ -18,6 +18,13 @@ leaves a gap to a real card. Shared as-is: I'm not able to answer issues or revi
 *Snow Leopard in a UTM window on an Apple-silicon Mac, recorded from the Mac's screen: adding a
 Dashboard widget sets off the ripple, drawn by the Mac's GPU.*
 
+| Windows 98 SE | Windows XP |
+|:---:|:---:|
+| ![The Quake III Arena demo in Windows 98 SE, in a QEMU window on a Linux desktop](media/win98-quake3-qemu-window.avif) | ![3DMark03's Troll's Lair in Windows XP, in a QEMU window on a Linux desktop](media/xp-3dmark03-qemu-window.avif) |
+| The Quake III Arena demo | 3DMark03's Troll's Lair |
+
+*Both in a QEMU window on a Linux host (Intel Iris Xe).*
+
 ## Against a real card
 
 | Guest | Benchmark | GeForce 9600 GT | moose-ripple on Intel UHD 630 | Of the card |
@@ -85,20 +92,12 @@ desktop, DirectDraw, Direct3D 7, 8 and 9 (pixel shaders up to 2.0) and OpenGL on
 Unreal Tournament and Half-Life: Uplink. Releases `win9x-vX.Y.Z`;
 [install guide](https://github.com/mizaimao/moose-ripple/blob/windows/docs/win9x/display-driver.md).
 
-![Quake III Arena's demo in Windows 98 SE, in a QEMU window on a Linux desktop](media/win98-quake3-qemu-window.webp)
-
-*The Quake III Arena demo in Windows 98 SE, in a QEMU window on a Linux host (Intel Iris Xe).*
-
 ### Windows 2000 and XP
 
 32-bit Windows 2000 and Windows XP: the desktop, DirectDraw, Direct3D 7, 8 and 9 (pixel shaders
 up to 2.0) and OpenGL on the host GPU. 3DMark 2001 SE, 03 and 05 run to the end on XP, every
 3DMark03 test checked against Microsoft's reference rasterizer and a GeForce 9600 GT. Releases
 `win2k-vX.Y.Z`; [install guide](https://github.com/mizaimao/moose-ripple/blob/windows/docs/win2k/install.md).
-
-![3DMark03's Troll's Lair in Windows XP, in a QEMU window on a Linux desktop](media/xp-3dmark03-qemu-window.webp)
-
-*3DMark03's Troll's Lair in Windows XP, in a QEMU window on a Linux host (Intel Iris Xe).*
 
 ### Windows Vista and 7
 
