@@ -2780,8 +2780,12 @@ u32 __cdecl vgpu_cursor_shape(const struct cursor_shape *shape)
     }
     if (shape->planes != 1 || shape->bits != 1 || shape->cx <= 0 || shape->cy <= 0 ||
         shape->cx > CURSOR_SIZE || shape->cy > CURSOR_SIZE || shape->width_bytes * 8 < shape->cx ||
-        shape->width_bytes > CURSOR_SIZE / 8 * 2)
+        shape->width_bytes > CURSOR_SIZE / 8 * 2) {
+        cursor_on = 0;                          /* a colour pointer: the DIB engine draws it, */
+        cursor_serial++;                        /* and ours leaves the screen */
+        queue_refresh(1);
         return 0;
+    }
     and_mask = (const u8 *)(shape + 1);
     xor_mask = and_mask + shape->width_bytes * shape->cy;
     zero(cursor_next, sizeof(cursor_next));

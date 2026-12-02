@@ -16,13 +16,26 @@ driver ([mesa.md](mesa.md)) and `rippledd.dll` ([directdraw.md](directdraw.md)).
 - Changing resolution and colour depth from Display Properties without a restart.
 - A full-screen DOS session and back (Alt+Enter): the VDD (Windows' virtual display device)
   tells the driver, which sets its mode again and has Windows repaint.
-- The pointer is the DIB engine's software pointer (colour and animated pointers included).
+- The pointer is drawn by the host on its cursor plane (#263, 2026-12-02): SetCursor hands its
+  shape to the mini-VDD (`RVD_CURSOR_SHAPE`, ES:DI = the CURSORSHAPE), which sends it as a 64x64
+  image, and MoveCursor's position goes out at once as one small request on virtio-gpu's cursor
+  queue (`RVD_CURSOR_MOVE`). Before, the pointer was the DIB engine's software pointer, drawn
+  into the frame buffer, so it moved only as often as the desktop was copied to the host (about
+  27 a second in UTM, fewer under load: #344). Monochrome pointers only; a colour pointer, or a
+  mini-VDD that doesn't answer "RVD3", leaves the pointer to the DIB engine as before. Pixels that
+  turn the screen's colour over (the I-beam) are drawn black. The mini-VDD takes the pointer off
+  the screen for a full-screen DOS session (not yet checked, nor the colour-pointer fallback).
+  Checked on nano (the host's pointer image over VNC,
+  no pointer in the frame buffer, moves arriving) and in UTM 5.0.8 (moves arriving, no pointer in
+  the frame buffer; UTM's own picture leaves its cursor out, so the feel is Frank's to judge).
+  The debug port says "r9x: the pointer is the host's" and "rvd: the pointer is on the host's
+  cursor plane".
 
 - A DOS session in a window, and installing a monitor, leave the screen alone: the mini-VDD
   (`win9x/minivdd/`, below) keeps the video BIOS off the card's mode-setting ports.
 
 Not there yet: hardware drawing (everything is the DIB engine in software, which QEMU makes fast
-enough for a desktop) and a hardware pointer. DirectDraw and Direct3D: [directdraw.md](directdraw.md).
+enough for a desktop). DirectDraw and Direct3D: [directdraw.md](directdraw.md).
 
 ## Restart and Shut Down ended in a blue screen (found and fixed 2026-11-16)
 
