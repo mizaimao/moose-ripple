@@ -66,6 +66,12 @@ The parts on each guest:
 | Windows 2000 and XP | `rb2kdisp.dll` (display driver: DirectDraw and Direct3D, translated by our own code) and `ripplegl.dll` (OpenGL, Mesa) | `rb2kmp.sys`, the miniport |
 | Windows Vista and 7 | `viogpu_d3d10.dll` (Direct3D 9 and 10, Mesa) and `viogpu_wgl.dll` (OpenGL, Mesa) | `viogpu3d.sys`, a WDDM driver |
 
+Where you write QEMU's arguments yourself, give the card `ioeventfd=on`
+(`-device virtio-vga-gl,ioeventfd=on`), for every guest: a notification from the guest then
+returns at once instead of waiting for QEMU, which leaves it off by default. Measured with KVM
+in 3DMark03: 5 to 7% in the CPU tests on Windows XP, about 2% on Windows 98; not measured on
+Vista, 7 and Snow Leopard, nor under emulation without KVM.
+
 ## Snow Leopard
 
 Mac OS X 10.6.8 with Quartz Extreme: the whole screen composited on the GPU, the translucent menu
