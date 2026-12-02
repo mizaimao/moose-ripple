@@ -2054,3 +2054,21 @@ The original freeze remains unexplained.
   a ring 0 thread handle, which sits 0x50 bytes after the owner's thread information block
   (each thread's line shows it). `GetThreadSelectorEntry`, which finds that block, itself
   waits for the 16-bit lock, so dbgrun asks once per thread, early.
+
+### Texture stage state goes to OpenGL only when it changes (2026-12-02)
+
+Before a draw whose stage state or textures had changed, the HAL wrote the state of all eight
+fixed-function units to OpenGL again: seven sampler parameters for every texture it bound,
+the combiner of every stage in use (some fifteen `glTexEnv` calls each) and a disable for every
+stage that was off already, about a hundred calls a time, nearly all of them repeating what
+OpenGL had. Stack samples of 3DMark03's Wings of Fury (600 on the reference host and 600 on
+a second host) showed those calls and what Mesa does behind them in the frame. Now
+
+- a texture's OpenGL object remembers the sampler state it was last given (`sampler_same`),
+- each unit remembers its combiner (operations, arguments, texture factor) and whether its 2D
+  target is on, and a stage that has not changed costs no OpenGL call at all.
+
+The fog unit is set by its own function and counts as unknown afterwards. Reference host,
+Windows 98, USB controller off, one run each: Wings of Fury 493.8 to 518.4 fps, CPU test 1
+270.1 to 275.3, vertex shader test 147.1 to 153.4, 3DMarks 29,774 to 30,008; the other game
+tests (limited by that host's GPU) and CPU test 2 unchanged.
