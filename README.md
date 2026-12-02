@@ -85,7 +85,7 @@ desktop, DirectDraw, Direct3D 7, 8 and 9 (pixel shaders up to 2.0) and OpenGL on
 Unreal Tournament and Half-Life: Uplink. Releases `win9x-vX.Y.Z`;
 [install guide](https://github.com/mizaimao/moose-ripple/blob/windows/docs/win9x/display-driver.md).
 
-![Quake III Arena's demo in Windows 98 SE, in a QEMU window on a Linux desktop](media/win98-quake3-qemu-window.webp)
+![Quake III Arena's demo in Windows 98 SE, in a QEMU window on a Linux desktop](media/win98-quake3-qemu-window.avif)
 
 *The Quake III Arena demo in Windows 98 SE, in a QEMU window on a Linux host (Intel Iris Xe).*
 
@@ -96,7 +96,7 @@ up to 2.0) and OpenGL on the host GPU. 3DMark 2001 SE, 03 and 05 run to the end 
 3DMark03 test checked against Microsoft's reference rasterizer and a GeForce 9600 GT. Releases
 `win2k-vX.Y.Z`; [install guide](https://github.com/mizaimao/moose-ripple/blob/windows/docs/win2k/install.md).
 
-![3DMark03's Troll's Lair in Windows XP, in a QEMU window on a Linux desktop](media/xp-3dmark03-qemu-window.webp)
+![3DMark03's Troll's Lair in Windows XP, in a QEMU window on a Linux desktop](media/xp-3dmark03-qemu-window.avif)
 
 *3DMark03's Troll's Lair in Windows XP, in a QEMU window on a Linux host (Intel Iris Xe).*
 
