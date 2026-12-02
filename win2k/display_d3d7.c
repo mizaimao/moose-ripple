@@ -3171,7 +3171,7 @@ typedef struct {
 } TL_SOURCE;
 
 static BOOL stream_tl(D7_CONTEXT *c, const PRIMS *p, const BYTE *base, const DD_SLOT *target,
-                      const TL_SOURCE *src, HRESULT *hr);
+                      const TL_SOURCE *src, ULONG low, ULONG high, HRESULT *hr);
 
 static HRESULT shader_triangles(D7_CONTEXT *c, const PRIMS *p)
 {
@@ -3332,7 +3332,7 @@ static HRESULT shader_triangles(D7_CONTEXT *c, const PRIMS *p)
             TL_SOURCE src;
             src.diffuse = diffuse; src.specular = specular; src.fog = fogAt;
             src.coordOffsets = coordOffset; src.coordSizes = coordFloats; src.fixed = fixed;
-            if (stream_tl(c, p, base, s, &src, &hr)) return hr;
+            if (stream_tl(c, p, base, s, &src, low, high, &hr)) return hr;
         }
         for (t = 0; t < p->primitives; ++t) {
             ULONG *out = draw->vertices + count * words;
@@ -4193,6 +4193,38 @@ static ULONG arena_copy(D7_CONTEXT *c, ULONG target, ULONG kind, const BYTE *dat
     return c->arenas[kind].host ? at : ~0UL;
 }
 
+/* Room in the draw queue for an upload of at most `most` bytes into the arena, to be filled where
+ * it lies (arena_room has been asked for most + 3 bytes): streamed vertices are built there
+ * instead of in a scratch array that is then copied (3DMark03's CPU Test 2 streams 16 to 24 MB a
+ * frame). arena_filled closes it with the bytes written; until then nothing is queued. */
+static BYTE *arena_fill(D7_CONTEXT *c, ULONG target, ULONG kind, ULONG most, ULONG align, ULONG *at)
+{
+    *at = (c->arenas[kind].used + align - 1) / align * align;
+    if (!c->arenas[kind].host || most > UploadBytes || *at > ArenaBytes || most > ArenaBytes - *at ||
+        FAILED(make_draw_room(c->display, target, sizeof(RB2K_D8_UPLOAD_HEADER) + ((most + 3) & ~3UL)))) return NULL;
+    return drawQueue + drawQueueBytes + sizeof(ULONG) + sizeof(RB2K_D8_UPLOAD_HEADER);
+}
+static void arena_filled(D7_CONTEXT *c, ULONG target, ULONG kind, ULONG at, ULONG bytes)
+{
+    DISPLAY *d = c->display;
+    RB2K_D8_UPLOAD_HEADER *u = (RB2K_D8_UPLOAD_HEADER *)(drawQueue + drawQueueBytes + sizeof(ULONG));
+    ULONG padded = (bytes + 3) & ~3UL, size = sizeof(*u) + padded;
+    *(ULONG *)(drawQueue + drawQueueBytes) = size | RB2K_D8_UPLOAD;
+    u->target = target;
+    u->buffer = c->arenas[kind].host;
+    u->offset = at;
+    u->bytes = bytes;
+    while (bytes < padded) ((BYTE *)(u + 1))[bytes++] = 0;
+    drawQueueBytes += sizeof(ULONG) + size;
+    c->arenas[kind].used = at + u->bytes;
+#if RB2K_DEVCHECKS
+    ++batchStats.uploads;
+#endif
+    c->queued = TRUE;
+    ++d->d7draw.hostUploads;
+    d->d7draw.hostUploadBytes += u->bytes;
+    host_log(d, RB2K_HOST_LOG_UPLOAD, u->buffer, at, u->bytes, target, *(const ULONG *)(u + 1), 0, 0);
+}
 static ULONG arena_put(D7_CONTEXT *c, ULONG target, ULONG kind, const BYTE *data, ULONG bytes, ULONG align)
 {
     ULONG at;
@@ -4314,14 +4346,20 @@ static ULONG tl_layout_program(D7_CONTEXT *c, const TL_SOURCE *src, ULONG sets)
 enum { TlCacheSlots = 512, TlScratchLimit = 2 << 20 };
 static struct { ULONG draw, source, slot; } tlCache[TlCacheSlots];
 static ULONG tlDraw;
+/* For a draw with 16-bit indices whose range is not much wider than its index count: the place
+ * each source vertex has been given, by its distance from the lowest index (0xffff: none yet).
+ * One load and one compare an index, and no vertex sent twice (the hashed table above, still
+ * used for the other draws, sends a vertex again after a collision). (CPU Test 2 of 3DMark03: the per-index loop was 9 to 11% of the guest processor.) */
+static WORD tlPlace[65536];
 
 static BOOL stream_tl(D7_CONTEXT *c, const PRIMS *p, const BYTE *base, const DD_SLOT *target,
-                      const TL_SOURCE *src, HRESULT *hr)
+                      const TL_SOURCE *src, ULONG low, ULONG high, HRESULT *hr)
 {
     RB2K_D3D8_DRAW *draw = &c->draw8;
     RB2K_D8_BUFFER_DRAW bd;
-    ULONG sets = draw->coordSets, words = 6 + 4 * sets, input, size, k, i, n = 0, program = 0, vertexAt, indexAt = 0;
-    BOOL indexed = p->indices || p->indices32, own = FALSE;
+    ULONG sets = draw->coordSets, words = 6 + 4 * sets, input, size, k, i, n = 0, program = 0, vertexAt = 0, indexAt = 0;
+    ULONG *inPlace = NULL, *vertices;
+    BOOL indexed = p->indices || p->indices32, own = FALSE, placed = FALSE;
     WORD *indices;
     if (p->primitives > 0xffff) return FALSE;
     /* The vertices go as the runtime made them where that can be drawn as it is: one copy of each
@@ -4348,8 +4386,33 @@ static BOOL stream_tl(D7_CONTEXT *c, const PRIMS *p, const BYTE *base, const DD_
         c->tlScratchBytes = room;
     }
     indices = (WORD *)(c->tlScratch + input * words);
+    /* Built in the draw queue where that can be: room for the vertices and the indices is made
+     * first, so that nothing has to be given up after the vertices are in. */
+    if (own && arena_room(c, RB2K_D8_BUFFER_VERTEX, input * words * sizeof(ULONG) + 3) &&
+        (!indexed || arena_room(c, RB2K_D8_BUFFER_INDEX, input * sizeof(WORD) + 1)))
+        inPlace = (ULONG *)arena_fill(c, draw->target, RB2K_D8_BUFFER_VERTEX, input * words * sizeof(ULONG), 4, &vertexAt);
+    vertices = inPlace ? inPlace : c->tlScratch;
+    if (own && p->indices && high >= low && high - low < 0xffff && high - low < 4 * input + 64) {
+        const WORD *ix = p->indices;
+        const BYTE *first = base + low * p->streamStride;
+        ULONG *out = vertices, stride = p->streamStride;
+        RtlFillMemory(tlPlace, (high - low + 1) * sizeof(WORD), 0xff);
+        for (i = 0; i < input; ++i) {
+            ULONG k = ix[i] - low;
+            WORD place = tlPlace[k];
+            if (place == 0xffff) {
+                const ULONG *v = (const ULONG *)(first + k * stride);
+                tlPlace[k] = place = (WORD)n++;
+                for (k = 0; k < words; ++k) out[k] = v[k];
+                if (bad_position((const RB2K_D3D7_VERTEX *)out)) return FALSE;
+                out += words;
+            }
+            indices[i] = place;
+        }
+        placed = TRUE;
+    }
     if (++tlDraw == 0) { RtlZeroMemory(tlCache, sizeof(tlCache)); ++tlDraw; }
-    for (i = 0; i < input; ++i) {
+    for (i = 0; !placed && i < input; ++i) {
         ULONG key = p->indices ? p->indices[i] : p->indices32 ? p->indices32[i] : i;
         ULONG slot = key % TlCacheSlots, *out;
         const BYTE *v;
@@ -4364,7 +4427,7 @@ static BOOL stream_tl(D7_CONTEXT *c, const PRIMS *p, const BYTE *base, const DD_
             indices[i] = (WORD)n;
         }
         v = base + key * p->streamStride;
-        out = c->tlScratch + n++ * words;
+        out = vertices + n++ * words;
         if (own) {
             for (k = 0; k < words; ++k) out[k] = ((const ULONG *)v)[k];
             if (bad_position((const RB2K_D3D7_VERTEX *)out)) return FALSE;
@@ -4388,7 +4451,8 @@ static BOOL stream_tl(D7_CONTEXT *c, const PRIMS *p, const BYTE *base, const DD_
     size = n * words * sizeof(ULONG);
     if (!program || !arena_room(c, RB2K_D8_BUFFER_VERTEX, size + 3) ||
         (indexed && !arena_room(c, RB2K_D8_BUFFER_INDEX, input * sizeof(WORD) + 1))) return FALSE;
-    vertexAt = arena_copy(c, draw->target, RB2K_D8_BUFFER_VERTEX, (const BYTE *)c->tlScratch, size, 4);
+    if (inPlace) arena_filled(c, draw->target, RB2K_D8_BUFFER_VERTEX, vertexAt, size);
+    else vertexAt = arena_copy(c, draw->target, RB2K_D8_BUFFER_VERTEX, (const BYTE *)c->tlScratch, size, 4);
     if (indexed) indexAt = arena_copy(c, draw->target, RB2K_D8_BUFFER_INDEX, (const BYTE *)indices, input * sizeof(WORD), 2);
     if (vertexAt == ~0UL || indexAt == ~0UL) { *hr = DDERR_GENERIC; return TRUE; }
     RtlZeroMemory(&bd, sizeof(bd));

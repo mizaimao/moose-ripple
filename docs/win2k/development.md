@@ -3083,6 +3083,25 @@ flip. `d9full readback` checks every RGB pixel in eight changing frames per back
 with an offscreen render-target read between flips. Run the fullscreen checks with the test
 window in front.
 
+### Streamed vertices are built in the draw queue
+
+3DMark03's CPU Test 2 streams 16 to 24 MB of transformed vertices a frame in 2,400 to 5,300
+uploads (rig profile, `D8HOST upload_bytes`), and each byte was copied three times in the
+guest: from the runtime's array into a scratch array (`stream_tl`), from there into an upload
+record of the draw queue, and by the miniport into the host command packet. `stream_tl` now
+asks the queue for the room first (`arena_fill`), builds the vertices there and closes the
+record with what it wrote (`arena_filled`); the scratch array is left for draws whose vertices
+would not fit one upload record (32 KiB) and for the repacked layout.
+
+A draw with 16-bit indices also finds each vertex's place through a table indexed by the
+index's distance from the draw's lowest index (`tlPlace`, cleared for the draw's range) instead
+of the 512-entry hashed table: one load and one compare an index, and no vertex is sent twice
+after a collision. It is used when the range is not much wider than the index count (four
+times and 64); other draws keep the hashed table.
+
+Rig, XP, 3DMark03, one clock-only run each, before to after: CPU Test 1 197.9 to 206.0 fps, CPU
+Test 2 37.8 to 39.8; the game tests do not change (Wings of Fury 379.7 and 378.5).
+
 ### The draw queue goes to the miniport by its address
 
 The display driver gathers draw records and vertex uploads in a queue of up to 256 KiB and
