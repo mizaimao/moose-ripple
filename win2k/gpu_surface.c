@@ -196,20 +196,8 @@ static VP_STATUS present(RB2K_GPU *gpu, const RB2K_IMAGE *image, const RB2K_DD_P
         p->width > primary->width || p->height > primary->height ||
         p->dstX > primary->width - p->width || p->dstY > rows - p->height)
         return ERROR_INVALID_PARAMETER;
-    if (gpu->memoryWidth && !solid) {
-        /* The desktop in guest memory: the host copies the frame (gpu_primary.c). */
-        RB2K_RECT to;
-        VP_STATUS status;
-        to.left = p->dstX;
-        to.top = p->dstY;
-        to.right = p->dstX + p->width;
-        to.bottom = p->dstY + p->height;
-        status = rb_memory_primary_present(gpu, image->id, p->srcX, p->srcY, &to);
-        if (!status) ++gpu->presents;
-        return status;
-    }
     page = p->dstY >= primary->height ? 1 : 0;
-    if (mode == PresentAsked && gpu->chainLive) {
+    if (mode == PresentAsked && (gpu->chainLive || gpu->memoryChain)) {
         /* A whole page of a live chain is paced; anything else is copied where it was asked,
          * and that page's next flip is a real one. */
         BOOLEAN whole = !solid && gpu->presentIntervalUs && gpu->presentDefer && !p->srcX && !p->srcY &&
@@ -251,6 +239,35 @@ static VP_STATUS present(RB2K_GPU *gpu, const RB2K_IMAGE *image, const RB2K_DD_P
         moved = *p;
         moved.dstY = (1 - gpu->visiblePage) * primary->height;
         p = &moved;
+    }
+    if (gpu->memoryWidth && !solid) {
+        /* The desktop in guest memory: the host copies the frame into the page's resource
+         * (gpu_primary.c), nothing is read back. A paced chain's frame goes, like on the VGA
+         * primary, into the page that is off the screen, which then goes on the screen: at the
+         * screen's rate and not once for every frame the program draws. */
+        RB2K_RECT to;
+        VP_STATUS status;
+        to.left = p->dstX;
+        to.top = p->dstY;
+        to.right = p->dstX + p->width;
+        to.bottom = p->dstY + p->height;
+        status = rb_memory_primary_present(gpu, image->id, p->srcX, p->srcY, &to);
+        if (status) return status;
+        ++gpu->presents;
+        if (mode == PresentShow) {
+            ULONG back = 1 - gpu->visiblePage;
+            LONGLONG hz = 0, now = rb_counter_ticks(&hz), interval = hz > 0 ? hz * gpu->presentIntervalUs / 1000000 : 0;
+            status = rb_memory_primary_flip(gpu, back);
+            if (status) return status;
+            gpu->visiblePage = back;
+            gpu->presentDue = !interval ? 0 : !gpu->presentDue || now - gpu->presentDue > interval ?
+                              now + interval : gpu->presentDue + interval;
+            gpu->pageSerial[back] = gpu->presentSerial;
+            gpu->presentHeld = FALSE;
+            ++gpu->queueWait.presentsShown;
+            frame_mark(gpu, 'U');
+        } else if (mode == PresentPage) gpu->pageSerial[page] = gpu->presentSerial;
+        return NO_ERROR;
     }
     if (solid) {
         ULONG i, color = image->defined ? image->color : 0;
@@ -324,7 +341,7 @@ VP_STATUS rb_gpu_present_catch_up(RB2K_GPU *gpu)
         RB2K_IMAGE *image = find_image(gpu, p.source);
         gpu->presentHeld = FALSE;
         gpu->presentCache = 0;
-        if (image && !image->frameFailed && gpu->ready && gpu->chainLive) {
+        if (image && !image->frameFailed && gpu->ready && (gpu->chainLive || gpu->memoryChain)) {
             status = present(gpu, image, &p, PresentShow);
             if (!status) ++gpu->queueWait.presentsLate;
         }
@@ -339,7 +356,7 @@ VP_STATUS rb_gpu_present_catch_up(RB2K_GPU *gpu)
 VP_STATUS rb_gpu_present_page(RB2K_GPU *gpu, ULONG page)
 {
     VP_STATUS status = rb_gpu_present_catch_up(gpu);
-    if (!gpu->chainLive || page > 1) return status;
+    if ((!gpu->chainLive && !gpu->memoryChain) || page > 1) return status;
     if (!status && gpu->newestValid && gpu->newestPage == page && gpu->pageSerial[page] != gpu->presentSerial) {
         RB2K_DD_PRESENT p = gpu->presentPending;
         RB2K_IMAGE *image = find_image(gpu, p.source);
