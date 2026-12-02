@@ -2550,15 +2550,119 @@ static u32 present_image(const struct rvd_present *p, u32 process)
    capture) find a recent picture, and the desktop copy only sends rows where that memory
    changed, which the next window frame covers again. Display updates are paced like
    full-screen ones; the desktop tick sends what is left when the program stops. */
-/* VIRGL_CCMD_BLIT. Rows, as seen with QEMU 10.0 and virglrenderer 1.1.0: the host's blit counts
-   the desktop image's rows from the bottom of the screen, so a straight copy of a picture comes
-   out upside down. Mesa therefore turns the window's image over as it makes it (top row last),
-   and both rectangles are given counted from the bottom. Checked with a banded test picture. */
+/* VIRGL_CCMD_BLIT. Rows: the window's image is an OpenGL picture, its top row last. Hosts differ
+   in how a blit counts rows in the desktop image, which QEMU makes with its top row first:
+   - QEMU 10.0 with virglrenderer 1.1.0 (Linux, Intel): both rectangles are counted from the
+     bottom, and the host turns the copy over itself.
+   - UTM on macOS (its own virglrenderer, over ANGLE): the desktop's rows are counted from the
+     top and the copy keeps the order of rows it finds, so the picture came out upside down and
+     40 rows too low (#345). There the source rectangle is given turned over (from its top row
+     downwards: a negative height).
+   window_rows() finds out which, once, by copying one row between two small images of the same
+   kinds and reading the result back. Checked with tools/win9x/glband on both hosts. */
 #define VIRGL_BLIT          16
 #define VIRGL_BLIT_WORDS    21      /* mask/filter, scissor x2, then dst and src: res, level, format,
                                        x, y, z, w, h, d */
 #define DESKTOP_FORMAT      2       /* VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM, as make_desktop creates it */
 static u32 win_image, last_win_flush, window_frames, win_logged_ctx, win_logged_count;
+
+#define PROBE_SRC   (MAX_BUFFERS + 1 + DESKTOP_SLOTS)   /* window_rows()'s two images */
+#define PROBE_DST   (PROBE_SRC + 1)
+#define PROBE_DARK  0x40404040UL                        /* the same in every channel order */
+#define PROBE_LIGHT 0xC0C0C0C0UL
+static int win_rows_down = -1;  /* 1: rows counted from the top, the copy turned over by us */
+
+/* 1 when the host counts the desktop's rows from the top and copies rows as they are; 0 when it
+   counts from the bottom and turns the copy over itself (and when the check can't tell). The
+   source is a 4x2 image like the window's (its format, a render target), dark in its first row
+   in memory and light in its second; the destination a 4x2 image made as the desktop is. Row 0
+   is copied to row 0. Read back, the dark row is the destination's first (top) row on a host
+   that takes rows as they are, its second on one that turns them over. */
+static int window_rows(u32 ctx, u32 format)
+{
+    struct gpu_resource_create_3d *rc;
+    struct gpu_create_2d *r2;
+    struct gpu_transfer_3d *t;
+    struct gpu_submit *s;
+    u32 *w, *src, *dst, handle, i, made = 0, answer = 0;
+    u8 *mem;
+
+    if (win_rows_down >= 0)
+        return win_rows_down;
+    win_rows_down = 0;
+    mem = (u8 *)vmm_alloc_pages(2, &handle);
+    if (!mem)
+        return 0;
+    src = (u32 *)mem;
+    dst = (u32 *)(mem + 4096);
+    for (i = 0; i < 8; i++) {
+        src[i] = i < 4 ? PROBE_DARK : PROBE_LIGHT;
+        dst[i] = 0;
+    }
+    rc = (struct gpu_resource_create_3d *)request(GPU_CMD_RESOURCE_CREATE_3D, ctx, sizeof(*rc));
+    rc->id = PROBE_SRC;
+    rc->target = 2;                             /* PIPE_TEXTURE_2D */
+    rc->format = format;
+    rc->bind = 2 | 8;                           /* render target, sampler view */
+    rc->width = 4; rc->height = 2; rc->depth = 1; rc->array_size = 1;
+    if (!simple(sizeof(*rc)))
+        goto out;
+    made = 1;
+    if (!attach_backing(PROBE_SRC, mem, 1) || !one_id(GPU_CMD_CTX_ATTACH_RESOURCE, ctx, PROBE_SRC))
+        goto out;
+    r2 = (struct gpu_create_2d *)request(GPU_CMD_RESOURCE_CREATE_2D, 0, sizeof(*r2));
+    r2->id = PROBE_DST;
+    r2->format = DESKTOP_FORMAT;
+    r2->w = 4; r2->h = 2;
+    if (!simple(sizeof(*r2)))
+        goto out;
+    made = 2;
+    if (!attach_backing(PROBE_DST, mem + 4096, 1) ||
+        !one_id(GPU_CMD_CTX_ATTACH_RESOURCE, ctx, PROBE_DST))
+        goto out;
+    t = (struct gpu_transfer_3d *)request(GPU_CMD_TRANSFER_TO_HOST_3D, ctx, sizeof(*t));
+    t->w = 4; t->h = 2; t->d = 1; t->id = PROBE_SRC; t->stride = 16;
+    if (!simple(sizeof(*t)))
+        goto out;
+    t = (struct gpu_transfer_3d *)request(GPU_CMD_TRANSFER_TO_HOST_3D, ctx, sizeof(*t));
+    t->w = 4; t->h = 2; t->d = 1; t->id = PROBE_DST; t->stride = 16;
+    if (!simple(sizeof(*t)))
+        goto out;
+    s = (struct gpu_submit *)request(GPU_CMD_SUBMIT_3D, ctx, sizeof(*s));
+    w = (u32 *)(s + 1);
+    *w++ = VIRGL_BLIT | ((u32)VIRGL_BLIT_WORDS << 16);
+    *w++ = 0xf; *w++ = 0; *w++ = 0;
+    *w++ = PROBE_DST; *w++ = 0; *w++ = DESKTOP_FORMAT; *w++ = 0; *w++ = 0; *w++ = 0;
+    *w++ = 4; *w++ = 1; *w++ = 1;
+    *w++ = PROBE_SRC; *w++ = 0; *w++ = format; *w++ = 0; *w++ = 0; *w++ = 0;
+    *w++ = 4; *w++ = 1; *w++ = 1;
+    s->size = (VIRGL_BLIT_WORDS + 1) * 4;
+    if (!simple(sizeof(*s) + s->size))
+        goto out;
+    t = (struct gpu_transfer_3d *)request(GPU_CMD_TRANSFER_FROM_HOST_3D, ctx, sizeof(*t));
+    t->w = 4; t->h = 2; t->d = 1; t->id = PROBE_DST; t->stride = 16;
+    if (!simple(sizeof(*t)))
+        goto out;
+    answer = 1;
+out:
+    if (made >= 2) {
+        one_id(GPU_CMD_CTX_DETACH_RESOURCE, ctx, PROBE_DST);
+        one_id(GPU_CMD_RESOURCE_UNREF, 0, PROBE_DST);
+    }
+    if (made >= 1) {
+        one_id(GPU_CMD_CTX_DETACH_RESOURCE, ctx, PROBE_SRC);
+        one_id(GPU_CMD_RESOURCE_UNREF, 0, PROBE_SRC);
+    }
+    dbg("rvd: window copy check, rows read back ");
+    dbg_hex(dst[0]); dbg(" "); dbg_hex(dst[4]);
+    if (answer && (dst[0] & 0xFFFFFF) == (PROBE_DARK & 0xFFFFFF) && !(dst[4] & 0xFFFFFF))
+        win_rows_down = 1;
+    dbg(win_rows_down ? ": the host takes rows as they are (UTM)\r\n" :
+        ": the host turns rows over\r\n");
+    if (!stalled)                               /* (else the host may still write there) */
+        vmm_free_pages(handle);
+    return win_rows_down;
+}
 
 static void win_flush(void)
 {
@@ -2589,6 +2693,7 @@ static u32 present_window(const struct rvd_window *p, u32 in_len, u32 process)
     struct gpu_submit *s;
     u32 *w, *words, id, i, age;
     long x0 = (long)p->x, y0 = (long)p->y;
+    int down;
 
     if (!lock)
         return ERROR_NOT_ENOUGH_MEMORY;
@@ -2631,6 +2736,7 @@ static u32 present_window(const struct rvd_window *p, u32 in_len, u32 process)
             return failure();
         win_attached[p->context] = id;
     }
+    down = window_rows(p->context, p->format);
     s = (struct gpu_submit *)request(GPU_CMD_SUBMIT_3D, p->context, sizeof(*s));
     w = words = (u32 *)(s + 1);
     for (i = 0; i < p->count; i++) {
@@ -2650,11 +2756,13 @@ static u32 present_window(const struct rvd_window *p, u32 in_len, u32 process)
         *w++ = 0xf;                              /* RGBA, nearest, no scissor */
         *w++ = 0; *w++ = 0;
         *w++ = id; *w++ = 0; *w++ = DESKTOP_FORMAT;
-        *w++ = (u32)l; *w++ = display_h - (u32)bt; *w++ = 0;
+        *w++ = (u32)l; *w++ = down ? (u32)t : display_h - (u32)bt; *w++ = 0;
         *w++ = (u32)(r - l); *w++ = (u32)(bt - t); *w++ = 1;
         *w++ = p->buffer; *w++ = 0; *w++ = p->format;
-        *w++ = (u32)(l - x0); *w++ = p->height - (u32)(bt - y0); *w++ = 0;
-        *w++ = (u32)(r - l); *w++ = (u32)(bt - t);
+        *w++ = (u32)(l - x0);
+        *w++ = down ? p->height - (u32)(t - y0) : p->height - (u32)(bt - y0);
+        *w++ = 0;
+        *w++ = (u32)(r - l); *w++ = down ? (u32)(t - bt) : (u32)(bt - t);
         *w++ = 1;
         win_union((u32)l, (u32)t, (u32)r, (u32)bt);
     }
