@@ -305,6 +305,13 @@ done about it:
   the host refuses is reported in the log only.
 - **The interrupt state is read a few times a second**, not after each answer. The card's
   interrupt line is switched off in its PCI command register, so nothing depends on that read.
+- **A released buffer's memory is kept for the next buffer.** After the two changes above
+  the same samples showed a tenth of the frame inside Windows' `_PageAllocate` and
+  `_PageFree`: Mesa asks for about five new buffers of a megabyte a frame in that test and
+  releases as many, and Windows 98 is slow to hand out fixed, zeroed pages. The mini-VDD now
+  keeps up to 16 MB of released buffer memory (pieces of up to 8 MB) and gives a new buffer
+  the best-fitting piece of up to twice its size, zeroed again; the rest goes back to
+  Windows when the last 3D context ends.
 - **`ioeventfd=on` on the display device** (advice for the host, not a driver change):
   `-device virtio-vga-gl,...,ioeventfd=on` lets a notification return at once instead of
   waiting for QEMU's main thread. QEMU leaves it off for this device by default.
@@ -319,6 +326,7 @@ one run each, guest clock 0.9997 to 0.9998:
 | Before, with `ioeventfd=on` | 267.5 | 42.3 | 2,393 | 486.9 | 29,685 |
 | Requests together, interrupt state read rarely | 271.1 | 43.1 | 2,432 | 492.9 | 29,807 |
 | The same, with `ioeventfd=on` | 270.5 | 43.0 | 2,427 | 498.4 | 29,917 |
+| Requests together, interrupt state read rarely, buffer memory kept | 270.1 | 45.4 | 2,490 | 493.8 | 29,774 |
 
 In the samples the mini-VDD's share went from 42% to 16%, all of the rest in the notification
 write; with `ioeventfd=on` that write returns at once, and the CPU tests still do not move:

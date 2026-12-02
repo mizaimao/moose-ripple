@@ -1057,6 +1057,68 @@ static void drop_gpu_page(void)
 static u16 late[LATE_MAX];
 static u32 nlate, late_busy;
 
+/* A released buffer's memory is kept for the next buffer of its size. Windows 98 takes long
+   to hand out fixed, zeroed pages and to take them back: Mesa asks for about five new buffers
+   of a megabyte a frame in 3DMark03's second CPU test and releases as many, and a tenth of
+   that frame on the reference host went by inside _PageAllocate and _PageFree (65 of 600
+   stack samples). Up to SPARE_PAGES of memory wait in at most SPARE_MAX pieces, none larger
+   than SPARE_ONE; a piece is zeroed again when it is taken, as new pages are. All of it goes
+   back to Windows when the last context ends. */
+#define SPARE_MAX   24
+#define SPARE_ONE   2048UL                      /* pages: 8 MB */
+#define SPARE_PAGES 4096UL                      /* 16 MB */
+static struct { u32 handle, pages; u8 *mem; } spare[SPARE_MAX];
+static u32 spare_total;
+
+/* *pages: asked for, and what the piece has (a spare piece may be up to twice as large: Mesa's
+   upload buffers are not all of one size). */
+static u8 *pages_get(u32 *pages, u32 *handle)
+{
+    u32 i, best = SPARE_MAX;
+    for (i = 0; i < SPARE_MAX; i++)
+        if (spare[i].mem && spare[i].pages >= *pages && spare[i].pages <= *pages * 2 &&
+            (best == SPARE_MAX || spare[i].pages < spare[best].pages))
+            best = i;
+    if (best < SPARE_MAX) {
+        u8 *mem = spare[best].mem;
+        u32 *w = (u32 *)mem, n = spare[best].pages << 10;
+        *handle = spare[best].handle;
+        *pages = spare[best].pages;
+        spare[best].mem = 0;
+        spare_total -= spare[best].pages;
+        while (n--)
+            *w++ = 0;
+        return mem;
+    }
+    return (u8 *)vmm_alloc_pages(*pages, handle);
+}
+
+static void pages_put(u32 handle, u8 *mem, u32 pages)
+{
+    u32 i;
+    if (mem && pages <= SPARE_ONE && spare_total + pages <= SPARE_PAGES)
+        for (i = 0; i < SPARE_MAX; i++)
+            if (!spare[i].mem) {
+                spare[i].handle = handle;
+                spare[i].pages = pages;
+                spare[i].mem = mem;
+                spare_total += pages;
+                return;
+            }
+    vmm_free_pages(handle);
+}
+
+static void pages_drop(void)
+{
+    u32 i;
+    for (i = 0; i < SPARE_MAX; i++)
+        if (spare[i].mem) {
+            vmm_free_pages(spare[i].handle);
+            spare[i].mem = 0;
+        }
+    spare_total = 0;
+}
+
 /* Every new and every released buffer waits for late_work, also when no submission is out:
    the requests then go as one train with the others of its stretch (three round trips to the
    host for a new buffer and two for a released one otherwise). Not without the train's
@@ -1073,7 +1135,7 @@ static void buffer_destroy(struct buffer *b, int detach)
     b->dying = 0;                               /* (late_work must not take it a second time) */
     if (b->unborn) {                            /* the host never heard of it */
         b->unborn = 0;
-        vmm_free_pages(b->mem_handle);
+        pages_put(b->mem_handle, b->mem, b->pages);
         b->context = 0;
         b->mem = 0;
         return;
@@ -1096,7 +1158,9 @@ static void buffer_destroy(struct buffer *b, int detach)
         b->context = ZOMBIE;
         return;
     }
-    vmm_free_pages(b->mem_handle);
+    /* (not taken again before the host has let go of it: a new buffer is made by a later call,
+       and late_work waits for its requests before it returns) */
+    pages_put(b->mem_handle, b->mem, b->pages);
     b->context = 0;
     b->mem = 0;
 }
@@ -1196,7 +1260,7 @@ static u32 buffer_create(const struct rvd_buffer_create *c, struct rvd_buffer *o
         return ERROR_NO_MORE_ITEMS;
     id = (u32)(b - buffers) + 1;
 
-    b->mem = (u8 *)vmm_alloc_pages(pages, &b->mem_handle);
+    b->mem = pages_get(&pages, &b->mem_handle);
     if (!b->mem)
         return ERROR_NOT_ENOUGH_MEMORY;
     b->pages = pages;                           /* counted by RVD_GET_STATS, zombie or not */
@@ -1242,6 +1306,11 @@ static void context_destroy(u32 ctx)
     }
     win_attached[ctx] = 0;
     ctx_owner[ctx] = stalled ? ZOMBIE : 0;
+    for (i = 1; i < MAX_CONTEXTS; i++)
+        if (ctx_owner[i] && ctx_owner[i] != ZOMBIE)
+            break;
+    if (i == MAX_CONTEXTS)
+        pages_drop();                           /* the last context: the spare memory goes back */
 }
 
 /* Have the host forget the zombies, now that it answers again; stops if it stalls again. */
