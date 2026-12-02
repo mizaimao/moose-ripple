@@ -89,7 +89,7 @@ There are three new components:
 
 ### Host
 - x86_64 Linux with KVM, a reasonably modern GPU and Mesa or proprietary drivers.
-- QEMU built with virglrenderer and OpenGL display support. Display device `-device virtio-vga-gl`, display `-display gtk,gl=on` or `sdl,gl=on`.
+- QEMU built with virglrenderer and OpenGL display support. Display device `-device virtio-vga-gl,ioeventfd=on`, display `-display gtk,gl=on` or `sdl,gl=on`.
 - Typical guest settings: `-machine q35` (or `pc` if 10.6 objects; agent to determine), a Penryn-class `-cpu`, 2–4 vCPUs, 4 GB RAM, AHCI disk, an e1000-family NIC that 10.6 has a driver for, and `isa-applesmc` (the OSK string is **supplied by the owner** and must not be committed).
 - **Bootloader**: to be determined (Chameleon/Clover vs OpenCore). Pick whichever boots 10.6.8 most reliably in QEMU and document why.
 
