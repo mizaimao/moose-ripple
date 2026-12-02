@@ -199,11 +199,12 @@ static VP_STATUS find_adapter(PVOID ext, PVOID context, PWSTR args,
     a->gpu.adapter = a;
     a->gpu.selectPage = show_page;
     if (a->gpu.lock && a->gpu.presentIntervalUs) a->gpu.presentDefer = rb_defer_create(present_deferred, a);
+    /* The GPU desktop composes into the VGA desktop; the two do not mix. It is asked for
+     * by name (RippleGpuDesktop), so it is the one that stays. */
+    if (a->gpu.glEnabled) a->gpu.primaryInMemory = FALSE;
     /* GDI's drawing on a desktop in memory is sent by a worker a few milliseconds later. */
     if (a->gpu.primaryInMemory && a->gpu.lock)
         a->gpu.memoryDefer = rb_defer_create(rb_memory_primary_deferred, &a->gpu);
-    /* The GPU desktop composes into the VGA desktop; the two do not mix. */
-    if (a->gpu.primaryInMemory) a->gpu.glEnabled = FALSE;
     a->gpu.ddGpuSurfaces = a->gpu.plainSurfaces || a->gpu.nativeD3D7;
     /* Map the scanout pages during adapter discovery, cached like every other
      * view of the framebuffer (rb_map_cached). BAR0 is a PCI framebuffer; its
