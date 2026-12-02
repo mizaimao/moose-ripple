@@ -253,6 +253,9 @@ typedef struct {
     ULONG hostRewrites, hostStreamed, hostArenas;
     /* Ranges not summed and not streamed again because the same call of DrawPrimitives2 had done it. */
     ULONG hostSumSkips, hostStreamHits;
+    /* Uploads written straight into the miniport's open frame (IOCTL_RB2K_D8_BUFFER_DIRECT), the
+     * times the miniport was asked for that, and the times it refused. */
+    ULONG hostDirect[3];
     /* Vertex shaders that could not be made into programs for host buffers: how many, by the
      * translator's reason (then: refused by the miniport or without elements), the last one's
      * detail, elements and text bytes, and the declarations of the first four. */

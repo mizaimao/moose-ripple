@@ -170,6 +170,14 @@ static VP_STATUS find_adapter(PVOID ext, PVOID context, PWSTR args,
     VideoPortGetRegistryParameters(a, L"RippleTlPacked", FALSE, registry_flag, &a->gpu.tlPacked);
     VideoPortGetRegistryParameters(a, L"RippleDepthMoveWait", FALSE, registry_flag, &a->gpu.depthMoveWait);
     VideoPortGetRegistryParameters(a, L"RippleD3D7EarlyIdleOnly", FALSE, registry_flag, &a->gpu.earlyIdleOnly);
+    {
+        BOOLEAN direct = TRUE;
+        VideoPortGetRegistryParameters(a, L"RippleD3D7DirectUploads", FALSE, registry_flag, &direct);
+        a->gpu.noDirectUploads = !direct;
+        direct = TRUE;
+        VideoPortGetRegistryParameters(a, L"RippleD3D8KeepArenas", FALSE, registry_flag, &direct);
+        a->gpu.noKeptBuffers = !direct;
+    }
     VideoPortGetRegistryParameters(a, L"RippleD3D8", FALSE, registry_flag, &a->gpu.d3d8);
     VideoPortGetRegistryParameters(a, L"RippleHostDxt", FALSE, registry_flag, &a->gpu.hostDxt);
     VideoPortGetRegistryParameters(a, L"RippleVertexShaders", FALSE, registry_flag, &a->gpu.vertexShaders);
@@ -731,6 +739,7 @@ static BOOLEAN start_io(PVOID ext, PVIDEO_REQUEST_PACKET r)
     case IOCTL_RB2K_D3D8_VPROGRAM:
     case IOCTL_RB2K_D8_BUFFER_CREATE:
     case IOCTL_RB2K_D8_BUFFER_FREE:
+    case IOCTL_RB2K_D8_BUFFER_DIRECT:
     case IOCTL_RB2K_D7_CUBE_SYNC:
     case IOCTL_RB2K_DD_CREATE_Z16:
     case IOCTL_RB2K_DD_CREATE_Z24S8:

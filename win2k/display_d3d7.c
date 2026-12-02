@@ -138,7 +138,14 @@ typedef struct {
     /* The context's stream arenas, one for vertices and one for indices (see buffer_draw): the
      * miniport's buffer and the bytes used. They go with the context, before the transport can
      * be reset under them. */
-    struct { ULONG host, used; } arenas[RB2K_D8_BUFFER_KINDS];
+    struct {
+        ULONG host, used;
+        /* Written where the host reads (direct_room): the arena's host resource and the render
+         * target whose context it is attached to, 0 before the miniport was asked. */
+        ULONG resource, directTarget;
+    } arenas[RB2K_D8_BUFFER_KINDS];
+    RB2K_D7_OPEN_FRAME *frame;   /* the miniport's open frame, with room for frameWords words */
+    ULONG frameWords;
     ULONG tlPrograms[RB2K_D8_STAGES + 1], *tlScratch, tlScratchBytes;
     /* Vertex programs for transformed vertices left in the runtime's own layout (tl_layout_program):
      * where the colours and each coordinate set lie in a vertex, and the program made for that. */
@@ -458,7 +465,7 @@ static void release_buffer(D8_BUFFER *b, BOOL host)
  * full-screen program's counts would end with its mode. Reports add them (rb_d7_drawstats). */
 static struct {
     ULONG draws, left[8], buffers, summed, uploads, uploadBytes, scans, scanHits, rewrites, streamed, arenas;
-    ULONG sumSkips, streamHits;
+    ULONG sumSkips, streamHits, direct[3];
 } hostGone;
 
 static void host_counts_keep(DISPLAY *d)
@@ -470,6 +477,7 @@ static void host_counts_keep(DISPLAY *d)
     hostGone.scanHits += s->hostScanHits; hostGone.rewrites += s->hostRewrites; hostGone.streamed += s->hostStreamed;
     hostGone.arenas += s->hostArenas; hostGone.sumSkips += s->hostSumSkips; hostGone.streamHits += s->hostStreamHits;
     s->hostSumSkips = s->hostStreamHits = 0;
+    for (i = 0; i < 3; ++i) { hostGone.direct[i] += s->hostDirect[i]; s->hostDirect[i] = 0; }
     for (i = 0; i < 8; ++i) { hostGone.left[i] += s->hostLeft[i]; s->hostLeft[i] = 0; }
     s->hostDraws = s->hostBuffers = s->hostSummed = s->hostUploads = s->hostUploadBytes = s->hostScans = 0;
     s->hostScanHits = s->hostRewrites = s->hostStreamed = s->hostArenas = 0;
@@ -4169,9 +4177,9 @@ static BOOL arena_room(D7_CONTEXT *c, ULONG kind, ULONG need)
     if (need > ArenaBytes) return FALSE;
     if (c->arenas[kind].host && need <= ArenaBytes - c->arenas[kind].used) return TRUE;
     if (c->arenas[kind].host) request(d, IOCTL_RB2K_D8_BUFFER_FREE, &c->arenas[kind].host, sizeof(ULONG), NULL, 0);
-    c->arenas[kind].host = c->arenas[kind].used = 0;
+    RtlZeroMemory(&c->arenas[kind], sizeof(c->arenas[kind]));
     create.bytes = ArenaBytes;
-    create.kind = kind;
+    create.kind = kind | RB2K_D8_BUFFER_STREAM;
     if (miniport(d, IOCTL_RB2K_D8_BUFFER_CREATE, &create, sizeof(create), &id, sizeof(id), &written) ||
         written != sizeof(id) || !id) return FALSE;
     c->arenas[kind].host = id;
@@ -4193,37 +4201,105 @@ static ULONG arena_copy(D7_CONTEXT *c, ULONG target, ULONG kind, const BYTE *dat
     return c->arenas[kind].host ? at : ~0UL;
 }
 
-/* Room in the draw queue for an upload of at most `most` bytes into the arena, to be filled where
- * it lies (arena_room has been asked for most + 3 bytes): streamed vertices are built there
- * instead of in a scratch array that is then copied (3DMark03's CPU Test 2 streams 16 to 24 MB a
- * frame). arena_filled closes it with the bytes written; until then nothing is queued. */
+/* Room for an arena's next bytes in the miniport's open frame, where the host reads them: no
+ * copy follows (IOCTL_RB2K_D8_BUFFER_DIRECT in ddsurface.h). NULL when the frame is not this
+ * target's, has no room, or the miniport does not offer it; the draw queue takes them then. */
+static BOOL directRefused;
+static ULONG *directAt;   /* where arena_fill found room in the open frame, NULL for the draw queue */
+static ULONG *direct_room(D7_CONTEXT *c, ULONG target, ULONG kind, ULONG most)
+{
+    const RB2K_D7_OPEN_FRAME *f;
+    ULONG need = RB2K_D7_INLINE_WRITE_WORDS + (most + 3) / 4;
+    if (directRefused) return NULL;
+    if (c->arenas[kind].directTarget != target) {
+        RB2K_D8_BUFFER_DIRECT in;
+        RB2K_D8_BUFFER_DIRECT_REPLY out;
+        ULONG written = 0, error;
+        in.buffer = c->arenas[kind].host;
+        in.target = target;
+        error = miniport(c->display, IOCTL_RB2K_D8_BUFFER_DIRECT, &in, sizeof(in), &out, sizeof(out), &written);
+        ++c->display->d7draw.hostDirect[1];
+        /* The request sent the draw queue first, and a failure there forgets the arenas. */
+        if (!c->arenas[kind].host) return NULL;
+        c->arenas[kind].directTarget = target;
+        c->arenas[kind].resource = 0;
+        if (error || written != sizeof(out) || !out.frame || !out.resource) {
+            ++c->display->d7draw.hostDirect[2];
+            /* Not asked again for this arena and target; never again when it is switched off. */
+            if (error == ERROR_NOT_SUPPORTED || error == ERROR_INVALID_FUNCTION) directRefused = TRUE;
+            return NULL;
+        }
+        c->arenas[kind].resource = out.resource;
+        c->frame = out.frame;
+        c->frameWords = out.capacity;
+    }
+    f = c->frame;
+    if (!c->arenas[kind].resource || !f || !f->words || f->target != target || f->count > c->frameWords || need > c->frameWords - f->count)
+        return NULL;
+    return f->words + f->count;
+}
+
+/* Room for an upload of at most `most` bytes into the arena, to be filled where it lies
+ * (arena_room has been asked for most + 3 bytes): streamed vertices are built there instead of
+ * in a scratch array that is then copied (3DMark03's CPU Test 2 streams 16 to 24 MB a frame).
+ * The room is in the miniport's open frame when direct_room finds some, in the draw queue
+ * otherwise. arena_filled closes it with the bytes written; until then nothing is queued. */
 static BYTE *arena_fill(D7_CONTEXT *c, ULONG target, ULONG kind, ULONG most, ULONG align, ULONG *at)
 {
     *at = (c->arenas[kind].used + align - 1) / align * align;
-    if (!c->arenas[kind].host || most > UploadBytes || *at > ArenaBytes || most > ArenaBytes - *at ||
-        FAILED(make_draw_room(c->display, target, sizeof(RB2K_D8_UPLOAD_HEADER) + ((most + 3) & ~3UL)))) return NULL;
+    directAt = NULL;
+    if (!c->arenas[kind].host || most > UploadBytes || *at > ArenaBytes || most > ArenaBytes - *at) return NULL;
+    directAt = direct_room(c, target, kind, most);
+    if (directAt) return (BYTE *)(directAt + RB2K_D7_INLINE_WRITE_WORDS);
+    if (!c->arenas[kind].host || FAILED(make_draw_room(c->display, target, sizeof(RB2K_D8_UPLOAD_HEADER) + ((most + 3) & ~3UL)))) return NULL;
     return drawQueue + drawQueueBytes + sizeof(ULONG) + sizeof(RB2K_D8_UPLOAD_HEADER);
 }
-static void arena_filled(D7_CONTEXT *c, ULONG target, ULONG kind, ULONG at, ULONG bytes)
+/* The place of the bytes in the arena, `at`, or ~0 when they could not be sent. */
+static ULONG arena_filled(D7_CONTEXT *c, ULONG target, ULONG kind, ULONG at, ULONG bytes, ULONG align)
 {
     DISPLAY *d = c->display;
     RB2K_D8_UPLOAD_HEADER *u = (RB2K_D8_UPLOAD_HEADER *)(drawQueue + drawQueueBytes + sizeof(ULONG));
-    ULONG padded = (bytes + 3) & ~3UL, size = sizeof(*u) + padded;
+    ULONG padded = (bytes + 3) & ~3UL, size = sizeof(*u) + padded, i;
+    if (directAt) {
+        RB2K_D7_OPEN_FRAME *f = c->frame;
+        ULONG *w = directAt, count = RB2K_D7_INLINE_WRITE_WORDS + padded / sizeof(ULONG);
+        directAt = NULL;
+        /* A request in between sent the frame: the bytes lie in a packet buffer that is no
+         * longer the open one, and go the ordinary way from there. */
+        if (!f->words || f->target != target || w != f->words + f->count)
+            return arena_copy(c, target, kind, (const BYTE *)(w + RB2K_D7_INLINE_WRITE_WORDS), bytes, align);
+        for (i = bytes; i < padded; ++i) ((BYTE *)(w + RB2K_D7_INLINE_WRITE_WORDS))[i] = 0;
+        /* VIRGL_CCMD_RESOURCE_INLINE_WRITE (9) with its length, then resource, level, usage
+         * (PIPE_MAP_WRITE), stride, layer stride and the box x y z w h d. */
+        w[0] = 9UL | ((count - 1) << 16);
+        w[1] = c->arenas[kind].resource;
+        w[2] = 0; w[3] = 2; w[4] = 0; w[5] = 0;
+        w[6] = at; w[7] = 0; w[8] = 0;
+        w[9] = bytes; w[10] = 1; w[11] = 1;
+        f->count += count;
+        c->arenas[kind].used = at + bytes;
+        ++d->d7draw.hostUploads;
+        ++d->d7draw.hostDirect[0];
+        d->d7draw.hostUploadBytes += bytes;
+        host_log(d, RB2K_HOST_LOG_UPLOAD, c->arenas[kind].host, at, bytes, target, w[RB2K_D7_INLINE_WRITE_WORDS], 1, 0);
+        return at;
+    }
     *(ULONG *)(drawQueue + drawQueueBytes) = size | RB2K_D8_UPLOAD;
     u->target = target;
     u->buffer = c->arenas[kind].host;
     u->offset = at;
     u->bytes = bytes;
-    while (bytes < padded) ((BYTE *)(u + 1))[bytes++] = 0;
+    for (i = bytes; i < padded; ++i) ((BYTE *)(u + 1))[i] = 0;
     drawQueueBytes += sizeof(ULONG) + size;
-    c->arenas[kind].used = at + u->bytes;
+    c->arenas[kind].used = at + bytes;
 #if RB2K_DEVCHECKS
     ++batchStats.uploads;
 #endif
     c->queued = TRUE;
     ++d->d7draw.hostUploads;
-    d->d7draw.hostUploadBytes += u->bytes;
-    host_log(d, RB2K_HOST_LOG_UPLOAD, u->buffer, at, u->bytes, target, *(const ULONG *)(u + 1), 0, 0);
+    d->d7draw.hostUploadBytes += bytes;
+    host_log(d, RB2K_HOST_LOG_UPLOAD, u->buffer, at, bytes, target, *(const ULONG *)(u + 1), 0, 0);
+    return at;
 }
 static ULONG arena_put(D7_CONTEXT *c, ULONG target, ULONG kind, const BYTE *data, ULONG bytes, ULONG align)
 {
@@ -4451,7 +4527,7 @@ static BOOL stream_tl(D7_CONTEXT *c, const PRIMS *p, const BYTE *base, const DD_
     size = n * words * sizeof(ULONG);
     if (!program || !arena_room(c, RB2K_D8_BUFFER_VERTEX, size + 3) ||
         (indexed && !arena_room(c, RB2K_D8_BUFFER_INDEX, input * sizeof(WORD) + 1))) return FALSE;
-    if (inPlace) arena_filled(c, draw->target, RB2K_D8_BUFFER_VERTEX, vertexAt, size);
+    if (inPlace) vertexAt = arena_filled(c, draw->target, RB2K_D8_BUFFER_VERTEX, vertexAt, size, 4);
     else vertexAt = arena_copy(c, draw->target, RB2K_D8_BUFFER_VERTEX, (const BYTE *)c->tlScratch, size, 4);
     if (indexed) indexAt = arena_copy(c, draw->target, RB2K_D8_BUFFER_INDEX, (const BYTE *)indices, input * sizeof(WORD), 2);
     if (vertexAt == ~0UL || indexAt == ~0UL) { *hr = DDERR_GENERIC; return TRUE; }
@@ -6919,6 +6995,7 @@ ULONG rb_d7_drawstats(DISPLAY *d, ULONG bytes, PVOID out)
         o->hostScanHits += hostGone.scanHits; o->hostRewrites += hostGone.rewrites; o->hostStreamed += hostGone.streamed;
         o->hostArenas += hostGone.arenas; o->hostSumSkips += hostGone.sumSkips; o->hostStreamHits += hostGone.streamHits;
         for (i = 0; i < 8; ++i) o->hostLeft[i] += hostGone.left[i];
+        for (i = 0; i < 3; ++i) o->hostDirect[i] += hostGone.direct[i];
         o->hostProgramFails = hostProgramFails.count;
         RtlCopyMemory(o->hostProgramReasons, hostProgramFails.reasons, sizeof(o->hostProgramReasons));
         o->hostProgramDetail = hostProgramFails.detail;

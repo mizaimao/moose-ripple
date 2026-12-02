@@ -179,6 +179,23 @@ typedef char rb2k_d8_record_fits[RB2K_D8_VERTICES * RB2K_D8_VERTEX_WORDS(RB2K_D8
 #define IOCTL_RB2K_D8_BUFFER_CREATE RB2K_DD_IOCTL(0x925)
 #define IOCTL_RB2K_D8_BUFFER_FREE RB2K_DD_IOCTL(0x926)
 #define IOCTL_RB2K_D3D8_VPROGRAM RB2K_DD_IOCTL(0x927)
+/* BUFFER_DIRECT: the display driver writes a buffer's new bytes where the host reads them, with
+ * no copy in between. It takes an RB2K_D8_BUFFER_DIRECT (buffer id and render target), attaches
+ * the buffer to the target's context and answers with an RB2K_D8_BUFFER_DIRECT_REPLY: the
+ * buffer's host resource and the miniport's open frame, which stays where it is for the
+ * driver's life. While frame->target is that render target and frame->words is not NULL, the
+ * display driver may put an inline write for that resource at frame->words + frame->count
+ * (RB2K_D7_INLINE_WRITE_WORDS header words, then the bytes in whole words, see
+ * rb_gpu_buffer_write) and add its words to frame->count, as long as the count stays within
+ * `capacity`. Such a write runs on the host before draws still waiting in the draw queue, so it
+ * is only for bytes no earlier draw reads: a stream arena's next free bytes. Both drivers run
+ * under the display's lock; the miniport changes the frame only inside a request.
+ * ERROR_NOT_SUPPORTED when it is switched off (RippleD3D7DirectUploads=0). */
+#define IOCTL_RB2K_D8_BUFFER_DIRECT RB2K_DD_IOCTL(0x928)
+typedef struct { ULONG buffer, target; } RB2K_D8_BUFFER_DIRECT;
+typedef struct { ULONG target, count; ULONG *words; } RB2K_D7_OPEN_FRAME;   /* target: an image id, 0 for none */
+typedef struct { ULONG resource, capacity; RB2K_D7_OPEN_FRAME *frame; } RB2K_D8_BUFFER_DIRECT_REPLY;
+#define RB2K_D7_INLINE_WRITE_WORDS 12
 #define RB2K_D8_BUFFERS 4096
 #define RB2K_D8_BUFFER_SLOT_BITS 13
 #define RB2K_D8_BUFFER_SLOT(id) (((id) & ((1UL << RB2K_D8_BUFFER_SLOT_BITS) - 1)) - 1)
@@ -186,6 +203,9 @@ typedef char rb2k_d8_buffer_slots_fit[RB2K_D8_BUFFERS < (1UL << RB2K_D8_BUFFER_S
 #define RB2K_D8_BUFFER_BYTES (64UL << 20)   /* the largest buffer */
 enum { RB2K_D8_BUFFER_VERTEX, RB2K_D8_BUFFER_INDEX, RB2K_D8_BUFFER_KINDS };
 typedef struct { ULONG bytes, kind; } RB2K_D8_BUFFER_CREATE;
+/* With the kind: a stream arena, whose bytes are all written before they are read. The miniport
+ * may hand out the host buffer of a freed one again instead of making a new one. */
+#define RB2K_D8_BUFFER_STREAM 0x100UL
 #define RB2K_D8_UPLOAD 0x40000000UL
 typedef struct { ULONG target, buffer, offset, bytes; } RB2K_D8_UPLOAD_HEADER;
 #define RB2K_D8_ELEMENTS 16

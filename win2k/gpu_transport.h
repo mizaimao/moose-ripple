@@ -74,7 +74,13 @@ typedef struct {
 typedef struct {
     ULONG handle, id, bytes, kind;
     ULONG attached[RB2K_SLOT_WORDS];
+    BOOLEAN stream;     /* made with RB2K_D8_BUFFER_STREAM */
 } RB2K_BUFFER;
+/* A freed stream arena's host buffer, kept for the next arena of its size and kind. It is
+ * handed out again once the fenced packet `after` has been answered: the frame that was open
+ * when it was freed, and the one after it, have then been drawn. */
+enum { RB2K_D8_KEPT = 12 };
+typedef struct { RB2K_BUFFER buffer; ULONG after; } RB2K_KEPT_BUFFER;
 /* The host memory textures may take together (gpu->textureBudget): megabytes from the registry
  * value RippleTextureMB, within these limits, RB2K_D7_TEXTURE_MB when it is not set. */
 #define RB2K_D7_TEXTURE_MB 256
@@ -110,6 +116,7 @@ typedef struct {
     RB2K_IMAGE *image;
     RB2K_D3D7_COMPLETED work;
     ULONG fence;   /* zero: an unfenced packet, done once the host has read it */
+    ULONG buffer;  /* the packet buffer it lies in while in flight, a free one otherwise */
 } RB2K_D7_SUBMISSION;
 
 /* Device-readable data chained after a request (at most RB2K_GPU_MAX_EXTENTS). */
@@ -156,13 +163,18 @@ typedef struct {
     ULONG hostBlocks;
     struct {
         RB2K_IMAGE *target;
-        ULONG count;
         RB2K_D3D7_COMPLETED pending;
-        ULONG words[RB2K_D7_FRAME_WORDS];
+        /* The words so far and where they lie: in the packet buffer d7Fill, behind the room for
+         * the request header. The display driver appends buffer bytes there itself
+         * (IOCTL_RB2K_D8_BUFFER_DIRECT); open.target is target's id. */
+        RB2K_D7_OPEN_FRAME open;
     } d7Frame;
     RB2K_D3D7_COMPLETED d7Completed;
     RB2K_D7_SUBMISSION d7Submitted[RB2K_D7_FLIGHT_SLOTS];
-    RB2K_DMA_SEGMENT d7Packets[RB2K_D7_FLIGHT_SLOTS];   /* one buffer per packet slot */
+    /* One buffer per packet in flight and one more, d7Fill, that the open frame is built in: a
+     * frame's words are written once, where the host reads them. */
+    RB2K_DMA_SEGMENT d7Packets[RB2K_D7_FLIGHT_SLOTS + 1];
+    ULONG d7Fill;
     RB2K_D7_FLIGHT d7Flight;
     ULONG d7Next;
     BOOLEAN d7WaitCurrent;
@@ -187,6 +199,7 @@ typedef struct {
     void (*selectPage)(PVOID adapter, ULONG page);
     PVOID adapter;
     BOOLEAN tlPacked;        /* RippleTlPacked: passed on to the display driver (RB2K_DD_TL_PACKED) */
+    BOOLEAN noDirectUploads; /* RippleD3D7DirectUploads=0: IOCTL_RB2K_D8_BUFFER_DIRECT is refused */
     BOOLEAN earlyIdleOnly;   /* RippleD3D7EarlyIdleOnly: no early packet while a frame's end is in flight */
     BOOLEAN depthMoveWait;   /* RippleDepthMoveWait: a depth buffer leaving a target waits for that target's frame */
     BOOLEAN drawsByCopy;     /* RippleDrawsByCopy: do not offer IOCTL_RB2K_D3D7_DRAWS_AT */
@@ -223,6 +236,9 @@ typedef struct {
     } programs[RB2K_D8_PROGRAMS];
     /* Host vertex and index buffers, and counts for d7draw: made, bytes uploaded, draws. */
     RB2K_BUFFER buffers[RB2K_D8_BUFFERS];
+    RB2K_KEPT_BUFFER kept[RB2K_D8_KEPT];
+    ULONG fenceDone;        /* the newest fenced packet answered */
+    BOOLEAN noKeptBuffers;  /* RippleD3D8KeepArenas=0: every freed arena's host buffer goes */
     ULONG bufferSerial, bufferNext;
     ULONG programSerial, programNext;
     ULONG d8Step;       /* the step of a pixel shader draw being queued, for failures */
@@ -272,7 +288,8 @@ VP_STATUS rb_gpu_submit(RB2K_GPU *gpu, const void *request, ULONG bytes,
 VP_STATUS rb_gpu_submit_extents(RB2K_GPU *gpu, const void *request, ULONG bytes,
                                 const RB2K_GPU_EXTENT *extents, ULONG count,
                                 void *reply, ULONG capacity, PULONG received);
-VP_STATUS rb_gpu_submit_scene(RB2K_GPU *gpu, const ULONG *words, ULONG count, const RB2K_D3D7_COMPLETED *work,
+ULONG *rb_gpu_scene_words(RB2K_GPU *gpu);
+VP_STATUS rb_gpu_submit_scene(RB2K_GPU *gpu, ULONG count, const RB2K_D3D7_COMPLETED *work,
                               BOOLEAN fenced);
 VP_STATUS rb_gpu_poll_scenes(RB2K_GPU *gpu);
 BOOLEAN rb_gpu_scenes_only_fenced(const RB2K_GPU *gpu);

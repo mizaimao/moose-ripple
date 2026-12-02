@@ -174,19 +174,21 @@ static BOOLEAN submit_frame_as(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, BOOLEAN last, 
     static const RB2K_D3D7_COMPLETED none;
     RB2K_IMAGE *target = gpu->d7Frame.target;
     BOOLEAN ok;
-    if (!gpu->d7Frame.count) return TRUE;
+    if (!gpu->d7Frame.open.count) return TRUE;
     r->stage = RB2K_STAGE_TRANSFER;
-    r->status = rb_gpu_submit_scene(gpu, gpu->d7Frame.words, gpu->d7Frame.count,
-                                    last ? &gpu->d7Frame.pending : &none, fenced);
+    r->status = rb_gpu_submit_scene(gpu, gpu->d7Frame.open.count, last ? &gpu->d7Frame.pending : &none, fenced);
     ok = r->status == NO_ERROR;
+    /* The next packet's words are in another buffer. */
+    gpu->d7Frame.open.words = ok && !last ? rb_gpu_scene_words(gpu) : NULL;
     if (ok && last && fenced && gpu->d7WaitCurrent) {
         r->status = rb_gpu_wait_image(gpu, target);
         ok = r->status == NO_ERROR;
     }
-    gpu->d7Frame.count = 0;
+    gpu->d7Frame.open.count = 0;
     if (last || !ok) {
         if (!ok) target->frameFailed = TRUE;
         gpu->d7Frame.target = NULL;
+        gpu->d7Frame.open.target = 0;
         gpu->d7Frame.pending.clears = gpu->d7Frame.pending.triangles = 0;
     }
     return ok;
@@ -201,7 +203,7 @@ BOOLEAN rb_gpu_frame_flush(RB2K_GPU *gpu, RB2K_GPU_RESULT *r)
  * writes all of them before its next frame request. */
 ULONG *rb_gpu_frame_reserve(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image, ULONG count)
 {
-    const ULONG capacity = sizeof(gpu->d7Frame.words)/sizeof(ULONG);
+    const ULONG capacity = RB2K_D7_FRAME_WORDS;
     ULONG *words;
     if (!count || count > capacity || image->frameFailed) {
         r->status = ERROR_INVALID_DATA;
@@ -209,13 +211,13 @@ ULONG *rb_gpu_frame_reserve(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image
         return NULL;
     }
     if (gpu->d7Frame.target != image && !rb_gpu_frame_flush(gpu, r)) return NULL;
-    if (count > capacity-gpu->d7Frame.count && !submit_frame(gpu, r, FALSE)) return NULL;
+    if (count > capacity-gpu->d7Frame.open.count && !submit_frame(gpu, r, FALSE)) return NULL;
     /* Send what the frame has so far, so that the host runs it while the guest builds the
      * rest, but only to a host that has taken every earlier packet: a notification to a busy
      * QEMU stands still until it is done, and a frame cut into many small packets pays that
      * each time (CPU Test 2 fell from 33 to 21 fps without this condition). The words asked
      * for here stay behind for the frame's last, fenced packet. */
-    if (gpu->d7EarlyWords && gpu->d7Frame.count >= gpu->d7EarlyWords) {
+    if (gpu->d7EarlyWords && gpu->d7Frame.open.count >= gpu->d7EarlyWords) {
         if (gpu->d7Flight.pending) {
             r->stage = RB2K_STAGE_TRANSFER;
             r->status = rb_gpu_poll_scenes(gpu);
@@ -228,9 +230,15 @@ ULONG *rb_gpu_frame_reserve(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image
             ++gpu->queueWait.earlySubmits;
         }
     }
-    words = gpu->d7Frame.words + gpu->d7Frame.count;
-    gpu->d7Frame.count += count;
+    if (!gpu->d7Frame.open.words && !(gpu->d7Frame.open.words = rb_gpu_scene_words(gpu))) {
+        r->status = ERROR_NOT_ENOUGH_MEMORY;
+        r->stage = RB2K_STAGE_TRANSFER;
+        return NULL;
+    }
+    words = gpu->d7Frame.open.words + gpu->d7Frame.open.count;
+    gpu->d7Frame.open.count += count;
     gpu->d7Frame.target = image;
+    gpu->d7Frame.open.target = image->id;
     return words;
 }
 
@@ -1031,6 +1039,7 @@ void rb_gpu_slot_forget(RB2K_GPU *gpu, const RB2K_IMAGE *image)
     if (slot == RB2K_DD_SLOTS) return;
     for (i = 0; i < RB2K_D7_TEXTURES; ++i) gpu->textures[i].attached[slot / 32] &= bit;
     for (i = 0; i < RB2K_D8_BUFFERS; ++i) gpu->buffers[i].attached[slot / 32] &= bit;
+    for (i = 0; i < RB2K_D8_KEPT; ++i) gpu->kept[i].buffer.attached[slot / 32] &= bit;
     for (i = 0; i < RB2K_DD_SLOTS; ++i) gpu->images[i].sampledBy[slot / 32] &= bit;
 }
 
@@ -1040,7 +1049,7 @@ BOOLEAN rb_gpu_texture_upload(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, const RB2K
 {
     ULONG width = texture->width >> level ? texture->width >> level : 1;
     ULONG rowBytes = width * sizeof(ULONG), bytes = rowBytes * rows;
-    if (gpu->d7Frame.target && gpu->d7Frame.count && !submit_frame(gpu, result, FALSE)) return FALSE;
+    if (gpu->d7Frame.target && gpu->d7Frame.open.count && !submit_frame(gpu, result, FALSE)) return FALSE;
     if (texture->format) {
         /* Rows of 4x4 DXT blocks (eight bytes each for DXT1, sixteen for the
          * others), or rows of signed texels of two or four bytes. */
@@ -1072,7 +1081,7 @@ BOOLEAN rb_gpu_texture_upload(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, const RB2K
 BOOLEAN rb_gpu_texture_free(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_TEXTURE *texture, BOOLEAN flush)
 {
     PIXEL_REQUEST request;
-    if (flush && gpu->d7Frame.target && gpu->d7Frame.count && !submit_frame(gpu, result, FALSE)) return FALSE;
+    if (flush && gpu->d7Frame.target && gpu->d7Frame.open.count && !submit_frame(gpu, result, FALSE)) return FALSE;
     /* Unreferencing detaches the resource from every context. A bound view
      * keeps the host storage alive until that context replaces it. */
     begin_request(&request, VIRTIO_GPU_CMD_RESOURCE_UNREF, 0);
@@ -1160,4 +1169,5 @@ BOOLEAN rb_gpu_buffer_free(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_BUFFER *
 void rb_gpu_buffer_forget(RB2K_GPU *gpu)
 {
     VideoPortZeroMemory(gpu->buffers, sizeof(gpu->buffers));
+    VideoPortZeroMemory(gpu->kept, sizeof(gpu->kept));
 }
