@@ -8270,13 +8270,7 @@ int d3d8_enabled(void)
     HKEY k;
     char v[4];
     DWORD n = sizeof v, type;
-    /* Windows 95 (4.00): no vertex processing on the GPU unless D3D8 = "2" asks for it. With it,
-       the Direct3D 8 runtime there (8.0a, the last for Windows 95) chose hardware vertex
-       processing, and its first draw of untransformed vertices stopped the whole system inside
-       the kernel (#258). Withholding only Direct3D 8's hardware processing was not enough: the
-       8.0 runtime still chose it from Direct3D 7's T&L device. So both go on Windows 95; the
-       runtimes process the vertices, and the tests pass. */
-    char mode = (GetVersion() & 0x8000FFFFUL) == 0x80000004UL ? '1' : '2';
+    char mode = '2';
     int buffers = 1;
     int d9 = 1;
     int tnl7 = 1;

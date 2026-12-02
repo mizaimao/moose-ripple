@@ -844,7 +844,7 @@ restart:
 |---|---|
 | `D3D8` = `"0"` | no Direct3D 8 interface: the runtime drives the HAL through Direct3D 7 and processes vertices itself (the behaviour before 0.6.0) |
 | `D3D8` = `"1"` | the Direct3D 8 interface; the runtime processes vertices on the CPU |
-| `D3D8` = `"2"` or no value | and vertex processing on the GPU (fixed function, vertex shaders), with vertex and index buffers in the driver's memory. On Windows 95 no value means `"1"` (below) |
+| `D3D8` = `"2"` or no value | and vertex processing on the GPU (fixed function, vertex shaders), with vertex and index buffers in the driver's memory |
 | `D3D8Buffers` = `"0"` | with `"2"`: buffers stay in the runtime's system memory (the path before 2026-11-26 13:00) |
 | `D3D9` = `"0"` | with `"2"`: a DirectX 9 runtime stays on the Direct3D 8 interface (the behaviour before 2026-11-27; see "The Direct3D 9 driver interface") |
 | `D3D7TnL` = `"0"` | with `"2"`: Direct3D 7 is not offered its T&L HAL device, and the runtime processes Direct3D 7's vertices on the guest's processor (the behaviour before 2026-11-27; see "Direct3D 7 with vertex processing on the GPU", also for a guest of 256 MB) |
@@ -2073,20 +2073,25 @@ Windows 98, USB controller off, one run each: Wings of Fury 493.8 to 518.4 fps, 
 270.1 to 275.3, vertex shader test 147.1 to 153.4, 3DMarks 29,774 to 30,008; the other game
 tests (limited by that host's GPU) and CPU test 2 unchanged.
 
-## Windows 95: Direct3D 8 without vertex processing on the GPU (2026-12-02, #258)
+## Windows 95: Direct3D 8 and vertex processing on the GPU (2026-12-02, #258)
 
 On Windows 95 OSR2.5 with DirectX 8.0a (the last DirectX for it) and vertex processing on the
 GPU offered, the Direct3D 8 pixel test froze the whole system at its first draw of
-untransformed vertices (the `transform` case): no fault message, the processor busy inside the
-kernel (VMM), the same under KVM and under emulation. Direct3D 7's T&L device draws the same
-kind of vertices correctly there (`tpix tnl` 18 of 18), and withholding only Direct3D 8's
-hardware vertex processing was not enough, because the 8.0 runtime still chose it. So on
-Windows 95 the HAL offers no vertex processing on the GPU unless `D3D8` = `"2"` asks for it; the
-runtimes process the vertices. The cause of the freeze is not found.
+untransformed vertices: no fault message, the processor busy inside the kernel. For a few hours
+the HAL withheld vertex processing on the GPU on Windows 95 (b9c1cea); that is undone.
 
-Windows 95 OSR2.5, DirectX 8.0a, KVM on an Intel host (patcher9x applied), this driver:
-`d8pixels` 31 of 32 with the runtime's vertex processing (the one failure, `ps_cmp`, is a 1.2
-pixel shader, which the DirectX 8.0 runtime refuses before the driver sees it), `tpix` with the
-reference rasterizer's pictures 18 of 18 (`hal`), `tfog hal` 10 of 10, `tstage hal` 9 of 9,
-`gltest uploads` without a wrong pixel. Direct3D 9 does not exist for Windows 95.
+The cause: Windows 95 does not switch SSE on, so an SSE instruction there is an invalid-opcode
+fault, and Mesa compiles the first fixed-function vertex program while the runtime holds the
+Win16 lock, where the fault cannot be shown. QEMU's gdb stub with a hardware breakpoint on the
+guest's invalid-opcode handler (ring 3, not V86) caught `movd %eax,%xmm0` in the toolchain's
+`__strtof`. Mesa itself is built without SSE2, but llvm-mingw's precompiled runtime is not:
+`win9x/mesa/build.sh` now also builds gdtoa's number parsing, mingw-w64's maths (pow, exp, log,
+sin, cos, ldexp, frexp, round, fma and their float forms, the matherr hook) and its wide-string
+printf, scanf, wcstod and wcstof without SSE, ahead of the static libraries. What still uses XMM
+registers in ripplegl.dll: Mesa routines that check the processor first, and libc++/libunwind
+internals (not met by the tests).
 
+Windows 95 OSR2.5, DirectX 8.0a, KVM on an Intel host (patcher9x applied), `D3D8` = `"2"`
+(now also the default): `d8pixa` 51 of 52 with `vertex_processing=hardware` (the one failure,
+`ps_cmp`, is a 1.2 pixel shader, which the DirectX 8.0 runtime refuses before the driver sees
+it). Direct3D 9 does not exist for Windows 95.
