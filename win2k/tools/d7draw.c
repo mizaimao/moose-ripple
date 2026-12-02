@@ -178,9 +178,10 @@ static int report(void)
     printf("\n");
     /* Draws from host buffers; left: shade, program, stream, buffer, index, range, read, user memory. */
     printf("D8HOST draws=%lu buffers=%lu summed_chunks=%lu uploads=%lu upload_bytes=%lu scans=%lu scan_hits=%lu "
-           "rewrites=%lu streamed=%lu arenas=%lu sum_skips=%lu stream_hits=%lu left",
+           "rewrites=%lu streamed=%lu arenas=%lu sum_skips=%lu stream_hits=%lu direct=%lu asked=%lu refused=%lu left",
            s.hostDraws, s.hostBuffers, s.hostSummed, s.hostUploads, s.hostUploadBytes, s.hostScans, s.hostScanHits,
-           s.hostRewrites, s.hostStreamed, s.hostArenas, s.hostSumSkips, s.hostStreamHits);
+           s.hostRewrites, s.hostStreamed, s.hostArenas, s.hostSumSkips, s.hostStreamHits,
+           s.hostDirect[0], s.hostDirect[1], s.hostDirect[2]);
     for (i = 0; i < 8; ++i) printf(" %lu", s.hostLeft[i]);
     printf("\n");
     {

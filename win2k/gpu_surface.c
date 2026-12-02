@@ -657,7 +657,8 @@ static VP_STATUS program_request(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
     return NO_ERROR;
 }
 
-/* Make or free a host vertex or index buffer (IOCTL_RB2K_D8_BUFFER_CREATE, _FREE). */
+/* Make or free a host vertex or index buffer (IOCTL_RB2K_D8_BUFFER_CREATE, _FREE), or let the
+ * display driver write one where the host reads (IOCTL_RB2K_D8_BUFFER_DIRECT). */
 static VP_STATUS buffer_request(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
 {
     RB2K_GPU_RESULT result;
@@ -671,10 +672,38 @@ static VP_STATUS buffer_request(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
         /* A transport reset has already released it. */
         if (!b) return NO_ERROR;
         ++gpu->d7Profile.buffersFreed;
+        /* A stream arena's host buffer is kept for the next arena: no request to the host, and
+         * the open frame, which may draw from it, is not ended for it. */
+        for (i = 0; b->stream && !gpu->noKeptBuffers && i < RB2K_D8_KEPT; ++i) {
+            if (gpu->kept[i].buffer.id) continue;
+            gpu->kept[i].buffer = *b;
+            gpu->kept[i].buffer.handle = 0;
+            gpu->kept[i].after = gpu->fence + 2;
+            VideoPortZeroMemory(b, sizeof(*b));
+            return NO_ERROR;
+        }
         return rb_gpu_buffer_free(gpu, &result, b, TRUE) ? NO_ERROR : command_error(gpu, &result);
     }
+    if (packet->IoControlCode == IOCTL_RB2K_D8_BUFFER_DIRECT) {
+        const RB2K_D8_BUFFER_DIRECT *direct = packet->InputBuffer;
+        RB2K_D8_BUFFER_DIRECT_REPLY *reply = packet->OutputBuffer;
+        RB2K_IMAGE *image;
+        if (packet->InputBufferLength != sizeof(*direct) || packet->OutputBufferLength != sizeof(*reply))
+            return ERROR_INVALID_PARAMETER;
+        if (gpu->noDirectUploads) return ERROR_NOT_SUPPORTED;
+        b = rb_gpu_buffer(gpu, direct->buffer);
+        image = find_image(gpu, direct->target);
+        if (!b || !image || image->frameFailed) return ERROR_INVALID_HANDLE;
+        if (!rb_gpu_buffer_attach(gpu, &result, b, image)) return command_error(gpu, &result);
+        reply->resource = b->id;
+        reply->capacity = RB2K_D7_FRAME_WORDS;
+        reply->frame = &gpu->d7Frame.open;
+        packet->StatusBlock->Information = sizeof(*reply);
+        return NO_ERROR;
+    }
     if (packet->InputBufferLength != sizeof(*in) || packet->OutputBufferLength < sizeof(ULONG) ||
-        !in->bytes || in->bytes > RB2K_D8_BUFFER_BYTES || in->kind >= RB2K_D8_BUFFER_KINDS) return ERROR_INVALID_PARAMETER;
+        !in->bytes || in->bytes > RB2K_D8_BUFFER_BYTES ||
+        (in->kind & ~RB2K_D8_BUFFER_STREAM) >= RB2K_D8_BUFFER_KINDS) return ERROR_INVALID_PARAMETER;
     if (!gpu->ready) return ERROR_NOT_READY;
     if (gpu->nextId == 0xffffffffUL) return ERROR_NO_MORE_ITEMS;
     for (i = 0; i < RB2K_D8_BUFFERS && free == RB2K_D8_BUFFERS; ++i) {
@@ -684,12 +713,27 @@ static VP_STATUS buffer_request(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
     if (free == RB2K_D8_BUFFERS) return ERROR_NOT_ENOUGH_MEMORY;
     b = &gpu->buffers[free];
     VideoPortZeroMemory(b, sizeof(*b));
-    b->id = ++gpu->nextId;
-    b->bytes = in->bytes;
-    b->kind = in->kind;
-    if (!rb_gpu_buffer_create(gpu, &result, b)) {
-        VideoPortZeroMemory(b, sizeof(*b));
-        return command_error(gpu, &result);
+    if (in->kind & RB2K_D8_BUFFER_STREAM) {
+        rb_gpu_poll_scenes(gpu);
+        for (i = 0; i < RB2K_D8_KEPT; ++i) {
+            RB2K_KEPT_BUFFER *k = &gpu->kept[i];
+            if (!k->buffer.id || k->buffer.bytes != in->bytes ||
+                k->buffer.kind != (in->kind & ~RB2K_D8_BUFFER_STREAM) || k->after > gpu->fenceDone) continue;
+            *b = k->buffer;
+            VideoPortZeroMemory(k, sizeof(*k));
+            --gpu->d7Profile.buffersMade;   /* counted below; made counts host buffers */
+            break;
+        }
+    }
+    if (!b->id) {
+        b->id = ++gpu->nextId;
+        b->bytes = in->bytes;
+        b->kind = in->kind & ~RB2K_D8_BUFFER_STREAM;
+        b->stream = (in->kind & RB2K_D8_BUFFER_STREAM) != 0;
+        if (!rb_gpu_buffer_create(gpu, &result, b)) {
+            VideoPortZeroMemory(b, sizeof(*b));
+            return command_error(gpu, &result);
+        }
     }
     gpu->bufferNext = (free + 1) % RB2K_D8_BUFFERS;
     if (!(++gpu->bufferSerial & (0xffffffffUL >> RB2K_D8_BUFFER_SLOT_BITS))) ++gpu->bufferSerial;
@@ -1200,7 +1244,8 @@ VP_STATUS rb_gpu_surface_io(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
         else if (packet->IoControlCode == IOCTL_RB2K_D3D8_PROGRAM || packet->IoControlCode == IOCTL_RB2K_D3D8_VPROGRAM ||
                  packet->IoControlCode == IOCTL_RB2K_D3D8_PROGRAM_FREE) status = program_request(gpu, packet);
         else if (packet->IoControlCode == IOCTL_RB2K_D8_BUFFER_CREATE ||
-                 packet->IoControlCode == IOCTL_RB2K_D8_BUFFER_FREE) status = buffer_request(gpu, packet);
+                 packet->IoControlCode == IOCTL_RB2K_D8_BUFFER_FREE ||
+                 packet->IoControlCode == IOCTL_RB2K_D8_BUFFER_DIRECT) status = buffer_request(gpu, packet);
         else status = image_request(gpu, packet);
         if (status && !gpu->d7Profile.requestFailures++) {
             gpu->d7Profile.firstRequest = packet->IoControlCode;

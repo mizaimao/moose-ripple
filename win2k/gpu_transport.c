@@ -38,7 +38,7 @@ typedef struct { PHYSICAL_ADDRESS address; ULONG length; USHORT flags, next; } D
 typedef struct { USHORT flags, index, ring[QueueEntries]; } AVAILABLE;
 typedef struct { ULONG id, length; } USED_ENTRY;
 typedef struct { USHORT flags, index; USED_ENTRY ring[QueueEntries]; } USED_RING;
-/* Each scene slot holds one SUBMIT_3D packet and, at its end, the reply. */
+/* Each scene packet buffer holds one SUBMIT_3D packet and, at its end, the reply. */
 enum { FrameFirstDesc = QueueEntries - 2*RB2K_D7_FLIGHT_SLOTS, FramePacketBytes = 262144,
        FrameReplyOffset = FramePacketBytes - 64 };
 typedef char frame_fits[sizeof(struct virtio_gpu_cmd_submit) + RB2K_D7_FRAME_WORDS*sizeof(ULONG) <= FrameReplyOffset ? 1 : -1];
@@ -260,7 +260,7 @@ static PUSHORT configure_queue(RB2K_GPU *gpu, USHORT number, USHORT entries, ULO
 VP_STATUS rb_gpu_start(RB2K_GPU *gpu, RB2K_GPU_RESULT *result)
 {
     PUCHAR common = gpu->common;
-    ULONG high, bytes = gpu->cursorEnabled ? CursorDmaBytes : DmaBytes;
+    ULONG high, i, bytes = gpu->cursorEnabled ? CursorDmaBytes : DmaBytes;
     VP_STATUS status;
     if (!common) return ERROR_NOT_SUPPORTED;
     status = bus_master(gpu, TRUE, &result->response);
@@ -297,7 +297,11 @@ VP_STATUS rb_gpu_start(RB2K_GPU *gpu, RB2K_GPU_RESULT *result)
     VideoPortZeroMemory(gpu->dma, gpu->allocated < bytes ? DmaBytes : bytes);
     gpu->index = gpu->usedIndex = gpu->cursorIndex = 0;
     gpu->d7Next = 0;
-    gpu->fence = 0;
+    /* Packet buffer 0 takes the first frame; each flight slot starts with one of the others. */
+    gpu->d7Fill = 0;
+    gpu->d7Frame.open.words = NULL;
+    for (i = 0; i < RB2K_D7_FLIGHT_SLOTS; ++i) gpu->d7Submitted[i].buffer = i + 1;
+    gpu->fence = gpu->fenceDone = 0;
     gpu->doorbell = configure_queue(gpu, 0, QueueEntries, 0);
     if (!gpu->doorbell) return ERROR_INVALID_DATA;
     if (gpu->cursorEnabled && gpu->allocated >= CursorDmaBytes)
@@ -404,14 +408,15 @@ static VP_STATUS collect_control(RB2K_GPU *gpu, ULONG capacity, PULONG received,
             return control_error(gpu, ERROR_INVALID_DATA);
         slot = (id-FrameFirstDesc)/2;
         job = &gpu->d7Submitted[slot];
-        if (!job->image || !gpu->d7Packets[slot].data) return control_error(gpu, ERROR_INVALID_DATA);
-        reply = (struct virtio_gpu_ctrl_hdr *)(gpu->d7Packets[slot].data + FrameReplyOffset);
+        if (!job->image || !gpu->d7Packets[job->buffer].data) return control_error(gpu, ERROR_INVALID_DATA);
+        reply = (struct virtio_gpu_ctrl_hdr *)(gpu->d7Packets[job->buffer].data + FrameReplyOffset);
         if (length != sizeof(*reply) || reply->type != VIRTIO_GPU_RESP_OK_NODATA ||
             (job->fence ? !(reply->flags & VIRTIO_GPU_FLAG_FENCE) || reply->fence_id != job->fence
                         : (reply->flags & VIRTIO_GPU_FLAG_FENCE) != 0)) {
             job->image->frameFailed = TRUE;
             return control_error(gpu, ERROR_INVALID_DATA);
         }
+        if (job->fence) gpu->fenceDone = job->fence;
         gpu->d7Completed.clears += job->work.clears;
         gpu->d7Completed.triangles += job->work.triangles;
         gpu->hostFills += job->work.clears;
@@ -485,17 +490,36 @@ VP_STATUS rb_gpu_wait_image(RB2K_GPU *gpu, const RB2K_IMAGE *image)
     return NO_ERROR;
 }
 
-/* Queue the open frame's command words as one SUBMIT_3D without waiting for
- * it. The host runs control requests in queue order. A fenced packet is
- * answered once the host GPU has finished it, which QEMU notices on a 10 ms
- * timer or a notification; an unfenced one as soon as QEMU has read it, which
- * is all a packet slot needs before it is used again. Only a frame's last
- * packet is fenced. */
-VP_STATUS rb_gpu_submit_scene(RB2K_GPU *gpu, const ULONG *words, ULONG count, const RB2K_D3D7_COMPLETED *work,
-                              BOOLEAN fenced)
+/* Where the open frame's command words are built: in the free packet buffer, behind the room
+ * for the request header, RB2K_D7_FRAME_WORDS of them. NULL without memory. */
+ULONG *rb_gpu_scene_words(RB2K_GPU *gpu)
 {
-    ULONG slot = gpu->d7Next, offset = 0;
-    RB2K_DMA_SEGMENT *dma = &gpu->d7Packets[slot];   /* contiguous per slot, not for all slots at once */
+    ULONG i;
+    for (i = 0; i <= RB2K_D7_FLIGHT_SLOTS; ++i) {
+        RB2K_DMA_SEGMENT *dma = &gpu->d7Packets[i];
+        if (dma->data) continue;
+        dma->data = VideoPortGetCommonBuffer(gpu->extension, FramePacketBytes, 4096,
+                                              &dma->bus, &dma->allocated, TRUE);
+        if (!dma->data) return NULL;
+        if (dma->allocated < FramePacketBytes) {
+            VideoPortFreeCommonBuffer(gpu->extension, dma->allocated, dma->data, dma->bus, TRUE);
+            dma->data = NULL;
+            return NULL;
+        }
+    }
+    return (ULONG *)(gpu->d7Packets[gpu->d7Fill].data + sizeof(struct virtio_gpu_cmd_submit));
+}
+
+/* Queue the open frame's command words, the first count of rb_gpu_scene_words, as one
+ * SUBMIT_3D without waiting for it; the words of the next packet then lie elsewhere (ask
+ * rb_gpu_scene_words again). The host runs control requests in queue order. A fenced packet
+ * is answered once the host GPU has finished it, which QEMU notices on a 10 ms timer or a
+ * notification; an unfenced one as soon as QEMU has read it, which is all a packet slot needs
+ * before it is used again. Only a frame's last packet is fenced. */
+VP_STATUS rb_gpu_submit_scene(RB2K_GPU *gpu, ULONG count, const RB2K_D3D7_COMPLETED *work, BOOLEAN fenced)
+{
+    ULONG slot = gpu->d7Next, filled = gpu->d7Fill;
+    RB2K_DMA_SEGMENT *dma = &gpu->d7Packets[filled];
     ULONG bytes = sizeof(struct virtio_gpu_cmd_submit) + count*sizeof(ULONG);
     USHORT head = (USHORT)(FrameFirstDesc + 2*slot);
     RB2K_D7_SUBMISSION *job = &gpu->d7Submitted[slot];
@@ -504,44 +528,36 @@ VP_STATUS rb_gpu_submit_scene(RB2K_GPU *gpu, const ULONG *words, ULONG count, co
     LONGLONG start;
     VP_STATUS status;
     if (!gpu->ready || !gpu->d7Frame.target) return ERROR_NOT_READY;
-    if (!count || count > RB2K_D7_FRAME_WORDS) return ERROR_INVALID_PARAMETER;
+    if (!count || count > RB2K_D7_FRAME_WORDS || !dma->data) return ERROR_INVALID_PARAMETER;
     if (fenced && gpu->fence == 0xffffffffUL) return ERROR_NO_MORE_ITEMS;
-    if (!dma->data) {
-        dma->data = VideoPortGetCommonBuffer(gpu->extension, FramePacketBytes, 4096,
-                                              &dma->bus, &dma->allocated, TRUE);
-        if (!dma->data) return ERROR_NOT_ENOUGH_MEMORY;
-        if (dma->allocated < FramePacketBytes) {
-            VideoPortFreeCommonBuffer(gpu->extension, dma->allocated, dma->data, dma->bus, TRUE);
-            dma->data = NULL;
-            return ERROR_NOT_ENOUGH_MEMORY;
-        }
-    }
     start = rb_counter_ticks(NULL);
     /* This is frame N-2's slot. Leave the immediately preceding scene alone. */
     status = rb_gpu_poll_scenes(gpu);
     if (!status) status = wait_job(gpu, job, TRUE);
     if (status) return status;
-    packet = (struct virtio_gpu_cmd_submit *)(dma->data + offset);
+    packet = (struct virtio_gpu_cmd_submit *)dma->data;
     VideoPortZeroMemory(packet, sizeof(*packet));
     packet->hdr.type = VIRTIO_GPU_CMD_SUBMIT_3D;
     packet->hdr.ctx_id = gpu->d7Frame.target->id;
     packet->hdr.flags = fenced ? VIRTIO_GPU_FLAG_FENCE : 0;
     packet->hdr.fence_id = fenced ? ++gpu->fence : 0;
     packet->size = count*sizeof(ULONG);
-    VideoPortMoveMemory(packet+1, (PVOID)words, count*sizeof(ULONG));
-    VideoPortZeroMemory(dma->data + offset + FrameReplyOffset, sizeof(struct virtio_gpu_ctrl_hdr));
+    VideoPortZeroMemory(dma->data + FrameReplyOffset, sizeof(struct virtio_gpu_ctrl_hdr));
     desc = (DESCRIPTOR *)(gpu->dma + Desc);
-    desc[head].address.QuadPart = dma->bus.QuadPart + offset;
+    desc[head].address.QuadPart = dma->bus.QuadPart;
     desc[head].length = bytes;
     desc[head].flags = DescriptorNext;
     desc[head].next = head+1;
-    desc[head+1].address.QuadPart = dma->bus.QuadPart + offset + FrameReplyOffset;
+    desc[head+1].address.QuadPart = dma->bus.QuadPart + FrameReplyOffset;
     desc[head+1].length = sizeof(struct virtio_gpu_ctrl_hdr);
     desc[head+1].flags = DescriptorWrite;
     desc[head+1].next = 0;
     job->image = gpu->d7Frame.target;
     job->work = *work;
     job->fence = fenced ? gpu->fence : 0;
+    /* The slot's last packet has been answered: its buffer takes the next words. */
+    gpu->d7Fill = job->buffer;
+    job->buffer = filled;
     gpu->d7Next = (slot+1) % RB2K_D7_FLIGHT_SLOTS;
     ++gpu->d7Flight.queued;
     if (++gpu->d7Flight.pending > gpu->d7Flight.peak) gpu->d7Flight.peak = gpu->d7Flight.pending;
@@ -667,8 +683,11 @@ VP_STATUS rb_gpu_stop(RB2K_GPU *gpu)
     rb_gpu_buffer_forget(gpu);
     VideoPortZeroMemory(&gpu->d7Frame, sizeof(gpu->d7Frame));
     VideoPortZeroMemory(gpu->d7Submitted, sizeof(gpu->d7Submitted));
+    gpu->d7Fill = 0;
+    for (i = 0; i < RB2K_D7_FLIGHT_SLOTS; ++i) gpu->d7Submitted[i].buffer = i + 1;
     gpu->d7Flight.pending = 0;
-    for (i = 0; !cleanup && i < RB2K_D7_FLIGHT_SLOTS; ++i) {
+    gpu->d7Frame.open.words = NULL;
+    for (i = 0; !cleanup && i <= RB2K_D7_FLIGHT_SLOTS; ++i) {
         RB2K_DMA_SEGMENT *dma = &gpu->d7Packets[i];
         if (!dma->data) continue;
         VideoPortFreeCommonBuffer(gpu->extension, dma->allocated, dma->data, dma->bus, TRUE);

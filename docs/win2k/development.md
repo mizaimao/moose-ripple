@@ -3102,6 +3102,48 @@ times and 64); other draws keep the hashed table.
 Rig, XP, 3DMark03, one clock-only run each, before to after: CPU Test 1 197.9 to 206.0 fps, CPU
 Test 2 37.8 to 39.8; the game tests do not change (Wings of Fury 379.7 and 378.5).
 
+
+### A frame's words are written once, where the host reads them
+
+The miniport used to gather a frame's command words in an array of its own (`d7Frame.words`)
+and copy them into a packet buffer when it sent them, so CPU Test 2's 20 to 30 MB a frame were
+copied twice there. There is now one packet buffer more than packets in flight
+(`d7Packets[RB2K_D7_FLIGHT_SLOTS + 1]`): the open frame is built in the free one
+(`rb_gpu_scene_words`), and sending it hands the frame the buffer of the packet slot that was
+just waited for (`rb_gpu_submit_scene`). Building never waits for a packet in flight.
+
+The display driver goes one step further for streamed vertices (`direct_room`, `arena_fill`,
+`arena_filled` in `display_d3d7.c`): `IOCTL_RB2K_D8_BUFFER_DIRECT` attaches a stream arena to
+the render target's context once and returns the arena's host resource and the address of the
+miniport's open frame. While that frame is the draw's target and has room, the vertices are
+built behind an inline-write header at the frame's end and the frame's count is advanced: no
+copy in the guest at all. Such bytes reach the host before draws still waiting in the draw
+queue, which is safe only because an arena's next bytes are read by no earlier draw; nothing
+else may use this path. When the frame belongs to another target, has no room, or a request in
+between sent it, the bytes go through the draw queue as before. `RippleD3D7DirectUploads=0`
+switches the request off.
+
+Rig, XP, 3DMark03, one clock-only run each (1 December): CPU Test 2 39.8 with the scratch-free
+build before these changes, 40.2 with the single copy, 40.4 with none; CPU Test 1 206.0, 207.7,
+207.9. Moving the bytes is cheap there; building them is the cost. Of 21.1 million uploads in
+two passes 6.6 million went the direct way (`D8HOST direct=` in `d7draw`; `asked=` and
+`refused=` count the requests).
+
+### A freed stream arena's host buffer is kept
+
+The same counters showed 15,961 stream arenas made in two 3DMark03 passes: CPU Test 2 fills
+about four 8 MiB arenas a frame, and each replacement freed a host buffer (which first ended
+the open frame with a fenced packet, since unreferencing detaches the buffer from every
+context), made a new one and attached it again. The display driver now marks an arena
+(`RB2K_D8_BUFFER_STREAM` with the kind); the miniport puts a freed arena's host buffer aside
+(`gpu->kept`, at most `RB2K_D8_KEPT`) without telling the host and without ending the frame,
+and gives it to the next arena of that size and kind once two more fenced packets have been
+answered (`fenceDone`): the frame that was open at the free and the one after it have been
+drawn by then, so no draw still reads the old bytes. Its attachments stay. `D7BUFFERS made=`
+counts host buffers, so it falls below `freed=`. `RippleD3D8KeepArenas=0` switches it off.
+
+Rig, same runs: CPU Test 2 40.5 to 41.5, CPU Test 1 208.5 to 212.2.
+
 ### The draw queue goes to the miniport by its address
 
 The display driver gathers draw records and vertex uploads in a queue of up to 256 KiB and
