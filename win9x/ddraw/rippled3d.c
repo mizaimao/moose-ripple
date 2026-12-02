@@ -1535,6 +1535,8 @@ typedef struct {
     int gpu_only;                       /* its picture went from a system-memory texture straight to the
                                            GPU and is nowhere in the surface's own memory
                                            (tex_blt_direct) */
+    DWORD samp[9];                      /* the sampler state its OpenGL object was last given */
+    int samp_ok;                        /* ...is in there (sampler_same); 0 for a new object */
 } TEXTURE;
 
 #define TARGETS  16                     /* colour buffers a context keeps (gpu_buffer): a flip chain
@@ -1601,6 +1603,11 @@ typedef struct {
                                            draws bind those units too */
     int keyed;                          /* a bound texture is drawn with its colour key */
     BYTE ff_kind[STAGES];               /* each unit's enabled cube (1) or 3D (2) target (ff_target) */
+    /* What apply_stages last gave each fixed-function unit, so that a stage that has not
+       changed costs no OpenGL calls: the 2D target (1 off, 2 on, 0 not known) and the
+       combiner (operations, arguments and the texture factor; env_ok: they are in env). */
+    BYTE unit_2d[STAGES], env_ok[STAGES];
+    DWORD env[STAGES][7];
     TEXTURE *tex;                       /* by surface handle */
     DWORD ntex;
     DWORD ntextures;                    /* OpenGL textures made (see TEXTURE_BUDGET) */
@@ -2919,6 +2926,7 @@ static int cube_bind(RCTX *c, DWORD h, int stage, const struct shadow *sh)
         if (c->ntextures >= TEXTURE_BUDGET)
             texture_evict(c, h);
         gl->GenTextures(1, &t->name);
+        t->samp_ok = 0;
         c->ntextures++;
     }
     gl->BindTexture(GL_TEXTURE_CUBE_MAP, t->name);
@@ -3064,6 +3072,7 @@ static int volume_bind(RCTX *c, DWORD h, int stage, const struct shadow *sh)
         if (c->ntextures >= TEXTURE_BUDGET)
             texture_evict(c, h);
         gl->GenTextures(1, &t->name);
+        t->samp_ok = 0;
         c->ntextures++;
     }
     gl->BindTexture(GL_TEXTURE_3D, t->name);
@@ -3120,6 +3129,28 @@ static int volume_bind(RCTX *c, DWORD h, int stage, const struct shadow *sh)
 /* Bind the texture behind a surface handle, uploading it if it is new or has changed. 0 if
    there is no usable texture. */
 /* A 2D texture's filters, levels, addressing and border colour from its stage's states. */
+/* A texture stage's sampler state lives in the OpenGL texture object, and was written there
+   again at every bind: seven calls a stage each time any stage changed, a tenth of the
+   processor's time in 3DMark03's Wings of Fury with the calls behind them. 1 when the object
+   t already has this state; else the state is noted as the object's (the caller sets it). */
+static int sampler_same(TEXTURE *t, const DWORD *st, DWORD levels)
+{
+    DWORD k[9];
+    int i;
+    k[0] = st[D3DTSS_MAGFILTER]; k[1] = st[D3DTSS_MINFILTER]; k[2] = st[D3DTSS_MIPFILTER];
+    k[3] = st[D3DTSS_MAXMIPLEVEL]; k[4] = st[D3DTSS_MIPMAPLODBIAS]; k[5] = st[D3DTSS_ADDRESSU];
+    k[6] = st[D3DTSS_ADDRESSV]; k[7] = st[D3DTSS_BORDERCOLOR]; k[8] = levels;
+    if (t->samp_ok) {
+        for (i = 0; i < 9 && t->samp[i] == k[i]; i++) {}
+        if (i == 9)
+            return 1;
+    }
+    for (i = 0; i < 9; i++)
+        t->samp[i] = k[i];
+    t->samp_ok = 1;
+    return 0;
+}
+
 static void sampler_2d(GLF *gl, const DWORD *st, DWORD levels)
 {
     GLfloat border[4], bias;
@@ -3169,6 +3200,7 @@ static int texture_from_gpu(RCTX *c, DWORD h, TEXTURE *t, LPDDRAWI_DDRAWSURFACE_
         if (c->ntextures >= TEXTURE_BUDGET)
             texture_evict(c, h);
         gl->GenTextures(1, &t->name);
+        t->samp_ok = 0;
         c->ntextures++;
     }
     gl->BindTexture(GL_TEXTURE_2D, t->name);
@@ -3198,7 +3230,8 @@ static int texture_from_gpu(RCTX *c, DWORD h, TEXTURE *t, LPDDRAWI_DDRAWSURFACE_
     t->stamp = chain_stamp(lv, 1);
     t->scene = c->scene;
     t->dirty = 0;
-    sampler_2d(gl, st, 1);
+    if (!sampler_same(t, st, 1))
+        sampler_2d(gl, st, 1);
     return 1;
 }
 
@@ -3269,7 +3302,8 @@ static int texture_bind(RCTX *c, DWORD h, int stage)
         if (!t->dirty && t->name && t->mem == g->fpVidMem && t->w == g->wWidth && t->h == g->wHeight) {
             gl->BindTexture(GL_TEXTURE_2D, t->name);
             t->scene = c->scene;
-            sampler_2d(gl, st, t->levels);
+            if (!sampler_same(t, st, t->levels))
+                sampler_2d(gl, st, t->levels);
             return 1;
         }
         /* Its memory was written after all (a Lock), where the picture never was: what follows
@@ -3294,6 +3328,7 @@ static int texture_bind(RCTX *c, DWORD h, int stage)
         if (c->ntextures >= TEXTURE_BUDGET)
             texture_evict(c, h);
         gl->GenTextures(1, &t->name);
+        t->samp_ok = 0;
         c->ntextures++;
     }
     gl->BindTexture(GL_TEXTURE_2D, t->name);
@@ -3338,7 +3373,8 @@ static int texture_bind(RCTX *c, DWORD h, int stage)
     t->stamp = stamp;
     t->scene = c->scene;
     t->dirty = 0;
-    sampler_2d(gl, st, levels);
+    if (!sampler_same(t, st, levels))
+        sampler_2d(gl, st, levels);
     return 1;
 }
 
@@ -3457,6 +3493,8 @@ static void apply_fog_unit(RCTX *c)
     DWORD col = c->rs[D3DRENDERSTATE_FOGCOLOR];
     GLfloat fc[4];
 
+    c->unit_2d[FOG_UNIT] = 0;           /* (this unit's state is set here, not by apply_stages) */
+    c->env_ok[FOG_UNIT] = 0;
     gl->ActiveTexture(GL_TEXTURE0 + FOG_UNIT);
     if (!c->rs[D3DRENDERSTATE_FOGENABLE]) {
         gl->Disable(GL_TEXTURE_2D);
@@ -3566,6 +3604,10 @@ static void apply_stages(RCTX *c)
         if (s >= (c->dx8 ? FF8_STAGES : FF_STAGES))
             off = 1;                    /* the stages after those are only for pixel shaders */
         c->bound[s] = 0;
+        if ((off || cop == D3DTOP_DISABLE) && c->unit_2d[s] == 1 && !c->ff_kind[s]) {
+            off = 1;                    /* off, and off already: nothing to tell OpenGL */
+            continue;
+        }
         gl->ActiveTexture(GL_TEXTURE0 + s);
         if (off || cop == D3DTOP_DISABLE) {
             off = 1;
@@ -3590,14 +3632,32 @@ static void apply_stages(RCTX *c)
             on = 1;
         }
         if (!on) {
-            gl->Disable(GL_TEXTURE_2D);
+            if (c->unit_2d[s] != 1) {
+                gl->Disable(GL_TEXTURE_2D);
+                c->unit_2d[s] = 1;
+            }
             ff_target(c, s, 0);
             continue;
         }
-        gl->Enable(GL_TEXTURE_2D);
+        if (c->unit_2d[s] != 2) {
+            gl->Enable(GL_TEXTURE_2D);
+            c->unit_2d[s] = 2;
+        }
         /* a cube map or volume (Direct3D 8 and 9) samples through its own target, which
            OpenGL's fixed-function units prefer to 2D while it is enabled */
         ff_target(c, s, c->bound[s] ? texture_kind(c, c->bound[s]) : 0);
+        {
+            DWORD k[7];
+            int i;
+            k[0] = cop; k[1] = st[D3DTSS_COLORARG1]; k[2] = st[D3DTSS_COLORARG2];
+            k[3] = aop; k[4] = st[D3DTSS_ALPHAARG1]; k[5] = st[D3DTSS_ALPHAARG2]; k[6] = tf;
+            for (i = 0; c->env_ok[s] && i < 7 && c->env[s][i] == k[i]; i++) {}
+            if (c->env_ok[s] && i == 7)
+                continue;               /* the unit's combiner is this already */
+            for (i = 0; i < 7; i++)
+                c->env[s][i] = k[i];
+            c->env_ok[s] = 1;
+        }
         gl->TexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
         gl->TexEnvfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, factor);
         combine(gl, s, 0, cop, st[D3DTSS_COLORARG1], st[D3DTSS_COLORARG2]);
@@ -4149,6 +4209,7 @@ static void rt_upload(RCTX *c)
     for (u = 0; u <= FOG_UNIT; u++) {
         gl->ActiveTexture(GL_TEXTURE0 + u);
         gl->Disable(GL_TEXTURE_2D);
+        c->unit_2d[u] = 1;
         ff_target(c, u, 0);
     }
     gl->ActiveTexture(GL_TEXTURE0);
@@ -6230,6 +6291,7 @@ static int tex_blt_direct(RCTX *c, const D3DHAL_DP2TEXBLT *b, LPDDRAWI_DDRAWSURF
         if (c->ntextures >= TEXTURE_BUDGET)
             texture_evict(c, b->dwDDDestSurface);
         gl->GenTextures(1, &t->name);
+        t->samp_ok = 0;
         c->ntextures++;
     }
     gl->BindTexture(GL_TEXTURE_2D, t->name);    /* on the unit in use: the stages are set again */
