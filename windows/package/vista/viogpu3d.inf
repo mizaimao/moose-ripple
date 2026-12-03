@@ -54,10 +54,11 @@ AddReg=GraphicsSettings
 AddReg=GraphicsSettings
 
 [GraphicsSettings]
-HKR,,UserModeDriverName,0x00010000,viogpu_d3d10.dll
-HKR,,InstalledDisplayDrivers,0x00010000,viogpu_d3d10
-HKR,,UserModeDriverNameWow,0x00010000,viogpu_d3d10.dll
-HKR,,InstalledDisplayDriversWow,0x00010000,viogpu_d3d10
+; User-mode drivers: first the Direct3D 9 one, then Direct3D 10. Both are in the same DLL.
+HKR,,UserModeDriverName,0x00010000,viogpu_d3d10.dll,viogpu_d3d10.dll
+HKR,,InstalledDisplayDrivers,0x00010000,viogpu_d3d10,viogpu_d3d10
+HKR,,UserModeDriverNameWow,0x00010000,viogpu_d3d10.dll,viogpu_d3d10.dll
+HKR,,InstalledDisplayDriversWow,0x00010000,viogpu_d3d10,viogpu_d3d10
 ; Mesa's OpenGL driver, which Windows' opengl32.dll loads for this adapter
 HKR,,OpenGLDriverName,0x00010000,viogpu_wgl.dll
 HKR,,OpenGLVersion,0x00010001,4096
