@@ -3338,7 +3338,11 @@ D3D9UploadRefused(int line, bool indexed, INT index_bias, UINT min_index, UINT n
  * handed over, and the program stands still without an error (3DMark03's CPU tests: 847,536
  * bytes with every draw, 1,452 buffers in one command buffer). */
 static uint64_t d3d9_upload_bytes;
-#define D3D9_UPLOAD_BYTES_A_FLUSH (128ull * 1024 * 1024)
+/* A quarter of what the winsys buffer cache keeps (128 MB): the buffers of the batches
+ * before the last are idle by then and are used again. With one batch as large as the
+ * cache, each batch pushed the idle buffers of the one before it out, and every draw of
+ * the CPU tests made a new buffer (54,679 allocations of 66 GB in one run). */
+#define D3D9_UPLOAD_BYTES_A_FLUSH (32ull * 1024 * 1024)
 
 static bool
 D3D9UploadWorkerUserVertexBuffers(
@@ -4022,10 +4026,43 @@ D3D9DrawIndexedPrimitive2(HANDLE hDevice,
       first_vertex_offset = (INT)((int64_t)first_vertex_offset + k * stride);
    }
 
+   /* The range the runtime gives can be the whole of a large buffer for a draw that uses a
+    * small part of it (3DMark03's CPU test 2: 17,657 vertices, 847,536 bytes, named by each
+    * of some 600 draws a frame, and all of it was copied for each). The vertices come from
+    * memory and are copied for the draw, so when the range is large the indices are read for
+    * the range they really use. */
+   UINT min_index = data->MinIndex;
+   UINT num_vertices = data->NumVertices;
+   const UINT index_count =
+      D3D9PrimitiveVertexCount(data->PrimitiveType, data->PrimitiveCount);
+   if (index_count && stride > 0 && (uint64_t)num_vertices * stride > 16384) {
+      const uint8_t *first = (const uint8_t *)indices + data->StartIndexOffset;
+      UINT low = UINT_MAX, high = 0;
+      if (index_size == 2) {
+         const uint16_t *p = (const uint16_t *)first;
+         for (UINT i = 0; i < index_count; ++i) {
+            low = MIN2(low, (UINT)p[i]);
+            high = MAX2(high, (UINT)p[i]);
+         }
+      } else {
+         const uint32_t *p = (const uint32_t *)first;
+         for (UINT i = 0; i < index_count; ++i) {
+            low = MIN2(low, p[i]);
+            high = MAX2(high, p[i]);
+         }
+      }
+      /* only ever narrower than what the runtime said */
+      if (low >= min_index && high >= low &&
+          (uint64_t)high < (uint64_t)min_index + num_vertices) {
+         min_index = low;
+         num_vertices = high - low + 1;
+      }
+   }
+
    return D3D9DrawDiffuse(device, data->PrimitiveType,
                           data->PrimitiveCount, 0, first_vertex_offset,
                           true, index_bias, data->StartIndexOffset / index_size,
-                          data->MinIndex, data->NumVertices, index_size,
+                          min_index, num_vertices, index_size,
                           indices, true);
 }
 
