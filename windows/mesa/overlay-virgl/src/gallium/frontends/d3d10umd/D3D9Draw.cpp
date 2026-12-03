@@ -1490,6 +1490,23 @@ D3D9FillTranslatedVsVertexElements(const D3D9Device *device,
           element->Method != D3DDECLMETHOD_DEFAULT)
          return D3D9NoVertexElements(__LINE__, device, shader);
 
+      /* A declared element whose stream has no buffer reads as zeros instead of failing
+       * the draw (3DMark03 draws that way); it takes the zero attribute like an element
+       * the declaration lacks. */
+      if (!device->streams[element->Stream].sysmem &&
+          !device->streams[element->Stream].vertex_buffer) {
+         static bool said;
+         if (!said) {
+            said = true;
+            ripple_logf("d3d9: a declared vertex element reads stream %u, which has no buffer: zeros",
+                        (unsigned)element->Stream);
+         }
+         memset(&elements[input], 0, sizeof(elements[input]));
+         missing |= 1u << input;
+         count = input + 1;
+         continue;
+      }
+
       const enum pipe_format format = D3D9DeclTypeToPipeFormat(element->Type);
       if (format == PIPE_FORMAT_NONE)
          return D3D9NoVertexElements(__LINE__, device, shader);
@@ -3243,41 +3260,59 @@ D3D9FillStreamVertexBuffer(D3D9Device *device, UINT stream,
    if (stream >= ARRAYSIZE(device->streams) ||
        (!device->streams[stream].sysmem &&
         !device->streams[stream].vertex_buffer) ||
-       !device->streams[stream].stride)
+       !device->streams[stream].stride) {
+      if (stream < ARRAYSIZE(device->streams))
+         ripple_logf("d3d9: stream %u cannot be bound: buffer %p, memory %p, stride %u, offset %u",
+                     (unsigned)stream, (void *)device->streams[stream].vertex_buffer,
+                     device->streams[stream].sysmem, (unsigned)device->streams[stream].stride,
+                     (unsigned)device->streams[stream].offset);
       return false;
+   }
 
    const bool instance_data =
       device->streams[stream].divider & D3DSTREAMSOURCE_INSTANCEDATA;
    const INT stream_offset = instance_data ? 0 : first_vertex_offset;
    if (device->streams[stream].sysmem) {
-      if (stream_offset < 0)
+      if (stream_offset < 0) {
+         ripple_logf("d3d9: stream %u (memory) starts %d bytes before its data", (unsigned)stream, (int)stream_offset);
          return false;
+      }
       vbuffer->is_user_buffer = true;
       vbuffer->buffer.user = (const uint8_t *)device->streams[stream].sysmem +
                              stream_offset;
    } else {
       D3D9Resource *resource =
          D3D9CastResource(device->streams[stream].vertex_buffer);
-      if (!resource || !resource->pipe_resource)
+      if (!resource || !resource->pipe_resource) {
+         ripple_logf("d3d9: stream %u has a buffer without a host resource (%p)", (unsigned)stream, (void *)resource);
          return false;
+      }
       const int64_t buffer_offset =
          (int64_t)device->streams[stream].offset + stream_offset;
-      if (buffer_offset < 0)
+      if (buffer_offset < 0) {
+         ripple_logf("d3d9: stream %u starts before its buffer: offset %u, first vertex offset %d",
+                     (unsigned)stream, (unsigned)device->streams[stream].offset, (int)stream_offset);
          return false;
+      }
       D3D9SubResource *resource_sub = resource->surf_count ?
          &resource->surfaces[0] : NULL;
       D3D9SubResource *sub = D3D9GetLiveCpuBufferSubResource(resource);
       if (sub) {
-         if ((uint64_t)buffer_offset > sub->size)
+         if ((uint64_t)buffer_offset > sub->size) {
+            ripple_logf("d3d9: stream %u starts past its buffer: offset %lld of %llu bytes",
+                        (unsigned)stream, (long long)buffer_offset, (unsigned long long)sub->size);
             return false;
+         }
          vbuffer->is_user_buffer = true;
          vbuffer->buffer.user = sub->data + buffer_offset;
          vbuffer->buffer_offset = 0;
          return true;
       }
       if (resource_sub && resource_sub->cpu_dirty &&
-          !D3D9UploadSubResource(device, resource, 0))
+          !D3D9UploadSubResource(device, resource, 0)) {
+         ripple_logf("d3d9: stream %u: its buffer could not be sent to the host", (unsigned)stream);
          return false;
+      }
       vbuffer->is_user_buffer = false;
       vbuffer->buffer.resource = resource->pipe_resource;
       vbuffer->buffer_offset = (unsigned)buffer_offset;
@@ -3285,6 +3320,25 @@ D3D9FillStreamVertexBuffer(D3D9Device *device, UINT stream,
 
    return true;
 }
+/* Why a draw's vertex data could not be staged for the worker, in the driver's log. */
+static bool
+D3D9UploadRefused(int line, bool indexed, INT index_bias, UINT min_index, UINT num_vertices,
+                  unsigned buffer_offset)
+{
+   ripple_logf("d3d9: vertex data not staged at D3D9Draw.cpp line %d: %s, bias %d, min index %u, "
+               "%u vertices, stream 0 offset %u", line, indexed ? "indexed" : "arrays",
+               (int)index_bias, (unsigned)min_index, (unsigned)num_vertices, buffer_offset);
+   return false;
+}
+
+
+/* Bytes of vertex data sent in upload buffers since the commands were last handed over because
+ * of them. Windows makes every buffer a command buffer names resident in the 1 GB segment
+ * before the kernel driver gets it; a command buffer that names more than fits is never
+ * handed over, and the program stands still without an error (3DMark03's CPU tests: 847,536
+ * bytes with every draw, 1,452 buffers in one command buffer). */
+static uint64_t d3d9_upload_bytes;
+#define D3D9_UPLOAD_BYTES_A_FLUSH (128ull * 1024 * 1024)
 
 static bool
 D3D9UploadWorkerUserVertexBuffers(
@@ -3305,13 +3359,13 @@ D3D9UploadWorkerUserVertexBuffers(
    struct pipe_context *pipe = device ? device->pipe : NULL;
    if (!pipe || !pipe->stream_uploader || !elements || !element_count ||
        !vbuffers || !uploads)
-      return false;
+      return D3D9UploadRefused(__LINE__, indexed, index_bias, min_index, num_vertices, vbuffers[0].buffer_offset);
 
    uploads->pipe = pipe;
 
    const int64_t indexed_first = (int64_t)min_index + index_bias;
    if (indexed && indexed_first < 0)
-      return false;
+      return D3D9UploadRefused(__LINE__, indexed, index_bias, min_index, num_vertices, vbuffers[0].buffer_offset);
 
    const uint64_t vertex_first = indexed ?
       (uint64_t)indexed_first : start_vertex;
@@ -3334,7 +3388,7 @@ D3D9UploadWorkerUserVertexBuffers(
             (enum pipe_format)element->src_format);
          if (!size || (used && (stride != element->src_stride ||
                                divisor != element->instance_divisor)))
-            return false;
+            return D3D9UploadRefused(__LINE__, indexed, index_bias, min_index, num_vertices, vbuffers[0].buffer_offset);
 
          used = true;
          stride = element->src_stride;
@@ -3348,7 +3402,7 @@ D3D9UploadWorkerUserVertexBuffers(
       if (!used)
          continue;
       if (!span || !vbuffer->buffer.user)
-         return false;
+         return D3D9UploadRefused(__LINE__, indexed, index_bias, min_index, num_vertices, vbuffers[0].buffer_offset);
 
       const uint64_t first = divisor ? 0 : vertex_first;
       const uint64_t count = divisor ?
@@ -3358,12 +3412,12 @@ D3D9UploadWorkerUserVertexBuffers(
           (stride &&
            (first > UINT_MAX / stride ||
             count - 1 > (UINT_MAX - span) / stride)))
-         return false;
+         return D3D9UploadRefused(__LINE__, indexed, index_bias, min_index, num_vertices, vbuffers[0].buffer_offset);
 
       const uint64_t source_offset = first * stride;
       const uint64_t size = stride ? (count - 1) * stride + span : span;
       if (source_offset > UINT_MAX - size)
-         return false;
+         return D3D9UploadRefused(__LINE__, indexed, index_bias, min_index, num_vertices, vbuffers[0].buffer_offset);
 
       if (!vbuffer->is_user_buffer) {
          if (stream >= ARRAYSIZE(device->streams) ||
@@ -3391,7 +3445,7 @@ D3D9UploadWorkerUserVertexBuffers(
             (uint64_t)sub->worker_upload_offset + vbuffer->buffer_offset;
          if (new_buffer_offset < snapshot_start ||
              new_buffer_offset - snapshot_start > UINT_MAX)
-            return false;
+            return D3D9UploadRefused(__LINE__, indexed, index_bias, min_index, num_vertices, vbuffers[0].buffer_offset);
 
          vbuffer->buffer.resource = sub->worker_upload_buffer;
          vbuffer->buffer_offset =
@@ -3402,6 +3456,11 @@ D3D9UploadWorkerUserVertexBuffers(
       unsigned upload_offset = 0;
       struct pipe_resource *upload_buffer = NULL;
       struct pipe_resource *release_buffer = NULL;
+      if (d3d9_upload_bytes > D3D9_UPLOAD_BYTES_A_FLUSH) {
+         d3d9_upload_bytes = 0;
+         pipe->flush(pipe, NULL, 0);
+      }
+      d3d9_upload_bytes += size;
       u_upload_data(pipe->stream_uploader,
                     (unsigned)source_offset,
                     (unsigned)size,
@@ -3411,8 +3470,11 @@ D3D9UploadWorkerUserVertexBuffers(
                     &upload_buffer,
                     &release_buffer);
       if (!upload_buffer || upload_offset < source_offset) {
+         ripple_logf("d3d9: vertex upload of %u bytes from offset %u, stride %u: buffer %p at %u",
+                     (unsigned)size, (unsigned)source_offset, (unsigned)stride,
+                     (void *)upload_buffer, upload_offset);
          pipe_resource_release(pipe, release_buffer);
-         return false;
+         return D3D9UploadRefused(__LINE__, indexed, index_bias, min_index, num_vertices, vbuffers[0].buffer_offset);
       }
 
       uploads->resources[stream] = release_buffer;
@@ -3947,9 +4009,22 @@ D3D9DrawIndexedPrimitive2(HANDLE hDevice,
       return E_NOTIMPL;
    }
 
+   /* A negative base (3DMark03's CPU tests: -224 and -76944 bytes, not always a whole number
+    * of vertices) cannot be a buffer offset. Vertex i is at base + i * stride in stream 0, the
+    * only stream of this call: the same place as (base + k * stride) + (i - k) * stride, so
+    * the smallest k that makes the first term zero or more goes into the index bias. */
+   INT first_vertex_offset = data->BaseVertexOffset;
+   INT index_bias = 0;
+   const int64_t stride = device->streams[0].stride;
+   if (first_vertex_offset < 0 && stride > 0) {
+      const int64_t k = (-(int64_t)first_vertex_offset + stride - 1) / stride;
+      index_bias = (INT)-k;
+      first_vertex_offset = (INT)((int64_t)first_vertex_offset + k * stride);
+   }
+
    return D3D9DrawDiffuse(device, data->PrimitiveType,
-                          data->PrimitiveCount, 0, data->BaseVertexOffset,
-                          true, 0, data->StartIndexOffset / index_size,
+                          data->PrimitiveCount, 0, first_vertex_offset,
+                          true, index_bias, data->StartIndexOffset / index_size,
                           data->MinIndex, data->NumVertices, index_size,
                           indices, true);
 }
