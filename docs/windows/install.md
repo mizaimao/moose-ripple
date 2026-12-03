@@ -27,8 +27,9 @@ Both systems also get Direct3D 10 where the host's renderer offers OpenGL 3.2
 or later (a Linux host with a desktop GPU). On a host that offers OpenGL ES
 (UTM on Apple silicon) there is no Direct3D 10, and Aero runs on the
 Direct3D 9 part. On Vista, Direct3D 10 is new and little tested: a triangle and
-texture updates in a test program, no game yet. Vista's Direct3D 10 itself has no
-B8G8R8A8 or B8G8R8X8 textures; a program that asks for them is refused by Windows.
+texture updates in a test program, no game yet. On the test guest (Vista SP2
+without the Platform Update) Windows refuses B8G8R8A8 and B8G8R8X8 textures in Direct3D 10
+before the driver is asked.
 
 Not yet:
 
