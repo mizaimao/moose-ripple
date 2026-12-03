@@ -2372,6 +2372,10 @@ void __cdecl vgpu_display_gamma(u32 index, u32 value)
 
 /* SET_SCANOUT takes the console from VGA for this boot. The DOS image uses the same
    transport so the GPU contexts and display resources stay valid across a switch. */
+static void cursor_hide_now(void);
+static void cursor_tick(void);
+static u8 *cursor_reqs;                 /* the cursor queue's requests (the pointer, below) */
+
 u32 __cdecl vgpu_show_dos(u32 vm)
 {
     if (takeover && vram) {
@@ -2383,6 +2387,7 @@ u32 __cdecl vgpu_show_dos(u32 vm)
         dac_resume.window_stream = 0;
         dac_focus_serial = vgpu_dac_vm == vm ? display_serial : 0;
         dos_reported = 0;
+        cursor_hide_now();
         queue_refresh(1);
         return dac_focus_serial;
     }
@@ -2397,6 +2402,7 @@ void __cdecl vgpu_leave_windows(void)
             dac_resume.vm = dos_active;
     }
     end_cpu_flips();
+    cursor_hide_now();
     display_serial++;
     dos_active = 0;
     dac_focus_serial = 0;
@@ -2454,6 +2460,13 @@ void __cdecl vgpu_desktop_tick(void)
 {
     u32 age, start = vmm_time_ms();
     refresh_pending = 0;
+    /* Before the desktop is ours (VGA shows the card's memory) only the pointer is. */
+    if (!takeover && cursor_reqs && lock && !vmm_mutex_owner(lock)) {
+        vmm_mutex_enter(lock);
+        if (device_ready())
+            cursor_tick();
+        vmm_mutex_leave(lock);
+    }
     if (!takeover || (!upload.head && ((!display_bpp && !dos_active) || (gpu_page && !pending_gpu))))
         return;
     if (lock && !vmm_mutex_owner(lock)) {
@@ -2461,6 +2474,7 @@ void __cdecl vgpu_desktop_tick(void)
         if (upload.head && device_ready())
             retire_upload(1);
         if (takeover && (display_bpp || dos_active) && device_ready()) {
+            cursor_tick();
             if (!gpu_page) {
                 if (!cpu_owner || vmm_time_ms() - last_cpu_sample >= DISPLAY_PERIOD_MS)
                     desktop_refresh(cpu_owner != 0);
@@ -2780,6 +2794,188 @@ static u32 present_window(const struct rvd_window *p, u32 in_len, u32 process)
         return 0;
     win_flush();
     return 0;
+}
+
+/* ---- The pointer on the host's cursor plane (#263, #344) ------------------------------------ */
+/* Windows 9x draws the pointer into the frame buffer itself unless the display driver takes it;
+   then every move waited for the next desktop copy (about 27 a second in UTM, fewer under load).
+   The display driver hands us SetCursor's shape and MoveCursor's position instead
+   (VDD_REGISTER_DISPLAY_DRIVER_INFO, RVD_CURSOR_SHAPE and RVD_CURSOR_MOVE in ripplevd.asm). A
+   move goes out at once on the cursor queue: one small request, no answer to wait for, at most
+   CURSOR_SLOTS of them on the way (a move made while they all are goes with the next one or the
+   desktop tick). The shape, 64x64 in B8G8R8A8, is sent by the desktop tick, which also takes the
+   pointer off the screen for a DOS session and puts it back after. MoveCursor can come at
+   interrupt time: the move path touches only the cursor queue and these variables. */
+#define GPU_CMD_UPDATE_CURSOR   0x0300
+#define GPU_CMD_MOVE_CURSOR     0x0301
+#define CURSOR_ID       (MAX_BUFFERS + 1 + DESKTOP_SLOTS + 2)   /* after window_rows()'s two */
+#define CURSOR_SIZE     64
+#define CURSOR_SLOTS    4
+#define CURSOR_FORMAT   1           /* VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM */
+#define RVD_SIGNATURE3  0x33445652UL /* "RVD3": the pointer is ours (r9x.h) */
+struct gpu_cursor {
+    struct gpu_ctrl_hdr hdr;
+    u32 scanout, x, y, padding;
+    u32 id, hot_x, hot_y, padding2;
+};
+struct cursor_shape { short hot_x, hot_y, cx, cy, width_bytes; u8 planes, bits; };
+static u32 cursor_next[CURSOR_SIZE * CURSOR_SIZE];  /* the shape SetCursor gave, not yet sent */
+static u8 *cursor_mem;
+static u32 cursor_handle, cursor_reqs_phys, cursor_made, cursor_sent_slots;
+static u32 cursor_serial, cursor_host_serial, cursor_on, cursor_host_on, cursor_hot;
+static volatile u32 cursor_xy, cursor_moved, cursor_moves;
+
+/* One request on the cursor queue, if a slot is free. */
+static int cursor_send(u32 type, u32 id)
+{
+    struct vq *q = &cursorq;
+    struct gpu_cursor *c;
+    u32 slot, xy = cursor_xy;
+
+    if (!q->size || !cursor_reqs || stalled ||
+        (u16)(q->avail->idx - q->used->idx) >= CURSOR_SLOTS || q->size < CURSOR_SLOTS)
+        return 0;
+    slot = cursor_sent_slots++ % CURSOR_SLOTS;
+    c = (struct gpu_cursor *)(cursor_reqs + slot * 64);
+    zero(c, sizeof(*c));
+    c->hdr.type = type;
+    c->x = (u32)(long)(short)(xy & 0xFFFF);
+    c->y = (u32)(long)(short)(xy >> 16);
+    c->id = id;
+    c->hot_x = cursor_hot & 0xFFFF;
+    c->hot_y = cursor_hot >> 16;
+    q->desc[slot].addr_lo = cursor_reqs_phys + slot * 64; q->desc[slot].addr_hi = 0;
+    q->desc[slot].len = sizeof(*c); q->desc[slot].flags = 0; q->desc[slot].next = 0;
+    q->avail->ring[q->avail->idx % q->size] = (u16)slot;
+    q->avail->idx++;
+    wr16(q->notify, 0, q->index);
+    return 1;
+}
+
+static int cursor_usable(void)
+{
+    return cursorq.size >= CURSOR_SLOTS && display_bpp && !dos_active && !stalled;
+}
+
+/* RVD_CURSOR_SHAPE: shape is SetCursor's CURSORSHAPE (flat), 0 to hide the pointer. RVD_SIGNATURE3
+   when the pointer is ours from here on; anything else and the display driver draws it. */
+u32 __cdecl vgpu_cursor_shape(const struct cursor_shape *shape)
+{
+    const u8 *and_mask, *xor_mask;
+    u32 x, y, a, b;
+    static u32 refusals;
+
+    if (!cursor_usable()) {
+        if (refusals++ < 3) {
+            dbg("rvd: pointer not taken: queue "); dbg_hex(cursorq.size); dbg(", takeover ");
+            dbg_hex(takeover); dbg(", bpp "); dbg_hex(display_bpp); dbg(", DOS ");
+            dbg_hex(dos_active); dbg("\r\n");
+        }
+        return 0;
+    }
+    if (!lock)                                  /* (made by the first DeviceIoControl else) */
+        lock = vmm_mutex_create();
+    if (!cursor_reqs) {
+        cursor_reqs = (u8 *)vmm_alloc_contig(1, &cursor_reqs_phys);
+        if (!cursor_reqs)
+            return 0;
+    }
+    if (!shape) {
+        cursor_on = 0;
+        cursor_serial++;
+        queue_refresh(1);
+        return RVD_SIGNATURE3;
+    }
+    if (shape->planes != 1 || shape->bits != 1 || shape->cx <= 0 || shape->cy <= 0 ||
+        shape->cx > CURSOR_SIZE || shape->cy > CURSOR_SIZE || shape->width_bytes * 8 < shape->cx ||
+        shape->width_bytes > CURSOR_SIZE / 8 * 2) {
+        cursor_on = 0;                          /* a colour pointer: the DIB engine draws it, */
+        cursor_serial++;                        /* and ours leaves the screen */
+        queue_refresh(1);
+        return 0;
+    }
+    and_mask = (const u8 *)(shape + 1);
+    xor_mask = and_mask + shape->width_bytes * shape->cy;
+    zero(cursor_next, sizeof(cursor_next));
+    for (y = 0; y < (u32)shape->cy; y++)
+        for (x = 0; x < (u32)shape->cx; x++) {
+            a = and_mask[y * shape->width_bytes + x / 8] >> (7 - x % 8) & 1;
+            b = xor_mask[y * shape->width_bytes + x / 8] >> (7 - x % 8) & 1;
+            /* AND 1 XOR 0: the screen shows through. AND 0: black or white. AND 1 XOR 1 turns
+               the screen's colour over, which a cursor plane can't: black, as the I-beam on a
+               white page shows. */
+            cursor_next[y * CURSOR_SIZE + x] = a && !b ? 0 : !a && b ? 0xFFFFFFFFUL : 0xFF000000UL;
+        }
+    cursor_hot = ((u32)(u16)shape->hot_y << 16) | (u16)shape->hot_x;
+    cursor_on = 1;
+    cursor_serial++;
+    queue_refresh(1);
+    return RVD_SIGNATURE3;
+}
+
+/* RVD_CURSOR_MOVE: xy is y << 16 | x, where MoveCursor puts the hot spot; virtio-gpu takes the
+   hot spot's position too and draws the image that far up and left of it. */
+u32 __cdecl vgpu_cursor_move(u32 xy)
+{
+    cursor_xy = xy;
+    if (!cursor_host_on || !cursor_usable())
+        return cursor_usable() ? RVD_SIGNATURE3 : 0;
+    cursor_moved = !cursor_send(GPU_CMD_MOVE_CURSOR, CURSOR_ID);
+    if (cursor_moves++ < 3) {                  /* (the first moves, to show the path works) */
+        dbg("rvd: pointer to "); dbg_hex(xy); dbg(cursor_moved ? ", queue full\r\n" : "\r\n");
+    }
+    return RVD_SIGNATURE3;
+}
+
+/* Off the screen now: a DOS session or Windows leaving its mode. */
+static void cursor_hide_now(void)
+{
+    if (cursor_host_on && cursor_send(GPU_CMD_UPDATE_CURSOR, 0))
+        cursor_host_on = 0;
+}
+
+/* From the desktop tick, under the lock: the shape, showing and hiding, a move left over. */
+static void cursor_tick(void)
+{
+    struct gpu_create_2d *r2;
+    struct gpu_upload_2d *u;
+    u32 want = cursor_on && cursor_usable();
+
+    if (!cursor_reqs)
+        return;
+    if (want && (cursor_serial != cursor_host_serial || !cursor_host_on)) {  /* (back from DOS) */
+        if (!cursor_made) {
+            cursor_mem = (u8 *)vmm_alloc_pages(CURSOR_SIZE * CURSOR_SIZE * 4 / 4096, &cursor_handle);
+            if (!cursor_mem)
+                return;
+            r2 = (struct gpu_create_2d *)request(GPU_CMD_RESOURCE_CREATE_2D, 0, sizeof(*r2));
+            r2->id = CURSOR_ID;
+            r2->format = CURSOR_FORMAT;
+            r2->w = r2->h = CURSOR_SIZE;
+            if (!simple(sizeof(*r2)) ||
+                !attach_backing(CURSOR_ID, cursor_mem, CURSOR_SIZE * CURSOR_SIZE * 4 / 4096)) {
+                dbg("rvd: no pointer image on the host\r\n");
+                cursor_on = 0;
+                return;
+            }
+            cursor_made = 1;
+            dbg("rvd: the pointer is on the host's cursor plane\r\n");
+        }
+        copy(cursor_mem, cursor_next, sizeof(cursor_next));
+        u = (struct gpu_upload_2d *)request(GPU_CMD_TRANSFER_TO_HOST_2D, 0, sizeof(*u));
+        u->rect.w = u->rect.h = CURSOR_SIZE;
+        u->id = CURSOR_ID;
+        if (!simple(sizeof(*u)))
+            return;
+        if (cursor_send(GPU_CMD_UPDATE_CURSOR, CURSOR_ID)) {
+            cursor_host_serial = cursor_serial;
+            cursor_host_on = 1;
+            cursor_moved = 0;
+        }
+    } else if (!want)
+        cursor_hide_now();
+    else if (cursor_moved && cursor_host_on)
+        cursor_moved = !cursor_send(GPU_CMD_MOVE_CURSOR, CURSOR_ID);
 }
 
 /* ---- The interface for user-mode drivers: DeviceIoControl on \\.\RIPPLEVD (rvd.h) ------------- */
