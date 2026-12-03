@@ -201,6 +201,30 @@ static BOOL add_visible(RB2K_GL_FRAME *out, const RECTL *window, const RECTL *cl
     return TRUE;
 }
 
+/* The desktop in guest memory after OpenGL frames went onto it on the host: the area of
+ * the page that is older than the screen, read back when GDI next touches it. */
+static DISPLAY *stalePage;
+static RECTL staleArea;
+
+static void page_access(DISPLAY *d, const RECTL *rect)
+{
+    if (stalePage != d) return;
+    if (rect && (rect->left >= staleArea.right || rect->right <= staleArea.left ||
+                 rect->top >= staleArea.bottom || rect->bottom <= staleArea.top)) return;
+    stalePage = NULL;
+    {
+        /* As rb_memory_primary_read, with who asked, for the statistics (GLPAINT). */
+        RB2K_RVD_REQUEST r;
+        begin(&r, RB2K_RVD_OP_PRIMARY_READ);
+        r.b = paintTag ? paintTag : 0xffff;
+        if (rect) {
+            r.u.rect.left = rect->left > 0 ? rect->left : 0; r.u.rect.top = rect->top > 0 ? rect->top : 0;
+            r.u.rect.right = rect->right > 0 ? rect->right : 0; r.u.rect.bottom = rect->bottom > 0 ? rect->bottom : 0;
+        }
+        request(d, &r, NULL, 0);
+    }
+}
+
 ULONG DrvDrawEscape(SURFOBJ *surface, ULONG code, CLIPOBJ *clip, RECTL *window,
                     ULONG inSize, PVOID in)
 {
@@ -210,10 +234,11 @@ ULONG DrvDrawEscape(SURFOBJ *surface, ULONG code, CLIPOBJ *clip, RECTL *window,
     ULONG bytes, returned;
     BOOL ok;
     if (code != RB2K_GL_PRESENT_ESCAPE && code != RB2K_GL_RECT_PRESENT_ESCAPE &&
-        code != RB2K_GL_INLINE_PRESENT_ESCAPE) return (ULONG)-1;
+        code != RB2K_GL_INLINE_PRESENT_ESCAPE && code != RB2K_GL_MEMORY_PRESENT_ESCAPE) return (ULONG)-1;
     if (!lock || !surface || !surface->dhpdev || !clip || !window ||
         !frame || inSize != sizeof(*frame)) return 0;
     d = (DISPLAY *)surface->dhpdev;
+    if (code == RB2K_GL_MEMORY_PRESENT_ESCAPE && !d->memoryPrimary) return 0;
     if (!d->cpuSurface || surface->hsurf != d->surface || d->bitmapFormat != BMF_32BPP || d->flipOwner ||
         (__int64)window->right - window->left != frame->width ||
         (__int64)window->bottom - window->top != frame->height) return 0;
@@ -241,7 +266,24 @@ ULONG DrvDrawEscape(SURFOBJ *surface, ULONG code, CLIPOBJ *clip, RECTL *window,
     bytes = FIELD_OFFSET(RB2K_GL_FRAME, rects) + out.count * sizeof(out.rects[0]);
     EngAcquireSemaphore(lock);
     ok = EngDeviceIoControl(d->miniport, IOCTL_RB2K_GL_FRAME, &out, bytes, NULL, 0, &returned) == 0;
-    if (ok) d->glActive = TRUE;
+    /* The GPU desktop keeps its books in the GDI hooks. A desktop in guest memory has the
+     * frame on the host only: that area of its page is read back when GDI next touches it
+     * (rb_gl_cpu_access). */
+    if (ok && d->memoryPrimary) {
+        ULONG i;
+        if (stalePage != d) { stalePage = d; staleArea.left = staleArea.top = staleArea.right = staleArea.bottom = 0; }
+        for (i = 0; i < out.count; ++i) {
+            const RB2K_RECT *r = &out.rects[i];
+            if (staleArea.left >= staleArea.right) {
+                staleArea.left = r->left; staleArea.top = r->top; staleArea.right = r->right; staleArea.bottom = r->bottom;
+                continue;
+            }
+            if ((LONG)r->left < staleArea.left) staleArea.left = r->left;
+            if ((LONG)r->top < staleArea.top) staleArea.top = r->top;
+            if ((LONG)r->right > staleArea.right) staleArea.right = r->right;
+            if ((LONG)r->bottom > staleArea.bottom) staleArea.bottom = r->bottom;
+        }
+    } else if (ok) d->glActive = TRUE;
     EngReleaseSemaphore(lock);
     return ok ? 1 : 0;
 }
@@ -275,6 +317,7 @@ BOOL rb_gl_cpu_access(DISPLAY *d, const RECTL *rect, ULONG access)
 {
     RB2K_RVD_REQUEST r;
     LONG w, h;
+    if (d && stalePage) page_access(d, rect);
     if (!d || !d->glActive) return TRUE;
     w = (LONG)d->mode.VisScreenWidth; h = (LONG)d->mode.VisScreenHeight;
     begin(&r, RB2K_RVD_OP_GDI_ACCESS);

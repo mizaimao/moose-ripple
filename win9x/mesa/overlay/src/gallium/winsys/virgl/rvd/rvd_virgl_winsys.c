@@ -70,6 +70,7 @@
 #define RB2K_GL_PRESENT_ESCAPE 0x52420012
 #define RB2K_GL_RECT_PRESENT_ESCAPE 0x52420015
 #define RB2K_GL_INLINE_PRESENT_ESCAPE 0x52420017
+#define RB2K_GL_MEMORY_PRESENT_ESCAPE 0x52420040
 
 #define CACHE_TIMEOUT_USEC      1000000
 
@@ -1243,7 +1244,11 @@ static struct virgl_winsys *rvd_winsys_create(void)
    ws->nt = nt;
    if (nt) {
       const char *present = getenv("RIPPLE_GL_PRESENT");
-      if (present) {
+      /* Not set: the display driver takes frames by host copy when the desktop is in guest
+       * memory and refuses otherwise (then the GDI path below, as with 0). */
+      if (!present)
+         ws->present_escape = RB2K_GL_MEMORY_PRESENT_ESCAPE;
+      else {
          if (!strcmp(present, "1"))
             ws->present_escape = RB2K_GL_PRESENT_ESCAPE;
          else if (!strcmp(present, "rect"))

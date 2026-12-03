@@ -683,6 +683,49 @@ whether each is enabled. `pstacks.exe <program.exe> <hex offset> <hex bytes>` pr
 program's own code at that offset as hex (up to 0x1000 bytes), for a disassembler on the host
 (`objdump -D -b binary -m i386`).
 
+### OpenGL frames by host copy
+
+With the desktop in memory an OpenGL swap on the ordinary path costs three trips for the same
+pixels: the ICD reads the frame back, GDI copies it into the page, and the page's upload sends
+it to the host again. With `RIPPLE_GL_PRESENT=1` the ICD's `DrawEscape` now works in this mode
+too (`rb_memory_primary_gl` in `gpu_primary.c`; before, the escape was refused and the ICD fell
+back): the frame's visible rectangles are copied on the host from the program's buffer into
+the desktop's resource, in the program's context, and the flush follows; neither is waited
+for. The resource stays attached to that context. The page is not read back per frame. The
+miniport marks it stale with the frames' area, and the display driver remembers that area
+(`page_access` in `display_rvd.c`): the first GDI call that draws on it or reads from it
+(`rb_gl_cpu_access`) brings that area back with one `TRANSFER_FROM_HOST_3D` first.
+
+Nano, XP, QEMU window (`sdl,gl=on`), `glpresent.exe`, 240 swaps, 2 December 2026, one boot:
+
+| Case | Ordinary path, ms | Host copy, ms |
+| --- | --- | --- |
+| Full screen 1024x768 | 1,596 | 119 |
+| Window 640x480 | 719 | 108 |
+| Window, covered in the middle | 780 | 79 |
+| Window under 20 stripes | 867 | 100 |
+
+All eight runs pass their pixel checks (read with `GetPixel`, so through the read back), skips
+0. The host-copy times are not frame rates of the host: nothing waits for its GPU, and the
+scene is two rectangles. What they show is that the guest's share of a swap fell from 3 to 7 ms
+to under half a millisecond.
+
+Limits: a program whose window is not in front keeps Windows busy copying from the desktop
+under it every frame (`GLP paint tag=2`, 240 calls in 240 swaps), and each such call reads
+the area back: 1,050 to 1,330 ms for the windowed cases, slower than the ordinary path's 850.
+The ICD asks for the path by itself: without `RIPPLE_GL_PRESENT` it sends
+`RB2K_GL_MEMORY_PRESENT_ESCAPE`, which the display driver answers only with the desktop in
+guest memory; on the VGA primary it is refused and the ICD paints through GDI as before
+(`rvd_virgl_winsys.c`; this needs a `ripplegl.dll` built from this tree). `RIPPLE_GL_PRESENT=0`
+keeps the ordinary path. With the new ICD and no variable, same host, one boot each: in the
+mode 104 (full), 86, 88 and 89 ms against 1,533, 780, 769 and 896 with `0`; on the VGA primary
+1,538, 726, 728 and 824 against 1,556, 690, 749 and 861, all on the ordinary path
+(`gpu=0`), all passing.
+
+`glpresent.exe` now takes the foreground itself when started from a console that is not in
+front (its checks did not run otherwise), accepts a path without fences, and prints the
+pixels per paint tag.
+
 ### The screen flush is not waited for
 
 `D7WAIT` (`d7draw.exe`) now also counts the desktop in memory: a read back as `transfer_us`, an

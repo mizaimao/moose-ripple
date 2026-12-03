@@ -108,6 +108,15 @@ int main(int argc, char **argv)
         NULL, NULL, wc.hInstance, NULL);
     if (!window) return 1;
     SetForegroundWindow(window);
+    if (GetForegroundWindow() != window) {
+        /* Started from a console that is not in front, Windows refuses: ask as the thread that is. */
+        DWORD front = GetWindowThreadProcessId(GetForegroundWindow(), NULL), self = GetCurrentThreadId();
+        if (front && front != self && AttachThreadInput(self, front, TRUE)) {
+            BringWindowToTop(window);
+            SetForegroundWindow(window);
+            AttachThreadInput(self, front, FALSE);
+        }
+    }
     UpdateWindow(window);
     dc = GetDC(window);
     GetCursorPos(&savedCursor);
@@ -168,6 +177,8 @@ int main(int argc, char **argv)
     glFinish();
     QueryPerformanceCounter(&stop);
     if (!counters(dc, &after, &rb1) || !profile(dc, &p1)) return 1;
+    /* No RIPPLE_GL_PRESENT: the driver chooses (host copy with the desktop in guest memory). */
+    if (!mode[0] && after.frames - before.frames == (ULONG)frames) direct = 1;
     printf("GLP timed frames=%d ms=%.2f gpu=%lu frame_readbacks=%lu desktop_readbacks=%lu uploads=%lu pixels_read=%lu full_reads=%lu last_read=%lux%lu\n",
         frames, 1000.0 * (stop.QuadPart - start.QuadPart) / frequency.QuadPart,
         after.frames - before.frames, rb1.calls[14] - rb0.calls[14],
@@ -178,8 +189,8 @@ int main(int argc, char **argv)
     for (n = 0; n < RB2K_GL_WRITERS; ++n) {
         const RB2K_GL_WRITER *a = &p0.writers[n], *b = &p1.writers[n];
         if (b->uploads != a->uploads)
-            printf("GLP paint tag=%lu calls=%lu small=%lu excluded=%lu last=%lux%lu\n", b->tag,
-                   b->uploads - a->uploads, b->small - a->small, b->excluded - a->excluded,
+            printf("GLP paint tag=%lu calls=%lu pixels=%lu small=%lu excluded=%lu last=%lux%lu\n", b->tag,
+                   b->uploads - a->uploads, b->pixels - a->pixels, b->small - a->small, b->excluded - a->excluded,
                    b->width, b->height);
     }
     {
@@ -201,7 +212,8 @@ int main(int argc, char **argv)
     printf("GLP test-pixel reads triggered %lu desktop readbacks\n", read.readbacks - after.readbacks);
     if (direct) good &= after.frames - before.frames == (ULONG)frames &&
         (!strcmp(mode, "rect") ? p1.fences - p0.fences == p1.rectangles - p0.rectangles :
-                                 p1.fences - p0.fences == (ULONG)frames) &&
+                                 /* none with the desktop in guest memory: nothing is waited for */
+                                 p1.fences - p0.fences == (ULONG)frames || p1.fences == p0.fences) &&
         (cursor || after.readbackPixels - before.readbackPixels < (ULONG)width * height) &&
         after.fullFrameReads == before.fullFrameReads &&
         rb1.calls[14] == rb0.calls[14];

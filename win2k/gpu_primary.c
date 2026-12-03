@@ -308,6 +308,7 @@ VP_STATUS rb_memory_primary_present(RB2K_GPU *gpu, ULONG image, ULONG srcX, ULON
     }
     if (gpu->memoryChain) {
         gpu->memoryStale |= 1UL << page;
+        if (!page) gpu->memoryGlArea.left = gpu->memoryGlArea.right = 0;   /* all of it is stale */
         status = NO_ERROR;
     } else {
         status = transfer(gpu, VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D, page, &r);
@@ -316,6 +317,58 @@ VP_STATUS rb_memory_primary_present(RB2K_GPU *gpu, ULONG image, ULONG srcX, ULON
     if (!status && page == gpu->memoryVisible) status = flush(gpu, page, &r);
     if (status) { ++gpu->memoryFailures; return status; }
     ++gpu->memoryPresents;
+    return NO_ERROR;
+}
+
+/* An OpenGL program's frame onto the desktop (DrvDrawEscape, display_rvd.c): its visible
+ * rectangles are copied on the host from the program's buffer into the desktop's resource,
+ * as a Direct3D present is, and nothing is waited for. The program's own read back, GDI's
+ * copy into the page and that copy's upload all fall away. The page is only marked stale:
+ * the display driver reads it back before GDI next draws or reads (rb_gl_cpu_lock). */
+VP_STATUS rb_memory_primary_gl(RB2K_GPU *gpu, const RB2K_GL_FRAME *f)
+{
+    RB2K_GPU_RESULT result;
+    RB2K_RECT all;
+    ULONG i, resource;
+    VP_STATUS status;
+    if (!gpu->memoryWidth || gpu->memoryChain || gpu->memoryVisible) return ERROR_NOT_SUPPORTED;
+    all = f->rects[0];
+    for (i = 0; i < f->count; ++i) {
+        const RB2K_RECT *r = &f->rects[i];
+        if (r->left >= r->right || r->top >= r->bottom || r->right > gpu->memoryWidth ||
+            r->bottom > gpu->memoryHeight || (__int64)r->left < f->originX || (__int64)r->top < f->originY ||
+            (__int64)r->right - f->originX > f->width || (__int64)r->bottom - f->originY > f->height)
+            return ERROR_INVALID_PARAMETER;
+        if (r->left < all.left) all.left = r->left;
+        if (r->top < all.top) all.top = r->top;
+        if (r->right > all.right) all.right = r->right;
+        if (r->bottom > all.bottom) all.bottom = r->bottom;
+    }
+    send_pending(gpu);
+    resource = *page_resource(gpu, 0);
+    status = ensure(gpu, 0);
+    if (status) return status;
+    if (resource != *page_resource(gpu, 0)) gpu->memoryGlContext = 0;   /* made again: attached to nothing */
+    if (!rb_gpu_copy_frame_rects(gpu, &result, f->context, f->source, *page_resource(gpu, 0), f->rects, f->count,
+                                 f->originX, f->originY, (BOOLEAN)(gpu->memoryGlContext != f->context))) {
+        gpu->memoryGlContext = 0;
+        ++gpu->memoryFailures;
+        return result.status;
+    }
+    gpu->memoryGlContext = f->context;
+    if (!(gpu->memoryStale & 1)) gpu->memoryGlArea = all;
+    else if (gpu->memoryGlArea.left < gpu->memoryGlArea.right) {
+        if (all.left < gpu->memoryGlArea.left) gpu->memoryGlArea.left = all.left;
+        if (all.top < gpu->memoryGlArea.top) gpu->memoryGlArea.top = all.top;
+        if (all.right > gpu->memoryGlArea.right) gpu->memoryGlArea.right = all.right;
+        if (all.bottom > gpu->memoryGlArea.bottom) gpu->memoryGlArea.bottom = all.bottom;
+    }
+    gpu->memoryStale |= 1;
+    status = flush(gpu, 0, &all);
+    if (status) { ++gpu->memoryFailures; return status; }
+    ++gpu->memoryPresents;
+    ++gpu->glStats.frames;
+    gpu->glProfile.rectangles += f->count;
     return NO_ERROR;
 }
 
@@ -333,8 +386,12 @@ VP_STATUS rb_memory_primary_read(RB2K_GPU *gpu, ULONG page)
     all.left = all.top = 0;
     all.right = gpu->memoryWidth;
     all.bottom = gpu->memoryHeight;
+    /* Only OpenGL frames since the last read: their area is enough. */
+    if (!page && gpu->memoryGlArea.left < gpu->memoryGlArea.right && gpu->memoryGlArea.right <= all.right &&
+        gpu->memoryGlArea.bottom <= all.bottom) all = gpu->memoryGlArea;
     status = transfer(gpu, VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D, page, &all);
     if (status) { ++gpu->memoryFailures; return status; }
+    if (!page) gpu->memoryGlArea.left = gpu->memoryGlArea.right = 0;
     gpu->memoryStale &= ~(1UL << page);
     return NO_ERROR;
 }
