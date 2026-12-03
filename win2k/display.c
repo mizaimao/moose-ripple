@@ -303,7 +303,8 @@ ULONG DrvEscape(SURFOBJ *surface, ULONG code, ULONG inSize, PVOID in,
                    *(ULONG *)in == RB2K_RVD_STATS_ESCAPE || *(ULONG *)in == RB2K_GL_PRESENT_ESCAPE ||
                    *(ULONG *)in == RB2K_GL_STATS_ESCAPE || *(ULONG *)in == RB2K_GL_TIMING_ESCAPE ||
                    *(ULONG *)in == RB2K_GL_PROFILE_ESCAPE || *(ULONG *)in == RB2K_GL_RECT_PRESENT_ESCAPE ||
-                   *(ULONG *)in == RB2K_GL_INLINE_PRESENT_ESCAPE || *(ULONG *)in == RB2K_D3D7_STATS_ESCAPE ||
+                   *(ULONG *)in == RB2K_GL_INLINE_PRESENT_ESCAPE || *(ULONG *)in == RB2K_GL_MEMORY_PRESENT_ESCAPE ||
+                   *(ULONG *)in == RB2K_D3D7_STATS_ESCAPE ||
                    *(ULONG *)in == RB2K_D3D7_PROFILE_ESCAPE || *(ULONG *)in == RB2K_D3D7_FLIGHT_ESCAPE ||
                    *(ULONG *)in == RB2K_D3D7_DRAW_ESCAPE
 #if RB2K_DEVCHECKS

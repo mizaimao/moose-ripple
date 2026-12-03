@@ -234,10 +234,11 @@ ULONG DrvDrawEscape(SURFOBJ *surface, ULONG code, CLIPOBJ *clip, RECTL *window,
     ULONG bytes, returned;
     BOOL ok;
     if (code != RB2K_GL_PRESENT_ESCAPE && code != RB2K_GL_RECT_PRESENT_ESCAPE &&
-        code != RB2K_GL_INLINE_PRESENT_ESCAPE) return (ULONG)-1;
+        code != RB2K_GL_INLINE_PRESENT_ESCAPE && code != RB2K_GL_MEMORY_PRESENT_ESCAPE) return (ULONG)-1;
     if (!lock || !surface || !surface->dhpdev || !clip || !window ||
         !frame || inSize != sizeof(*frame)) return 0;
     d = (DISPLAY *)surface->dhpdev;
+    if (code == RB2K_GL_MEMORY_PRESENT_ESCAPE && !d->memoryPrimary) return 0;
     if (!d->cpuSurface || surface->hsurf != d->surface || d->bitmapFormat != BMF_32BPP || d->flipOwner ||
         (__int64)window->right - window->left != frame->width ||
         (__int64)window->bottom - window->top != frame->height) return 0;

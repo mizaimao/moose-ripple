@@ -177,6 +177,8 @@ int main(int argc, char **argv)
     glFinish();
     QueryPerformanceCounter(&stop);
     if (!counters(dc, &after, &rb1) || !profile(dc, &p1)) return 1;
+    /* No RIPPLE_GL_PRESENT: the driver chooses (host copy with the desktop in guest memory). */
+    if (!mode[0] && after.frames - before.frames == (ULONG)frames) direct = 1;
     printf("GLP timed frames=%d ms=%.2f gpu=%lu frame_readbacks=%lu desktop_readbacks=%lu uploads=%lu pixels_read=%lu full_reads=%lu last_read=%lux%lu\n",
         frames, 1000.0 * (stop.QuadPart - start.QuadPart) / frequency.QuadPart,
         after.frames - before.frames, rb1.calls[14] - rb0.calls[14],

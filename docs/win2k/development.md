@@ -706,8 +706,14 @@ to under half a millisecond.
 Limits: a program whose window is not in front keeps Windows busy copying from the desktop
 under it every frame (`GLP paint tag=2`, 240 calls in 240 swaps), and each such call reads
 the area back: 1,050 to 1,330 ms for the windowed cases, slower than the ordinary path's 850.
-The path is still behind the switch: the ICD asks for it only with `RIPPLE_GL_PRESENT=1`.
-On the VGA primary nothing changes.
+The ICD asks for the path by itself: without `RIPPLE_GL_PRESENT` it sends
+`RB2K_GL_MEMORY_PRESENT_ESCAPE`, which the display driver answers only with the desktop in
+guest memory; on the VGA primary it is refused and the ICD paints through GDI as before
+(`rvd_virgl_winsys.c`; this needs a `ripplegl.dll` built from this tree). `RIPPLE_GL_PRESENT=0`
+keeps the ordinary path. With the new ICD and no variable, same host, one boot each: in the
+mode 104 (full), 86, 88 and 89 ms against 1,533, 780, 769 and 896 with `0`; on the VGA primary
+1,538, 726, 728 and 824 against 1,556, 690, 749 and 861, all on the ordinary path
+(`gpu=0`), all passing.
 
 `glpresent.exe` now takes the foreground itself when started from a console that is not in
 front (its checks did not run otherwise), accepts a path without fences, and prints the
