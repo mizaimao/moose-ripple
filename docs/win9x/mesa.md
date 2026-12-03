@@ -426,3 +426,26 @@ Environment variables, set before the program starts (in a batch file: `set NAME
 | `LIBGL_ALWAYS_SOFTWARE=1` | Mesa's software renderer instead of the host GPU: is the fault in the GPU path? |
 | `RIPPLE_GL_SCANOUT=0` | a full-screen window read back for GDI like any other: is the fault in the GPU display path? |
 | `MESA_EXTENSION_MAX_YEAR=2000` | hide OpenGL extensions newer than that year, for programs that copy the extension list into a small buffer |
+
+## A host on OpenGL ES (UTM on Apple silicon, 2026-12-02, #347)
+
+UTM draws the guest's virgl commands with ANGLE on Metal: OpenGL ES 3.0 (`ANGLE 2.1.22612`,
+read with a small EGL program against UTM 5.0.8's own `EGL.framework`). virglrenderer tells
+the guest so (`VIRGL_CAP_HOST_IS_GLES`). Two things Direct3D needs are missing there, and
+Mesa's virgl driver now does them itself on such a host only; on a desktop OpenGL host
+nothing changes:
+
+- Patch 0018: OpenGL ES has no `glPointSize`; a point is as big as the vertex shader's
+  `gl_PointSize`, and ANGLE drew no point without one. On a GLES host every vertex shader
+  writes the point size (`PIPE_POINT_SIZE_LOWER_ALWAYS`). D3D9 `lines_points`,
+  `rhw_vertex_point` and `up_buffer_end` pass in UTM since.
+- Patch 0019: OpenGL ES has no `glProvokingVertex`; flat shading takes the last vertex.
+  ANGLE has its own `GL_ANGLE_provoking_vertex`, which virglrenderer does not use. A
+  rasterizer state with flat shading from the first vertex (Direct3D's rule) goes to the host
+  as last-vertex shading, and each draw goes through `u_primconvert` with the first vertex of
+  every primitive put last. tpix `flat` passes in UTM since (18 of 18 on hal and tnl).
+
+Still missing in UTM, both host side: user clip planes (UTM's virglrenderer looks for
+`GL_EXT_clip_cull_distance`; ANGLE offers `GL_ANGLE_clip_cull_distance` and
+`GL_APPLE_clip_distance` only), and point sprite texture coordinates come out upside down
+(D3D9 `points`).

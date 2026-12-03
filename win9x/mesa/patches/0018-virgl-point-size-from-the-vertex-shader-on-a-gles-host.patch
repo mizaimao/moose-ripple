@@ -1,0 +1,15 @@
+--- a/src/gallium/drivers/virgl/virgl_screen.c	2026-12-02 19:59:32.820352383 -0500
++++ b/src/gallium/drivers/virgl/virgl_screen.c	2026-12-02 19:59:32.824352497 -0500
+@@ -103,6 +103,12 @@
+              !(vscreen->caps.caps.v2.capability_bits & VIRGL_CAP_HOST_IS_GLES);
+    case PIPE_CAP_TEXTURE_SWIZZLE:
+       return 1;
++   case PIPE_CAP_POINT_SIZE_FIXED:
++      /* OpenGL ES has no glPointSize: a point is as big as the vertex shader's gl_PointSize,
++       * and without one ANGLE on Metal (UTM on Apple silicon) draws no points at all. On a GLES
++       * host every vertex shader writes the point size, from glPointSize when it has none. */
++      return (vscreen->caps.caps.v2.capability_bits & VIRGL_CAP_HOST_IS_GLES) ?
++             PIPE_POINT_SIZE_LOWER_ALWAYS : PIPE_POINT_SIZE_LOWER_NEVER;
+    case PIPE_CAP_MAX_TEXTURE_2D_SIZE:
+       if (vscreen->caps.caps.v2.max_texture_2d_size)
+          return vscreen->caps.caps.v2.max_texture_2d_size;
