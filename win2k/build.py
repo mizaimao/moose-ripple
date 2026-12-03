@@ -133,6 +133,7 @@ def build_programs(work):
         ("glpresent.exe", ["tools/glpresent"], ["-lopengl32", "-lgdi32", "-luser32"]),
         ("glprof.exe", ["tools/glprof"], ["-lgdi32", "-luser32"]),
         ("scrshot.exe", ["tools/scrshot"], ["-lgdi32", "-luser32"]),
+        ("psample.exe", ["tools/psample"], ["-luser32"]),
         ("cursorqa.exe", ["tools/cursorqa"], ["-lgdi32", "-luser32"]),
         ("rundiag.exe", ["tools/rundiag"], ["-luser32"]),
         ("guiclick.exe", ["tools/guiclick"], ["-luser32"]),
