@@ -323,6 +323,13 @@ static ULONG drawQueueBytes, drawQueueCapacity;
 static DISPLAY *drawQueueDisplay;
 #if RB2K_DEVCHECKS
 static RB2K_D7_BATCHSTATS batchStats;
+/* Phase times of transformed stream draws (development builds): the cycles since the last mark. */
+static LONGLONG tlLast;
+#if RB2K_DEVCHECKS
+#define TL_MARK(i) do { LONGLONG tlNow = (LONGLONG)__builtin_ia32_rdtsc(); batchStats.tlTicks[i] += tlNow - tlLast; tlLast = tlNow; } while (0)
+#else
+#define TL_MARK(i) ((void)0)
+#endif
 #endif
 
 /* Time stamps in processor cycles: EngQueryPerformanceCounter reads the ACPI
@@ -3183,6 +3190,7 @@ static BOOL stream_tl(D7_CONTEXT *c, const PRIMS *p, const BYTE *base, const DD_
 
 static HRESULT shader_triangles(D7_CONTEXT *c, const PRIMS *p)
 {
+    LONGLONG tlEntry = (tlLast = (LONGLONG)__builtin_ia32_rdtsc());
     ULONG per = prim_per(p);   /* vertices a primitive has: 3, 2 for lines, 1 for points */
     DISPLAY *d = c->display;
     RB2K_D3D8_DRAW *draw = &c->draw8;
@@ -3311,7 +3319,10 @@ static HRESULT shader_triangles(D7_CONTEXT *c, const PRIMS *p)
             RtlCopyMemory(draw->lights, lit->lights, sizeof(draw->lights));
         }
     }
+    (void)tlEntry;
+    TL_MARK(0);
     prim_bounds(p, &low, &high);
+    TL_MARK(1);
     lo = p->streamFirst + (LONGLONG)low * stride;
     hi = p->streamFirst + (LONGLONG)high * stride + offset;
     if (lo < 0 || hi > p->streamBytes) {
@@ -4468,11 +4479,13 @@ static BOOL stream_tl(D7_CONTEXT *c, const PRIMS *p, const BYTE *base, const DD_
         (!indexed || arena_room(c, RB2K_D8_BUFFER_INDEX, input * sizeof(WORD) + 1)))
         inPlace = (ULONG *)arena_fill(c, draw->target, RB2K_D8_BUFFER_VERTEX, input * words * sizeof(ULONG), 4, &vertexAt);
     vertices = inPlace ? inPlace : c->tlScratch;
+    TL_MARK(2);
     if (own && p->indices && high >= low && high - low < 0xffff && high - low < 4 * input + 64) {
         const WORD *ix = p->indices;
         const BYTE *first = base + low * p->streamStride;
         ULONG *out = vertices, stride = p->streamStride;
         RtlFillMemory(tlPlace, (high - low + 1) * sizeof(WORD), 0xff);
+        TL_MARK(3);
         for (i = 0; i < input; ++i) {
             ULONG k = ix[i] - low;
             WORD place = tlPlace[k];
@@ -4487,6 +4500,7 @@ static BOOL stream_tl(D7_CONTEXT *c, const PRIMS *p, const BYTE *base, const DD_
         }
         placed = TRUE;
     }
+    TL_MARK(4);
     if (++tlDraw == 0) { RtlZeroMemory(tlCache, sizeof(tlCache)); ++tlDraw; }
     for (i = 0; !placed && i < input; ++i) {
         ULONG key = p->indices ? p->indices[i] : p->indices32 ? p->indices32[i] : i;
@@ -4558,7 +4572,9 @@ static BOOL stream_tl(D7_CONTEXT *c, const PRIMS *p, const BYTE *base, const DD_
     batchStats.inputVertices += input;
     batchStats.packedVertices += n;
 #endif
+    TL_MARK(5);
     *hr = queue_record(c, draw, FIELD_OFFSET(RB2K_D3D8_DRAW, vertices) + sizeof(bd), RB2K_D8_RECORD, p->primitives);
+    TL_MARK(6);
     return TRUE;
 }
 
@@ -6962,7 +6978,7 @@ ULONG rb_d7_skips(DISPLAY *d, ULONG bytes, PVOID out)
 ULONG rb_d7_drawstats(DISPLAY *d, ULONG bytes, PVOID out)
 {
 #if RB2K_DEVCHECKS
-    if (registry && (bytes == sizeof(batchStats) || bytes == FIELD_OFFSET(RB2K_D7_BATCHSTATS, gpuDraws))) {
+    if (registry && (bytes == sizeof(batchStats) || bytes == FIELD_OFFSET(RB2K_D7_BATCHSTATS, tlTicks) || bytes == FIELD_OFFSET(RB2K_D7_BATCHSTATS, gpuDraws))) {
         EngAcquireSemaphore(registry);
         RtlCopyMemory(out, &batchStats, bytes);
         EngReleaseSemaphore(registry);
