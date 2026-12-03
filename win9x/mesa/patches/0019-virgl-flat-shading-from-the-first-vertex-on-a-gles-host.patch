@@ -1,0 +1,127 @@
+diff -ru a/src/gallium/auxiliary/indices/u_primconvert.c b/src/gallium/auxiliary/indices/u_primconvert.c
+--- a/src/gallium/auxiliary/indices/u_primconvert.c	2026-12-02 20:06:11.019643228 -0500
++++ b/src/gallium/auxiliary/indices/u_primconvert.c	2026-12-02 20:06:11.035643680 -0500
+@@ -56,6 +56,7 @@
+    struct pipe_context *pipe;
+    struct primconvert_config cfg;
+    unsigned api_pv;
++   unsigned hw_pv;   /* the provoking vertex the converted draw uses */
+ };
+ 
+ 
+@@ -100,6 +101,15 @@
+     * it is, we just need to make note of the pv.
+     */
+    pc->api_pv = flatshade_first ? PV_FIRST : PV_LAST;
++   pc->hw_pv = pc->api_pv;
++}
++
++/* A host that can only make the last vertex the provoking one: the converted indices put the
++ * API's provoking vertex last. Call after util_primconvert_save_flatshade_first. */
++void
++util_primconvert_save_hw_pv_last(struct primconvert_context *pc)
++{
++   pc->hw_pv = PV_LAST;
+ }
+ 
+ static bool
+@@ -180,7 +190,7 @@
+           */
+          u_index_translator(0xffff,
+                             info->mode, index_size, total_index_count,
+-                            pc->api_pv, pc->api_pv,
++                            pc->api_pv, pc->hw_pv,
+                             PR_DISABLE,
+                             &mode, &index_size, &new_draw->count,
+                             &direct_draw_func);
+@@ -200,7 +210,7 @@
+       /* (step 4: get the actual primitive conversion translator function) */
+       u_index_translator(pc->cfg.primtypes_mask,
+                          info->mode, index_size, total_index_count,
+-                         pc->api_pv, pc->api_pv,
++                         pc->api_pv, pc->hw_pv,
+                          new_info->primitive_restart ? PR_ENABLE : PR_DISABLE,
+                          &mode, &index_size, &new_draw->count,
+                          &trans_func);
+@@ -213,7 +223,7 @@
+ 
+       u_index_generator(pc->cfg.primtypes_mask,
+                         info->mode, draw.start, draw.count,
+-                        pc->api_pv, pc->api_pv,
++                        pc->api_pv, pc->hw_pv,
+                         &mode, &index_size, &new_draw->count,
+                         &gen_func);
+       new_info->mode = mode;
+diff -ru a/src/gallium/auxiliary/indices/u_primconvert.h b/src/gallium/auxiliary/indices/u_primconvert.h
+--- a/src/gallium/auxiliary/indices/u_primconvert.h	2026-12-02 20:06:11.023643341 -0500
++++ b/src/gallium/auxiliary/indices/u_primconvert.h	2026-12-02 20:06:11.035643680 -0500
+@@ -52,6 +52,8 @@
+                                             *rast);
+ void
+ util_primconvert_save_flatshade_first(struct primconvert_context *pc, bool flatshade_first);
++void
++util_primconvert_save_hw_pv_last(struct primconvert_context *pc);
+ void util_primconvert_draw_vbo(struct primconvert_context *pc,
+                                const struct pipe_draw_info *info,
+                                unsigned drawid_offset,
+diff -ru a/src/gallium/drivers/virgl/virgl_context.c b/src/gallium/drivers/virgl/virgl_context.c
+--- a/src/gallium/drivers/virgl/virgl_context.c	2026-12-02 20:06:11.027643454 -0500
++++ b/src/gallium/drivers/virgl/virgl_context.c	2026-12-02 20:06:11.035643680 -0500
+@@ -466,7 +466,20 @@
+    assert(rs_state->depth_clip_near ||
+           virgl_screen(ctx->screen)->caps.caps.v1.bset.depth_clip_disable);
+ 
+-   virgl_encode_rasterizer_state(vctx, vrs->handle, rs_state);
++   /* OpenGL ES has no glProvokingVertex: a flat-shaded primitive takes its last vertex's
++    * values there (ANGLE on Metal, as UTM uses on Apple silicon, offers only its own
++    * extension for it, which virglrenderer does not use). Flat shading from the first vertex
++    * (Direct3D's rule, glProvokingVertex(GL_FIRST_VERTEX_CONVENTION)) then goes to the host as
++    * last-vertex shading, and virgl_draw_vbo reorders each primitive's vertices so that the
++    * first comes last. */
++   if (rs_state->flatshade && rs_state->flatshade_first &&
++       (virgl_screen(ctx->screen)->caps.caps.v2.capability_bits & VIRGL_CAP_HOST_IS_GLES)) {
++      struct pipe_rasterizer_state host = *rs_state;
++      host.flatshade_first = false;
++      vrs->pv_last = true;
++      virgl_encode_rasterizer_state(vctx, vrs->handle, &host);
++   } else
++      virgl_encode_rasterizer_state(vctx, vrs->handle, rs_state);
+    return (void *)vrs;
+ }
+ 
+@@ -1016,6 +1029,16 @@
+        !u_trim_pipe_prim(dinfo->mode, (unsigned*)&draws[0].count))
+       return;
+ 
++   if (vctx->rs_state.pv_last && !vctx->pv_converting &&
++       dinfo->mode != MESA_PRIM_POINTS && dinfo->mode < MESA_PRIM_LINES_ADJACENCY) {
++      /* see virgl_create_rasterizer_state: the first vertex goes last */
++      util_primconvert_save_rasterizer_state(vctx->primconvert, &vctx->rs_state.rs);
++      util_primconvert_save_hw_pv_last(vctx->primconvert);
++      vctx->pv_converting = true;
++      util_primconvert_draw_vbo(vctx->primconvert, dinfo, drawid_offset, indirect, draws, num_draws);
++      vctx->pv_converting = false;
++      return;
++   }
+    if (!(rs->caps.caps.v1.prim_mask & (1 << dinfo->mode))) {
+       util_primconvert_save_rasterizer_state(vctx->primconvert, &vctx->rs_state.rs);
+       util_primconvert_draw_vbo(vctx->primconvert, dinfo, drawid_offset, indirect, draws, num_draws);
+diff -ru a/src/gallium/drivers/virgl/virgl_context.h b/src/gallium/drivers/virgl/virgl_context.h
+--- a/src/gallium/drivers/virgl/virgl_context.h	2026-12-02 20:06:11.027643454 -0500
++++ b/src/gallium/drivers/virgl/virgl_context.h	2026-12-02 20:06:11.035643680 -0500
+@@ -50,6 +50,7 @@
+ struct virgl_rasterizer_state {
+    struct pipe_rasterizer_state rs;
+    uint32_t handle;
++   bool pv_last;   /* flat shading from the first vertex on a host that only has the last */
+ };
+ 
+ struct virgl_shader_binding_state {
+@@ -97,6 +98,7 @@
+    uint32_t num_draws, num_compute;
+ 
+    struct primconvert_context *primconvert;
++   bool pv_converting;
+    uint32_t hw_sub_ctx_id;
+ 
+    /* The total size of staging resources used in queued copy transfers. */
