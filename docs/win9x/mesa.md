@@ -478,7 +478,14 @@ nothing changes:
   through a sampler with a bias into one with a bias operand (`txb`), or adds to the bias
   already there. Shaders with no bias and no clip planes stay the ones made.
 
-Still missing in UTM: point sprite texture coordinates come out upside down (D3D9 `points`).
-The cause is not found: a debug build saw every point draw reach virgl with sprite
-coordinate replacement off (`sprite_coord_enable` 0), so flipping on `sprite_coord_mode`
-does nothing.
+- Patch 0022: point sprite coordinates. OpenGL ES has no `GL_POINT_SPRITE_COORD_ORIGIN`,
+  and UTM's virglrenderer gives the replaced coordinates with the origin at the bottom
+  whatever the rasterizer state asks (asking for the other origin changes nothing), so
+  Direct3D's sprites came out with their rows swapped (D3D9 `points`). On a GLES host a
+  point draw with sprite coordinates and the origin at the top adds those units to the
+  fragment shader variant key, and the variant reads y as 1 - y. The state tracker gives a
+  fixed-function shader's texture coordinate k the location `VARk` on virgl (no texture
+  coordinate semantic), not `TEXk`: a pass that looks for `TEXk` alone finds nothing.
+
+With 0018 to 0022, UTM (2026-12-02): D3D9 125 of 125, with software vertex processing 123 of
+123, D3D8 52 of 52, tpix 18 of 18 on both paths, d3dtest passed, skip counters 0.
