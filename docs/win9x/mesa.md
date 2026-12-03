@@ -471,6 +471,14 @@ nothing changes:
   shader that still has variables (ntt then reads a constant), and the vertex lowering gives
   its outputs the shader's `num_outputs` as driver location, which can already be taken.
 
-Still missing in UTM: point sprite texture coordinates come out upside down (D3D9 `points`;
-virglrenderer on GLES ignores `sprite_coord_mode`), and the texture LOD bias (GLES has no
-`GL_TEXTURE_LOD_BIAS`; d3dtest's two bias +1 checks).
+- Patch 0021: the texture LOD bias. OpenGL ES has no `GL_TEXTURE_LOD_BIAS`, and
+  virglrenderer drops a sampler's bias on a GLES host. There virgl keeps each sampler
+  state's bias, and the fragment shader variant key (patch 0020's, used on every GLES host
+  now) holds the bias of fragment samplers 0 to 7: a variant turns each implicit-LOD lookup
+  through a sampler with a bias into one with a bias operand (`txb`), or adds to the bias
+  already there. Shaders with no bias and no clip planes stay the ones made.
+
+Still missing in UTM: point sprite texture coordinates come out upside down (D3D9 `points`).
+The cause is not found: a debug build saw every point draw reach virgl with sprite
+coordinate replacement off (`sprite_coord_enable` 0), so flipping on `sprite_coord_mode`
+does nothing.
