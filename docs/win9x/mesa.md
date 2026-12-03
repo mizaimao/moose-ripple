@@ -445,7 +445,19 @@ nothing changes:
   as last-vertex shading, and each draw goes through `u_primconvert` with the first vertex of
   every primitive put last. tpix `flat` passes in UTM since (18 of 18 on hal and tnl).
 
-Still missing in UTM, both host side: user clip planes (UTM's virglrenderer looks for
-`GL_EXT_clip_cull_distance`; ANGLE offers `GL_ANGLE_clip_cull_distance` and
-`GL_APPLE_clip_distance` only), and point sprite texture coordinates come out upside down
-(D3D9 `points`).
+- Patch 0020: user clip planes. UTM's virglrenderer looks for `GL_EXT_clip_cull_distance`;
+  ANGLE (OpenGL ES 3.0 only, also when 3.1 or 3.2 is asked for) offers
+  `GL_ANGLE_clip_cull_distance` and `GL_APPLE_clip_distance` only, so the host has no clip
+  distances and draws everything. On a GLES host without them (`has_cull` not set) virgl
+  reports no clip planes: the state tracker computes the plane distances in the vertex shader,
+  virgl sends them as two ordinary varyings (`VARYING_SLOT_VAR20` and 21, each at a driver
+  location of its own) and keeps a fragment shader variant per set of enabled planes that
+  discards what lies outside (`virgl_fs_variant`). The rasterizer state goes to the host with
+  no planes enabled. D3D9 `clip_*` (6) and D3D8 `clip_ff`, `clip_vs` pass in UTM since.
+  Two traps met on the way: `nir_lower_clip_fs` writes an already lowered input load into a
+  shader that still has variables (ntt then reads a constant), and the vertex lowering gives
+  its outputs the shader's `num_outputs` as driver location, which can already be taken.
+
+Still missing in UTM: point sprite texture coordinates come out upside down (D3D9 `points`;
+virglrenderer on GLES ignores `sprite_coord_mode`), and the texture LOD bias (GLES has no
+`GL_TEXTURE_LOD_BIAS`; d3dtest's two bias +1 checks).
