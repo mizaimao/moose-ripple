@@ -2374,6 +2374,45 @@ ports, three for each of 2,049 clock interrupts a second, and 600 to 800 the ACP
 68,000 to 216,000; that was another guest. A trace of this kind has to be limited to the
 guest's own threads (`set_event_pid`).
 
+### Vertex buffer unlocks in Wings of Fury, and a guest clock that does not hold (3 Dec)
+
+The timing report of a 3DMark03 run showed 1.2 to 1.9 ms of a 4.3 to 5.2 ms frame of Wings of
+Fury inside `Unlock`, nearly all of it in putting the write watch back on the vertex buffer's
+shadow (`ResetWriteWatch`): 36 microseconds a call in this guest, 30 to 80 calls a frame.
+
+- Naming only the written pages in that call gained nothing (236.2 against 238.5 frames a
+  second, the cost per call unchanged), so the cost is the call itself.
+- **Kept:** a lock that names a part of the buffer sends that part at the unlock and asks
+  neither which pages were written nor for the watch again. Every watched unlock of the game
+  tests names a part (944,022 in Wings of Fury; 8,851 unlocks without one in the whole run,
+  all in Troll's Lair). A second lock before the first unlock, and a lock that only reads, go
+  the old way.
+
+With it the guest draws faster than its tick clock can follow. The run's own figures are then
+wrong, so the gain is given in frames presented per second of each test's device, by the
+performance counter, loading included (the driver's timing report), same script and kernel
+driver before and after, one run each, `ioeventfd=on`:
+
+| Test | before | with the change |
+|---|---|---|
+| Wings of Fury | 270 | 389 |
+| Battle of Proxycon | 209 | 239 |
+| Troll's Lair | 176 | 188 |
+| Mother Nature | 195 | 224 |
+
+**The tick clock.** In every run of this guest the tick clock stands at about half speed while
+a test loads and catches up afterwards (QEMU's `-rtc driftfix=slew`); over a whole game test
+it came to 96 to 100% before. With the change it was 73% over Wings of Fury, 64% over Troll's
+Lair and 10 to 340% later, and the benchmark printed 475 frames a second for Wings of Fury
+and 13.5 for CPU test 2. Read the tick clock's share of every test before quoting its figure.
+
+Tried against it: the kernel driver's tick clock check with a fine timer (`TickClockKeepsUp`)
+on every host instead of only where the processor is emulated. It gave the fine timer up once
+(500 ms of ticks in 1,546 ms); Wings of Fury then kept its clock (100%, 308.7 frames a second
+by the benchmark, 238.5 before the change) and both CPU tests did (160.6 and 39.8), but
+Troll's Lair still ran at 69%, and the game tests drew 0 to 10% fewer frames than with the
+fine timer. One run; not kept. The lost ticks are open.
+
 ## Clip planes, Fetch4 and points on Windows 7 (2026-11-25)
 
 The clean-install check of release 0.4.0 ran Vista's screen-space pixel tests

@@ -300,6 +300,10 @@ struct D3D9Resource
    bool watched_append;
    bool watched_discard;
    bool watched_ordered;
+   /* the lock named a part of the buffer: that part is sent at the unlock, and the pages
+    * are not asked for (D3D9UploadWatchedBuffer) */
+   bool watched_range;
+   size_t watched_first, watched_end;
    bool autogen_mipmap_dirty;
    struct pipe_resource *managed_default_pipe_resource;
    struct pipe_resource *managed_source_pipe_resource;
