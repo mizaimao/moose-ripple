@@ -1,0 +1,201 @@
+virgl gdi: the resource cache has a size limit and never gives back a busy entry
+
+3DMark03's CPU tests upload a megabyte of vertex data for every draw. The cache kept every
+released buffer for a second whatever their sum, and a search for a buffer to use again
+stopped at the first busy one. Now a search looks past busy entries, and past 128 MB the
+oldest idle entries go back to Windows; when there is none, the cache is looked at again
+from user mode every so often, for two seconds at most. An entry the host still works on is
+never given back, by the limit or by its age: the kernel driver waits up to two seconds for
+such an allocation, and the entries behind it expire meanwhile.
+
+--- a/src/gallium/winsys/virgl/common/virgl_resource_cache.c
++++ b/src/gallium/winsys/virgl/common/virgl_resource_cache.c
+@@ -64,6 +64,11 @@
+        */
+       if (!os_time_timeout(entry->timeout_start, entry->timeout_end, now))
+          break;
++      /* moose-ripple: an entry the host still works on is not given back, whatever its
++       * age: the kernel driver waits up to two seconds for each, and the entries
++       * behind it expire meanwhile. It goes when it is idle. */
++      if (cache->entry_is_busy_func(entry, cache->user_data))
++         break;
+       virgl_resource_cache_entry_release(cache, entry);
+    }
+ }
+@@ -106,6 +111,7 @@
+    const int64_t now = os_time_get();
+    struct virgl_resource_cache_entry *compat_entry = NULL;
+    bool check_expired = true;
++   unsigned busy_seen = 0;
+ 
+    /* Iterate through the cache to find a compatible resource, while also
+     * destroying any expired resources we come across.
+@@ -116,15 +122,18 @@
+          virgl_resource_cache_entry_is_compatible(entry, params);
+ 
+       if (compatible) {
+-         if (!cache->entry_is_busy_func(entry, cache->user_data))
++         if (!cache->entry_is_busy_func(entry, cache->user_data)) {
+             compat_entry = entry;
++            break;
++         }
+ 
+-         /* We either have found a compatible resource, in which case we are
+-          * done, or the resource is busy, which means resources later in
+-          * the cache list will also be busy, so there is no point in
+-          * searching further.
+-          */
+-         break;
++         /* moose-ripple: a busy entry does not end the search. One entry that stays
++          * busy kept every idle one behind it from being used again, for the second
++          * until it expired. A few are looked at, so the search stays short. */
++         if (++busy_seen >= 16)
++            break;
++         check_expired = false;
++         continue;
+       }
+ 
+       /* If we aren't using this resource, check to see if it has expired.
+@@ -132,7 +141,8 @@
+        * since the cache holds resources in non-decreasing timeout order.
+        */
+       if (check_expired) {
+-         if (os_time_timeout(entry->timeout_start, entry->timeout_end, now))
++         if (os_time_timeout(entry->timeout_start, entry->timeout_end, now) &&
++             !cache->entry_is_busy_func(entry, cache->user_data))
+             virgl_resource_cache_entry_release(cache, entry);
+          else
+             check_expired = false;
+@@ -145,6 +155,36 @@
+    return compat_entry;
+ }
+ 
++/* moose-ripple: gives back up to max entries that are not busy, oldest first, whatever
++ * their age; returns how many. For a cache that holds more than it should. */
++unsigned
++virgl_resource_cache_release_idle(struct virgl_resource_cache *cache, unsigned max)
++{
++   unsigned released = 0, busy_seen = 0;
++
++   list_for_each_entry_safe(struct virgl_resource_cache_entry,
++                            entry, &cache->resources, head) {
++      if (released >= max || busy_seen >= 16)
++         break;
++      if (cache->entry_is_busy_func(entry, cache->user_data)) {
++         busy_seen++;
++         continue;
++      }
++      virgl_resource_cache_entry_release(cache, entry);
++      released++;
++   }
++   return released;
++}
++
++/* moose-ripple: the entry that has waited longest, still in the cache; NULL when empty */
++struct virgl_resource_cache_entry *
++virgl_resource_cache_oldest(struct virgl_resource_cache *cache)
++{
++   if (list_is_empty(&cache->resources))
++      return NULL;
++   return list_first_entry(&cache->resources, struct virgl_resource_cache_entry, head);
++}
++
+ void
+ virgl_resource_cache_flush(struct virgl_resource_cache *cache)
+ {
+--- a/src/gallium/winsys/virgl/common/virgl_resource_cache.h
++++ b/src/gallium/winsys/virgl/common/virgl_resource_cache.h
+@@ -95,6 +95,14 @@
+ virgl_resource_cache_remove_compatible(struct virgl_resource_cache *cache,
+                                        struct virgl_resource_params params);
+ 
++/** moose-ripple: gives back up to max idle entries, oldest first; returns how many. */
++unsigned
++virgl_resource_cache_release_idle(struct virgl_resource_cache *cache, unsigned max);
++
++/** moose-ripple: the entry that has waited longest (it stays in the cache), or NULL. */
++struct virgl_resource_cache_entry *
++virgl_resource_cache_oldest(struct virgl_resource_cache *cache);
++
+ /** Empties the resource cache. */
+ void
+ virgl_resource_cache_flush(struct virgl_resource_cache *cache);
+--- a/src/gallium/winsys/virgl/gdi/virgl_gdi_winsys.c
++++ b/src/gallium/winsys/virgl/gdi/virgl_gdi_winsys.c
+@@ -51,6 +51,7 @@
+ #include "wddm/viogpu_wddm_driver.h"
+ #include "virgl_gdi_public.h"
+ #include "virgl_gdi_winsys.h"
++#include "util/os_time.h"
+ 
+ #include <d3dkmthk.h>
+ #include <debugapi.h>
+@@ -184,8 +185,35 @@
+       if (!can_cache_resource(old->bind) || p_atomic_read(&old->shared)) {
+          virgl_hw_res_destroy(qdws, old);
+       } else {
++         /* moose-ripple: nothing held a program back that hands the host work faster than
++          * the host does it. 3DMark03's CPU tests fill a megabyte of vertex data for every
++          * draw: the buffers of the last seconds were all still in use on the host, none
++          * could be taken from the cache again, and the video memory ran out (Windows
++          * refused the next buffer). Past this much in the cache, the oldest entries the
++          * host has finished with go back to Windows; when there is none, the host is
++          * waited for. A busy entry is never given back: the kernel driver waits two
++          * seconds for each. And the wait is a look from here every so often, not a wait
++          * inside the kernel driver: there it cannot end when the busy mark is from a
++          * rendered buffer that Windows is not handing over (one that names more than
++          * the segment holds). */
+          mtx_lock(&qdws->cacheMtx);
++         qdws->cached_bytes += old->size;
+          virgl_resource_cache_add(&qdws->cache, &old->cache_entry);
++         for (unsigned looks = 0; qdws->cached_bytes > VIRGL_GDI_CACHE_MAX_BYTES; looks++) {
++            if (virgl_resource_cache_release_idle(&qdws->cache, 8)) {
++               looks = 0;
++               continue;
++            }
++            /* two seconds without an idle entry: let the cache grow rather than stand */
++            if (!virgl_resource_cache_oldest(&qdws->cache) || looks >= 4064)
++               break;
++            mtx_unlock(&qdws->cacheMtx);
++            if (looks < 64)
++               thrd_yield();
++            else
++               os_time_sleep(500);
++            mtx_lock(&qdws->cacheMtx);
++         }
+          mtx_unlock(&qdws->cacheMtx);
+       }
+    }
+@@ -330,6 +358,7 @@
+       entry = virgl_resource_cache_remove_compatible(&qdws->cache, params);
+       if (entry) {
+          res = cache_entry_container_res(entry);
++         qdws->cached_bytes -= MIN2(qdws->cached_bytes, (uint64_t)res->size);
+          mtx_unlock(&qdws->cacheMtx);
+          pipe_reference_init(&res->reference, 1);
+          return res;
+@@ -1171,6 +1200,8 @@
+    struct virgl_gdi_winsys *qdws = user_data;
+    struct virgl_hw_res *res = cache_entry_container_res(entry);
+ 
++   /* moose-ripple: called with the cache's lock held */
++   qdws->cached_bytes -= MIN2(qdws->cached_bytes, (uint64_t)res->size);
+    virgl_hw_res_destroy(qdws, res);
+ }
+ 
+--- a/src/gallium/winsys/virgl/gdi/virgl_gdi_winsys.h
++++ b/src/gallium/winsys/virgl/gdi/virgl_gdi_winsys.h
+@@ -82,8 +82,13 @@
+ 
+    struct virgl_resource_cache cache;
+    mtx_t cacheMtx;
++   /* moose-ripple: bytes of the resources waiting in the cache (under cacheMtx) */
++   uint64_t cached_bytes;
+ };
+ 
++/* moose-ripple: the most the resource cache holds */
++#define VIRGL_GDI_CACHE_MAX_BYTES (128ull * 1024 * 1024)
++
+ struct virgl_gdi_fence {
+    struct pipe_reference reference;
+    bool external;
