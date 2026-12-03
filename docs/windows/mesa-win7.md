@@ -2421,9 +2421,16 @@ fine timer. One run; not kept. The lost ticks are open.
 
 Also tried, in the test guest only: Hyper-V's timers in the processor flags
 (`hv_synic,hv_stimer`). Windows 7 starts with them and the clock is no better (94% over Wings
-of Fury, 69% over Troll's Lair). The tick comes from a timer that QEMU itself keeps, and
-QEMU's main thread is the one that draws; while a test runs at 30% of the tick rate, that is
-the likely reason, not shown yet.
+of Fury, 69% over Troll's Lair). The tick comes from a timer that QEMU itself keeps (the
+real-time clock), and QEMU's main thread is the one that draws.
+
+Counted with `tools/win7-debug/rig/pioports.sh` in one more run: the guest acknowledges the
+real-time clock 1,800 times a second in Wings of Fury and 1,145 times in Troll's Lair, where
+2,048 are due with the driver's half-millisecond timer. And the timer rate the driver asks for
+is not what decides it: in the run with the kernel check the fine timer was given up during
+the first game test, and Troll's Lair, with only the program's own timer rate left, still ran
+at 69%. So the ticks are lost on the host's side while QEMU's main thread is busy, and the
+driver has no remedy; what makes QEMU deliver them late is not shown.
 
 ### CPU test 2 after that: where the time is (3 Dec)
 
