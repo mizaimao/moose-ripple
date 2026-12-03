@@ -2413,6 +2413,12 @@ by the benchmark, 238.5 before the change) and both CPU tests did (160.6 and 39.
 Troll's Lair still ran at 69%, and the game tests drew 0 to 10% fewer frames than with the
 fine timer. One run; not kept. The lost ticks are open.
 
+Also tried, in the test guest only: Hyper-V's timers in the processor flags
+(`hv_synic,hv_stimer`). Windows 7 starts with them and the clock is no better (94% over Wings
+of Fury, 69% over Troll's Lair). The tick comes from a timer that QEMU itself keeps, and
+QEMU's main thread is the one that draws; while a test runs at 30% of the tick rate, that is
+the likely reason, not shown yet.
+
 ## Clip planes, Fetch4 and points on Windows 7 (2026-11-25)
 
 The clean-install check of release 0.4.0 ran Vista's screen-space pixel tests
