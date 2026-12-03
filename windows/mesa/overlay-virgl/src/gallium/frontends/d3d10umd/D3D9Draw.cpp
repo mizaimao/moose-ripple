@@ -1180,6 +1180,8 @@ D3D9EmitFixedPointSize(struct ureg_program *ureg, const D3D9Device *device)
 static void
 D3D9DeleteGeneratedShader(D3D9Device *device, unsigned slot)
 {
+   if (device->generated_shaders[slot].cso == device->position_t_vs)
+      device->position_t_vs = NULL;
    struct pipe_context *pipe = device->pipe;
    void *cso = device->generated_shaders[slot].cso;
    if (pipe && device->generated_shaders[slot].stage == PIPE_SHADER_GEOMETRY) {
@@ -1252,6 +1254,25 @@ static void *
 D3D9CreatePositionTPsInputFixedFunctionVs(D3D9Device *device,
                                          const D3D9Object *shader, bool native_points)
 {
+   /* 3DMark03's CPU test 2 comes here for each of its 600 to 1,000 draws a frame with
+    * nothing changed; writing the code again each time, only to find the kept shader by
+    * it, was most of the time of such a draw. Not for native points: their shader has
+    * the point size states in it as well. */
+   decltype(device->position_t_vs_key) key;
+   memset(&key, 0, sizeof(key));
+   key.viewport[0] = device->viewport.X;
+   key.viewport[1] = device->viewport.Y;
+   key.viewport[2] = device->viewport.Width;
+   key.viewport[3] = device->viewport.Height;
+   key.num_inputs = shader->translated_vs_num_inputs;
+   for (UINT input = 0; input < shader->translated_vs_num_inputs && input < PIPE_MAX_ATTRIBS; ++input)
+      key.input_map[input] = shader->translated_vs_input_map[input];
+   key.color0_declared = D3D9ActiveDeclHasUsage(device, NINE_DECLUSAGE_i(COLOR, 0));
+   key.fog = device->render_states[D3DRS_FOGENABLE] != 0;
+   if (!native_points && device->position_t_vs &&
+       !memcmp(&key, &device->position_t_vs_key, sizeof(key)))
+      return device->position_t_vs;
+
    struct ureg_program *ureg = ureg_create(MESA_SHADER_VERTEX);
    if (!ureg)
       return NULL;
@@ -1355,7 +1376,12 @@ D3D9CreatePositionTPsInputFixedFunctionVs(D3D9Device *device,
    ureg_release_temporary(ureg, tmp);
    ureg_END(ureg);
 
-   return D3D9KeepGeneratedShader(device, ureg, PIPE_SHADER_VERTEX);
+   void *kept = D3D9KeepGeneratedShader(device, ureg, PIPE_SHADER_VERTEX);
+   if (!native_points) {
+      device->position_t_vs = kept;
+      device->position_t_vs_key = key;
+   }
+   return kept;
 }
 
 static UINT
