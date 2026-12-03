@@ -2447,6 +2447,63 @@ draw of the same data uses the buffer again. A third of the draws repeat (800,80
 million), but they are the small ones (576 bytes on average, 0.6% of the bytes), and the hash
 over every copy costs more than they save: 37.2 frames a second against 41.0 and 41.7.
 
+### Deep Freeze with `ioeventfd=on`: where the guest's processors wait (3 Dec)
+
+3DMark06 on Windows 7, first host alone, one run each, frame rates from the driver's timing
+report over each test's 256-frame blocks (tick clock 100% in Deep Freeze in every run):
+
+| run | Return to Proxycon | Firefly Forest | Canyon Flight | Deep Freeze |
+| --- | ---: | ---: | ---: | ---: |
+| `ioeventfd=on` | 38.0 | 28.4 | 37.5 | 51.0 |
+| off | 37.5 | 28.2 | 40.1 | 56.3 |
+| `ioeventfd=on`, release kernel driver | 36.9 | 26.6 | 39.7 | 50.8 |
+
+`tools/win7-debug/rig/exittime.sh` times every stay of a guest processor outside guest mode,
+from the kernel's `kvm_exit` to the next `kvm_entry`, by the port or device register it left
+for (`exitwatch.sh` runs it for 8 seconds in every 30 through a run). In Deep Freeze, per
+second of real time, all four processors added:
+
+| left for | `ioeventfd=on` | off |
+| --- | --- | --- |
+| read of the virtio GPU's interrupt status register | 52 to 56 times, 10.5 to 12.8 ms each: 590 to 670 ms | 49 to 54 times, 10.7 to 13.8 ms each: 580 to 670 ms |
+| read of the clock's port 0x71 | 2,047 times: 160 to 220 ms | 2,047 times: 130 to 200 ms |
+| notification of the control queue | none (the host's kernel takes it) | 154 to 697 times: 360 to 670 ms |
+
+The status register is read by the line interrupt's handler, once a frame. QEMU raises the
+interrupt when the first of the buffers it holds is finished and goes on drawing the next
+ones with its lock held; the read waits for that lock, with the processor at device
+interrupt level. The other three graphics tests show the same (440 to 720 ms a second).
+
+With `ioeventfd=on` the guest waits less and the test is slower, so the guest's waiting does
+not decide the frame rate here: QEMU's drawing thread is at 100% of a processor in both runs.
+
+Four trial kernel drivers (three rows; the fourth is the first form of the third) against
+the release driver, `ioeventfd=on`, one run each, the same afternoon. None is kept.
+
+| kernel driver | Return to Proxycon | Firefly Forest | Canyon Flight | Deep Freeze | tick clock |
+| --- | ---: | ---: | ---: | ---: | --- |
+| release | 36.9 | 26.6 | 39.7 | 50.8 | 98 to 100% |
+| a nudge every 2 ms, not every half millisecond | 39.0 | 26.3 | 37.4 | 52.1 | 97 to 100% |
+| control queue looked at by a 1 ms timer, its interrupt off | 39.8 | not comparable | 38.1 | 47.6 | 30% in the first test, which ran 348 s for 104 |
+| the work thread never takes the fine timer | 36.0 | 26.5 | 37.4 | 49.5 | 97 to 100% |
+
+- The nudge rate is not what the gap comes from, and neither is the timer rate: without the
+  driver's fine timer the clock interrupts at the benchmark's own 1,024 a second (2,048 reads
+  of port 0x71 a second, not 4,096) and Deep Freeze is no faster.
+- Without the interrupt the status register is no longer read (under 10 ms a second), and
+  the whole wait moves to the clock's port 0x71: 540 to 790 ms a second, and the tick clock
+  loses two ticks in three in the first test. The message interrupt failed the same way on
+  2 Dec (tick clock 72%). The processor that takes the GPU's line interrupt does the waiting
+  for QEMU; when it does not, the clock's acknowledgements do, and ticks are lost. So the
+  status register read stays, and the message interrupt stays off, on a host like this one.
+- A first form of that trial, with the work thread looking at the queue, stood still in the
+  first test: the work thread itself waits for room in a full ring, which only its own look
+  would have made.
+
+None of these driver changes closes the gap between `ioeventfd=on` and off in Deep Freeze. What is left
+is on the host: how QEMU's drawing thread spends its time in the two cases, which needs a
+host with a profiler.
+
 ## Clip planes, Fetch4 and points on Windows 7 (2026-11-25)
 
 The clean-install check of release 0.4.0 ran Vista's screen-space pixel tests
