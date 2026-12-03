@@ -14,6 +14,7 @@
 # REF-base.qcow2 and REF-data.raw. ISO names another CD image than ref.iso.
 # DISKOPT is added to the system disk's drive options (",cache=unsafe" keeps the host from
 # the disk on the guest's flushes; for throwaway overlays only).
+# GPUOPT is added to the virtio GPU device (",ioeventfd=on": every scored run has it).
 # Both starts refuse while any other guest runs on the host (SHARED=1 skips that, for an
 # untimed check on a host that is shared). Before "card": no guest on the host for several
 # minutes, and the kernel log streaming to another machine.
@@ -56,7 +57,7 @@ virgl|card)
         for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performance >"$g"; done
     fi
     if test "$step" = virgl; then
-        display="-device virtio-vga-gl,id=vgpu,xres=1280,yres=1024,edid=on -display egl-headless,rendernode=/dev/dri/renderD128 -vnc unix:$here/$name-vnc.sock"
+        display="-device virtio-vga-gl,id=vgpu,xres=1280,yres=1024,edid=on${GPUOPT:-} -display egl-headless,rendernode=/dev/dri/renderD128 -vnc unix:$here/$name-vnc.sock"
     else
         display="$card -display none"
     fi
