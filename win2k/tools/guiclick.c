@@ -54,7 +54,7 @@ static DWORD untilSeen;
 static DWORD shellPid, selfPid;
 static struct { HWND w; DWORD hash, changed, acted; } seen[MaxWindows];
 static DWORD lastChange;
-static BOOL closeAll, debugging;
+static BOOL closeAll, closing, debugging;
 static BOOL forceAct;     /* the last look before the -until close: act whatever the clock says */
 
 static void out(const char *s)
@@ -473,7 +473,11 @@ static BOOL CALLBACK top(HWND w, LPARAM arg)
     GetWindowTextA(w, title, sizeof(title));
     GetClassNameA(w, name, sizeof(name));
     if (!lstrcmpA(name, "Shell_TrayWnd") || !lstrcmpA(name, "Progman") || !lstrcmpA(name, "ConsoleWindowClass")) return TRUE;
-    if (closeAll) { PostMessageA(w, WM_CLOSE, 0, 0); return TRUE; }
+    /* Only a window the user could close: one that a modal dialog has disabled waits its turn.
+     * 3DMark03 never ends when its main window is closed under its result dialogs (its dialog
+     * loop takes the quit message and does not pass it on), and whether that happened was a
+     * matter of timing. */
+    if (closeAll) { if (IsWindowEnabled(w)) PostMessageA(w, WM_CLOSE, 0, 0); return TRUE; }
     if (until && !untilSeen && title[0] && contains(title, until)) untilSeen = GetTickCount() | 1;
     memset(&c, 0, sizeof(c));
     c.top = w;
@@ -777,6 +781,7 @@ int main(void)
     for (;;) {
         DWORD code;
         Sleep(400);
+        if (closing) { closeAll = TRUE; EnumWindows(top, 0); closeAll = FALSE; }
         EnumWindows(top, 0);
         if (!exited && WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0) {
             GetExitCodeProcess(pi.hProcess, &code);
@@ -796,9 +801,7 @@ int main(void)
                 for (look = 0; look < 8; ++look) { Sleep(400); EnumWindows(top, 0); }
             }
             out("GUICLICK until text seen, closing");
-            closeAll = TRUE;
-            EnumWindows(top, 0);
-            closeAll = FALSE;
+            closing = TRUE;   /* from here every round closes what has become closable */
             untilSeen = 0;
             until = NULL;
             start = GetTickCount() - seconds * 1000 + 30000;   /* thirty seconds more at most */
