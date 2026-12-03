@@ -817,6 +817,41 @@ BOOLEAN rb_gpu_copy_rects(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG destinat
     return ok;
 }
 
+/* Rectangles of a buffer that lives in another context (an OpenGL program's frame) into a
+ * resource without one (the desktop in guest memory): the copies run in the buffer's
+ * context, after its drawing. attach: the destination is not attached to that context yet
+ * (it then stays attached, until either goes). The host has queued the copies at the return;
+ * its GPU need not have done them. */
+BOOLEAN rb_gpu_copy_frame_rects(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG context, ULONG source,
+                                ULONG destination, const RB2K_RECT *rects, ULONG count,
+                                LONG originX, LONG originY, BOOLEAN attach)
+{
+    COPY_PACKET *p = (COPY_PACKET *)gpu->copyPacket.bytes;
+    ULONG i, bytes;
+    if (!count || count > RB2K_GL_MAX_RECTS) { result->status = ERROR_INVALID_PARAMETER; return FALSE; }
+    bytes = count * sizeof(p->command[0]);
+    VideoPortZeroMemory(p, sizeof(p->submit) + bytes);
+    p->submit.hdr.type = VIRTIO_GPU_CMD_SUBMIT_3D;
+    p->submit.hdr.ctx_id = context;
+    p->submit.size = bytes;
+    for (i = 0; i < count; ++i) {
+        const RB2K_RECT *r = &rects[i];
+        ULONG *w = p->command[i];
+        w[0] = VIRGL_CMD0(VIRGL_CCMD_RESOURCE_COPY_REGION, 0, VIRGL_CMD_RESOURCE_COPY_REGION_SIZE);
+        w[VIRGL_CMD_RCR_DST_RES_HANDLE] = destination;
+        w[VIRGL_CMD_RCR_DST_X] = r->left;
+        w[VIRGL_CMD_RCR_DST_Y] = r->top;
+        w[VIRGL_CMD_RCR_SRC_RES_HANDLE] = source;
+        w[VIRGL_CMD_RCR_SRC_X] = (ULONG)((__int64)r->left - originX);
+        w[VIRGL_CMD_RCR_SRC_Y] = (ULONG)((__int64)r->top - originY);
+        w[VIRGL_CMD_RCR_SRC_W] = r->right - r->left;
+        w[VIRGL_CMD_RCR_SRC_H] = r->bottom - r->top;
+        w[VIRGL_CMD_RCR_SRC_D] = 1;
+    }
+    if (attach && !context_resource(gpu, result, context, destination, TRUE, RB2K_STAGE_ATTACH)) return FALSE;
+    return send_request(gpu, result, p, sizeof(p->submit) + bytes, RB2K_STAGE_TRANSFER);
+}
+
 /* A square colour image into layer (a cube face) of a host texture, in the image's own context, to
  * which the texture is attached. */
 BOOLEAN rb_gpu_copy_layer(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG image, ULONG texture, ULONG layer, ULONG side)

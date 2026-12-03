@@ -257,6 +257,8 @@ typedef struct {
     ULONG memoryBack, memoryVisible;   /* a flip chain's second page's resource; the page on scanout 0 */
     BOOLEAN memoryChain;   /* a flip chain is live: its presents are not read back into the pages */
     ULONG memoryStale;     /* pages (bit 0, bit 1) older than their resources until read back */
+    ULONG memoryGlContext; /* the OpenGL context the desktop's resource is attached to (rb_memory_primary_gl) */
+    RB2K_RECT memoryGlArea; /* what OpenGL frames left stale in page 0, when that is all that is stale */
     /* GDI's changes to the desktop's page, sent by a deferred worker (rb_memory_primary_defer)
      * a few milliseconds later as one rectangle; lock orders the transport between that
      * worker and the miniport's requests. */
@@ -281,6 +283,7 @@ VP_STATUS rb_memory_primary_read(RB2K_GPU *gpu, ULONG page);
 void rb_memory_primary_defer(RB2K_GPU *gpu, const RB2K_RECT *rect);
 void rb_memory_primary_deferred(PVOID gpu);
 void rb_memory_primary_chain(RB2K_GPU *gpu, BOOLEAN live);
+VP_STATUS rb_memory_primary_gl(RB2K_GPU *gpu, const RB2K_GL_FRAME *frame);
 VP_STATUS rb_memory_primary_present(RB2K_GPU *gpu, ULONG image, ULONG srcX, ULONG srcY, const RB2K_RECT *to);
 void rb_memory_primary_hide(RB2K_GPU *gpu);
 
@@ -413,6 +416,9 @@ BOOLEAN rb_gpu_transfer_image(RB2K_GPU *gpu, RB2K_GPU_RESULT *result,
                               const RB2K_IMAGE *image, PVOID pixels, BOOLEAN readback);
 BOOLEAN rb_gpu_transfer_box(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG resource,
                             ULONG x, ULONG y, ULONG width, ULONG height, PVOID upload);
+BOOLEAN rb_gpu_copy_frame_rects(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG context, ULONG source,
+                                ULONG destination, const RB2K_RECT *rects, ULONG count,
+                                LONG originX, LONG originY, BOOLEAN attach);
 BOOLEAN rb_gpu_copy_rects(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG destination,
                           ULONG source, const RB2K_RECT *rects, ULONG count,
                           LONG originX, LONG originY, RB2K_GL_PROFILE *profile);
@@ -425,6 +431,7 @@ BOOLEAN rb_gpu_show_image(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG resource
                           BOOLEAN select);
 BOOLEAN rb_gpu_show_desktop(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, BOOLEAN select);
 VP_STATUS rb_gl_present(RB2K_GPU *gpu, const RB2K_GL_FRAME *frame);
+void rb_gl_record_reader(RB2K_GPU *gpu, ULONG tag, const RB2K_RECT *rect);
 VP_STATUS rb_gl_access(RB2K_GPU *gpu, const RB2K_RECT *rect, ULONG access, ULONG tag);
 VP_STATUS rb_gl_flush(RB2K_GPU *gpu);
 VP_STATUS rb_gl_scanout(RB2K_GPU *gpu, ULONG resource, ULONG width, ULONG height);

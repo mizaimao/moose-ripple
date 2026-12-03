@@ -534,7 +534,10 @@ VP_STATUS rb_gpu_rvd_io(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
         /* Before a lock or fill of a flip chain's page: on the VGA primary, show what is held. */
         /* With the desktop in memory the page then comes back from its resource. */
         status = rb_gpu_present_page(gpu, r->a);
-        if (!status && gpu->memoryWidth) status = rb_memory_primary_read(gpu, r->a);
+        if (!status && gpu->memoryWidth) {
+            if (r->b && (gpu->memoryStale & 1)) rb_gl_record_reader(gpu, r->b, &r->u.rect);
+            status = rb_memory_primary_read(gpu, r->a);
+        }
         break;
     case RB2K_RVD_OP_GDI_ACCESS:
     case RB2K_RVD_OP_GDI_FLUSH: {

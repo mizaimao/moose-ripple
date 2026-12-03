@@ -26,7 +26,7 @@ static BOOL read_source(SURFOBJ *surface, POINTL *origin, RECTL *dest)
     DISPLAY *d = primary(surface);
     RECTL rect;
     __int64 right, bottom;
-    if (!d || !d->glActive) return TRUE;
+    if (!d) return TRUE;
     if (!origin || !dest) return rb_gl_cpu_access(d, NULL, FALSE);
     right = (__int64)origin->x + dest->right - dest->left;
     bottom = (__int64)origin->y + dest->bottom - dest->top;

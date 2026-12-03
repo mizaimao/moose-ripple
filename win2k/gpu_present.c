@@ -107,6 +107,9 @@ static VP_STATUS upload_gdi(RB2K_GPU *gpu)
     return NO_ERROR;
 }
 
+/* A GDI call that made the desktop in guest memory read OpenGL frames back (gpu_primary.c). */
+void rb_gl_record_reader(RB2K_GPU *gpu, ULONG tag, const RB2K_RECT *r) { record_upload(gpu, tag, r); }
+
 VP_STATUS rb_gl_flush(RB2K_GPU *gpu)
 {
     RB2K_GL_DESKTOP *d = &gpu->glDesktop;
@@ -157,7 +160,10 @@ VP_STATUS rb_gl_present(RB2K_GPU *gpu, const RB2K_GL_FRAME *f)
     RB2K_GPU_RESULT result;
     RB2K_RECT next;
     ULONG i, batch;
-    VP_STATUS status = desktop_image(gpu);
+    VP_STATUS status;
+    /* With the desktop in guest memory the frame goes straight into the desktop's resource. */
+    if (gpu->memoryWidth && !gpu->glEnabled) return rb_memory_primary_gl(gpu, f);
+    status = desktop_image(gpu);
     if (status) return status;
     next = f->rects[0];
     for (i = 0; i < f->count; ++i) {
