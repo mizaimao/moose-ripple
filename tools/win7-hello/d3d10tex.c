@@ -101,6 +101,8 @@ static void draw_with_texture(void)
     ID3D10Device_Draw(dev, 3, 0);
 }
 
+static unsigned left_out;
+
 static unsigned round_of(DXGI_FORMAT format, const char *name, int mode)
 {
     static const char *const modes[] = {
@@ -113,6 +115,18 @@ static unsigned round_of(DXGI_FORMAT format, const char *name, int mode)
     unsigned i, bad = 0;
     char what[96];
     HRESULT hr;
+    UINT support = 0;
+
+    /* Direct3D 10.0 on Windows Vista without the platform update has no B8G8R8A8 or B8G8R8X8
+     * textures: the runtime refuses them (E_INVALIDARG) before the driver is asked. The round
+     * is then left out, and said so. */
+    hr = ID3D10Device_CheckFormatSupport(dev, format, &support);
+    if (FAILED(hr) || !(support & D3D10_FORMAT_SUPPORT_TEXTURE2D)) {
+        fprintf(f, "%s, %s: this Direct3D 10 has no such textures (0x%08lx, support 0x%x), left out\r\n",
+                name, modes[mode], (unsigned long)hr, support);
+        left_out++;
+        return 0;
+    }
 
     ZeroMemory(&td, sizeof(td));
     td.Width = W; td.Height = H; td.MipLevels = 1; td.ArraySize = 1;
@@ -224,7 +238,10 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     for (mode = 0; mode < 3; mode++) {
         bad += round_of(DXGI_FORMAT_B8G8R8A8_UNORM, "B8G8R8A8", mode);
         bad += round_of(DXGI_FORMAT_B8G8R8X8_UNORM, "B8G8R8X8", mode);
+        bad += round_of(DXGI_FORMAT_R8G8B8A8_UNORM, "R8G8B8A8", mode);
     }
+    if (left_out)
+        fprintf(f, "%u rounds left out\r\n", left_out);
     fprintf(f, bad ? "FAILED: %u pixels wrong in all\r\n" : "passed\r\n", bad);
     fclose(f);
     return bad != 0;
