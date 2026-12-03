@@ -118,6 +118,19 @@ off. The Intel host (QEMU 9.2, virglrenderer 0.10.4) and QEMU 10.0 with virglren
 behave the same here. Pictures checked: one window, a window moved with the keyboard while it
 draws (nothing left at the old place), two overlapping windows (the lower one shows only its
 visible part), the Start menu over a window and a window partly under the taskbar.
+
+UTM on macOS (its own virglrenderer over ANGLE) does not: it counts the desktop image's rows from
+the top and copies rows in the order it finds them, so its windows came out upside down and 40
+rows too low (#345). The mini-VDD therefore checks once, at the first window frame, by copying one
+row between two 4×2 images of the same kinds and reading the result back (debug port: "window copy
+check ... the host takes rows as they are (UTM)" or "... the host turns rows over"); on a host
+that takes rows as they are the copy is placed from the top and its source given turned over (a
+negative height). Checked with `glband` on UTM 5.0.8 and on nano (QEMU 11.1, virglrenderer 1.3),
+2026-12-02.
+
+In UTM, give the Windows 98 VM a Sound Blaster 16 (System > Sound): the Tomb Raider: The Last
+Revelation demo stops at launch without a sound card (#346, checked by taking the card out and
+putting it back).
 [Captures](img/gl-window-rig.webp)
 
 Intel host, VM 230 alone, one boot each pair, the same driver files; GDI path with
