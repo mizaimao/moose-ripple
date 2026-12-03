@@ -159,10 +159,13 @@ change.
 `RippleD3D7WaitCurrent`, `RippleStallWait`, `RippleFrameMarks`, `RippleDrawsByCopy`,
 `RippleTlPacked`, `RippleDepthMoveWait` and `RippleD3D7EarlyIdleOnly` are for tests and stay 0.
 
-`RipplePrimaryInMemory` 1 (being built, issue 121) keeps every 32-bit desktop in
-guest memory instead of the 8 MB of VGA memory, which adds 1920x1080 and
-1920x1200 (with page flipping, for full-screen programs, at every size). It
-takes 18 MB of the guest's memory.
+`RipplePrimaryInMemory` (1 by default) keeps every 32-bit desktop in guest
+memory instead of the 8 MB of VGA memory. A full-screen Direct3D program's
+frames then reach the screen by a copy on the host instead of a read back into
+the guest, which is faster (3DMark03: 5 to 6% more 3DMarks), and 1920x1080 and
+1920x1200 are offered, with page flipping at every size. It takes 18 MB of the
+guest's memory. 0 puts the desktop back into VGA memory; `RippleGpuDesktop` 1
+does the same.
 
 ## Licences
 

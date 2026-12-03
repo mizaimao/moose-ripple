@@ -573,7 +573,7 @@ On Windows 2000 SP4 and XP SP3 under KVM on the Intel host:
 
 ## The desktop in guest memory
 
-`RipplePrimaryInMemory` = 1 (off by default) lifts the 8 MB limit above
+`RipplePrimaryInMemory` (on by default; 0 switches it off) lifts the 8 MB limit above
 for 32-bit desktops: every 32-bit desktop lives in guest pages instead of
 the framebuffer, and 1920×1080 and 1920×1200 join the mode list
 (`win2k/gpu_primary.c`).
@@ -645,7 +645,7 @@ Wings of Fury 437.7 against 404.8 fps, Battle of Proxycon 192.6 against 186.8, T
 163.6 against 159.4, Mother Nature 171.4 against 173.7, CPU Test 1 240.9 against 223.4, CPU
 Test 2 44.4 against 44.3, 24,663 against 24,098 3DMarks. Frame marks show 60.0 screen updates
 a second in the game tests and CPU Test 1, and frames grabbed over VNC 1.5 s apart show the
-scene moving. The mode stays off by default.
+scene moving. The mode was off by default then; it is the default since the checks below.
 
 What was checked before any change of that default (rig, XP, 2 December 2026):
 
