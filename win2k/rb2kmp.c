@@ -183,6 +183,8 @@ static VP_STATUS find_adapter(PVOID ext, PVOID context, PWSTR args,
     VideoPortGetRegistryParameters(a, L"RippleVertexShaders", FALSE, registry_flag, &a->gpu.vertexShaders);
     VideoPortGetRegistryParameters(a, L"RippleD3D9", FALSE, registry_flag, &a->gpu.d3d9Ddi);
     VideoPortGetRegistryParameters(a, L"RippleHostBuffers", FALSE, registry_flag, &a->gpu.hostBuffers);
+    /* On unless the registry says 0: every 32-bit desktop in guest memory (gpu_primary.c). */
+    a->gpu.primaryInMemory = TRUE;
     VideoPortGetRegistryParameters(a, L"RipplePrimaryInMemory", FALSE, registry_flag, &a->gpu.primaryInMemory);
     megabytes = RB2K_D7_TEXTURE_MB;
     VideoPortGetRegistryParameters(a, L"RippleTextureMB", FALSE, registry_number, &megabytes);
