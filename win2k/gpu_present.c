@@ -108,7 +108,15 @@ static VP_STATUS upload_gdi(RB2K_GPU *gpu)
 }
 
 /* A GDI call that made the desktop in guest memory read OpenGL frames back (gpu_primary.c). */
-void rb_gl_record_reader(RB2K_GPU *gpu, ULONG tag, const RB2K_RECT *r) { record_upload(gpu, tag, r); }
+void rb_gl_record_reader(RB2K_GPU *gpu, ULONG tag, const RB2K_RECT *r)
+{
+    ULONG i;
+    record_upload(gpu, tag, r);
+    for (i = 0; i < RB2K_GL_WRITERS; ++i) {
+        RB2K_GL_WRITER *w = &gpu->glProfile.writers[i];
+        if (w->uploads && w->tag == tag) { w->width = r->right - r->left; w->height = r->bottom - r->top; }
+    }
+}
 
 VP_STATUS rb_gl_flush(RB2K_GPU *gpu)
 {
