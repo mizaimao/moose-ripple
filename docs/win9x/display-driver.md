@@ -16,13 +16,26 @@ driver ([mesa.md](mesa.md)) and `rippledd.dll` ([directdraw.md](directdraw.md)).
 - Changing resolution and colour depth from Display Properties without a restart.
 - A full-screen DOS session and back (Alt+Enter): the VDD (Windows' virtual display device)
   tells the driver, which sets its mode again and has Windows repaint.
-- The pointer is the DIB engine's software pointer (colour and animated pointers included).
+- The pointer is drawn by the host on its cursor plane (#263, 2026-12-02): SetCursor hands its
+  shape to the mini-VDD (`RVD_CURSOR_SHAPE`, ES:DI = the CURSORSHAPE), which sends it as a 64x64
+  image, and MoveCursor's position goes out at once as one small request on virtio-gpu's cursor
+  queue (`RVD_CURSOR_MOVE`). Before, the pointer was the DIB engine's software pointer, drawn
+  into the frame buffer, so it moved only as often as the desktop was copied to the host (about
+  27 a second in UTM, fewer under load: #344). Monochrome pointers only; a colour pointer, or a
+  mini-VDD that doesn't answer "RVD3", leaves the pointer to the DIB engine as before. Pixels that
+  turn the screen's colour over (the I-beam) are drawn black. The mini-VDD takes the pointer off
+  the screen for a full-screen DOS session (not yet checked, nor the colour-pointer fallback).
+  Checked on nano (the host's pointer image over VNC,
+  no pointer in the frame buffer, moves arriving) and in UTM 5.0.8 (moves arriving, no pointer in
+  the frame buffer; UTM's own picture leaves its cursor out, so the feel is Frank's to judge).
+  The debug port says "r9x: the pointer is the host's" and "rvd: the pointer is on the host's
+  cursor plane".
 
 - A DOS session in a window, and installing a monitor, leave the screen alone: the mini-VDD
   (`win9x/minivdd/`, below) keeps the video BIOS off the card's mode-setting ports.
 
 Not there yet: hardware drawing (everything is the DIB engine in software, which QEMU makes fast
-enough for a desktop) and a hardware pointer. DirectDraw and Direct3D: [directdraw.md](directdraw.md).
+enough for a desktop). DirectDraw and Direct3D: [directdraw.md](directdraw.md).
 
 ## Restart and Shut Down ended in a blue screen (found and fixed 2026-11-16)
 
@@ -61,6 +74,54 @@ The mini-VDD logs the VDD's calls and Windows' exit on QEMU's debug port. Note: 
 shell32.dll,SHExitWindowsEx 2` does not restart (rundll32 passes a window handle as the flags);
 it shuts down.
 
+## Gamma ramps (2026-11-27)
+
+A game's brightness slider, DirectDraw's gamma control and Quake III's overbright lighting all
+set the display's gamma ramp with `SetDeviceGammaRamp`. On Windows 95/98/Me GDI passes that to the
+16-bit display driver: an entry `DDIGammaRamp(device, set, ramp)` at ordinal 32, called when the
+driver's capabilities have `C1_GAMMA_RAMP` (0x0020 in `dpCaps1`). The ramp is 256 words each of
+red, green and blue. The driver had neither, so every request failed.
+
+The card has no lookup table for a true-colour picture (QEMU applies the VGA palette to 8-bit
+modes only), so the guest applies the ramp itself, in the two places a picture leaves it:
+
+- `ripple9x.drv` keeps the ramp and sends it to the mini-VDD, an entry at a time through the
+  display driver's message to the VDD, 8 bits a value.
+- `ripplevd.vxd` applies it where it copies the desktop's picture to the host (`mirror_row`), and
+  keeps it, with a counter of its changes, for the OpenGL driver (request `RVD_GAMMA`).
+- `ripplegl.dll` copies every picture it presents into the shown image on the host. While a ramp
+  other than the identity is in force that copy is a draw: a fragment shader looks each colour
+  channel up in a 256 x 1 texture of the ramp. It runs in a context of its own, so none of the
+  program's OpenGL state has to be saved. OpenGL programs and Direct3D's full-screen flips both
+  present through this copy.
+
+The capability is announced only when the mini-VDD answers that it takes ramps, so a display
+driver beside an older VxD goes on refusing them. Not covered: 256-colour modes (the palette is
+the program's there), and the desktop while the card still shows it from its VGA memory: the
+ramp reaches it once the display has gone over to the GPU's image.
+
+`win2k/tools/gammatest.c` sets and reads ramps and draws bars of known colours with OpenGL. The
+shown picture cannot be read back inside the guest (the ramp comes after everything a program
+can read), so the check is a capture on the host while the bars are up.
+
+Checked that way on Windows 98 SE (Intel host, 2026-11-27):
+
+- `SetDeviceGammaRamp` succeeds and `GetDeviceGammaRamp` returns the ramp that was set.
+- A full-screen OpenGL window under a ramp that doubles every value: each of the 64 bars (16
+  values of grey, red, green and blue) is shown at exactly twice its value, 255 at most.
+- The desktop, once the display is on the GPU's image: its teal (00, 80, 80) is shown as
+  (00, ff, ff) under that ramp and as itself again under the identity.
+- DirectDraw puts the identity in force while a Direct3D program is full screen and the ramp
+  from before back when it leaves, through the same entry.
+
+One condition comes from how the OpenGL driver presents: it shows a full-screen window from
+the GPU only while the mouse pointer is hidden, as games hide it (with the pointer showing, the
+frames go through GDI into the card's memory, where the software pointer lives). The first
+run of the test left the pointer on and saw no ramp; the test hides it now.
+
+Not checked yet: a Direct3D program that sets a ramp of its own (it goes through the same
+copy, which was seen asking for the ramp during 3DMark 2000), and Quake III.
+
 ## Files
 
 | File | What |
@@ -91,6 +152,11 @@ DirectDraw and Direct3D driver; these four `build.sh` makes, in `build/win9x/`) 
   Checked 2026-11-15 on a Windows 98 SE install that had run on a Cirrus card, before
   `rippledd.dll` was in the INF: after the restart the desktop runs on our driver and OpenGL
   programs find `ripplegl.dll` (on a host without 3D, Mesa's software renderer).
+  Where you write QEMU's arguments yourself, put `ioeventfd=on` on that device
+  (`-device virtio-vga-gl,ioeventfd=on`): a notification then returns at once instead of waiting
+  for QEMU, which leaves it off by default. Measured on Windows 98 with KVM: about 2% in
+  3DMark03's CPU tests (262.2 to 267.5 and 41.6 to 42.3 fps, see "Trips to the host that only
+  cost time"); on XP with the same device 5 to 7%. Not measured under emulation without KVM (UTM).
 - **Replacing another display driver:** Display Properties > Settings > Advanced > Adapter >
   Change > Have Disk, and the same folder.
 - **UTM (macOS, x86 emulated):** display `virtio-vga-gl`, machine `pc` (i440fx), one CPU, and
@@ -110,6 +176,14 @@ DirectDraw and Direct3D driver; these four `build.sh` makes, in `build/win9x/`) 
 - If Device Manager still lists the old card (with a warning sign), remove that entry: it
   can hold on to the VGA ports, and our adapter then reports "cannot find any free
   Input/Output Range" (Code 12).
+- **Switch DMA on for the guest's hard disk.** Windows 95, 98 and Me leave it off for an IDE
+  disk, and the guest then writes to its disk at about 0.7 MB a second (the host sees one
+  sector at a time). That is felt as soon as a program needs more memory than the guest has
+  and Windows starts paging, which a Direct3D 9 program on a guest of 256 MB does. In Device
+  Manager open Disk drives, the disk's Properties, the Settings tab, tick DMA and restart
+  Windows. Measured with 3DMark03 on a Windows 98 SE guest of 256 MB (2026-11-27,
+  `directdraw.md`): the wait before its fourth game test goes from about 140 seconds to under
+  20, and the timed result from 16781 to 25277.
 
 Then pick a monitor type that allows the sizes you want (Advanced > Monitor): with
 "(Unknown Monitor)" Display Properties offers 640x480 only (programs can still set any mode
@@ -117,11 +191,30 @@ the driver has).
 
 ### One package for Windows 95 OSR2.5, Windows 98 SE and Windows Me
 
-Use the [Windows 9x 0.2.0 release](https://github.com/mizaimao/moose-ripple/releases/tag/win9x-v0.2.0)
+Use the [Windows 9x 0.6.1 release](https://github.com/mizaimao/moose-ripple/releases/tag/win9x-v0.6.1)
 for Windows 95 OSR2.5, Windows 98 Second Edition and Windows Me. The ISO and
 ZIP contain one INF and the same four driver files for all three systems.
 Select the **moose-ripple virtio-vga** model. The installer reports version
-`0.2.0.0`, including when updating the earlier Windows 98 SE 0.1.0 package.
+`0.6.1.0`. Since 0.6.0, Direct3D 8 and 9 are on by default
+([directdraw.md](directdraw.md#direct3d-8-through-its-own-interface-stage-1-2026-11-26-on-by-default-since-060)
+lists the registry values that turn them off). DirectDraw and Direct3D need DirectX 7 or later
+in the guest (below); 9.0c (December 2006) is the last that installs on 98 SE and Me.
+
+On 2026-11-28, the 0.6.1 release files matched the disc on both a fresh Windows 98 SE
+installation and an upgraded guest. With DirectX 9.0c, both passed all 125 Direct3D 9
+hardware vertex processing cases, all 123 software vertex processing cases and all 51
+Direct3D 8 cases. Both Direct3D 7 devices passed the pixel, fog, lighting and texture-stage
+checks. On the upgraded guest, captures showed all eleven 3DMark03 scenes drawing.
+
+Earlier checks for 0.6.0 on Windows 98 SE with DirectX 9.0c (2026-11-26):
+- **Clean install** from the release ISO on a fresh 98 SE disk, following the steps below:
+  the files matched the disc, and the GPU clear, `gltest`, `ddtest` (flips and restore),
+  `d3dtest`, `d8pixels` (23/23) and `d9pixels` (48/49, the known vertex declaration) passed.
+- **Upgrade** on the test VM: the same checks passed, and 3DMark 2001 SE ran every test with
+  correct pictures.
+
+Windows 95 OSR2.5 and Windows Me were not re-tested for 0.6.0; their OpenGL, DirectDraw and
+Direct3D 7 paths are those of 0.2.0.
 
 On a clean install, check Device Manager for the PCI bus before choosing **Have Disk**.
 If the only display adapter is the generic VGA device and the PCI bus is missing, use
@@ -174,6 +267,89 @@ OpenGL, such as [OpenGlide](https://sourceforge.net/projects/openglide/), and it
 this driver's OpenGL. It is not bundled and none of its code is used here: OpenGlide is LGPL,
 and this project stays MIT. DOS Glide games are out of reach of a Windows wrapper.
 
+## The guest's clock under load (2026-12-01)
+
+Windows 98 loses clock time while its processor stands blocked inside QEMU for longer than a
+timer tick: a benchmark then reads too high (3DMark03's fill rate tests by 30 to 90% on a
+headless Proxmox host, its game tests 2 to 4 by 2 to 4%) and a game runs slow by the same
+share. A processor is blocked like that when it touches a device register that QEMU answers
+in its main thread while that thread is busy drawing. Found with KVM's trace events on the
+host (time between `kvm_exit` and `kvm_entry`, by port and address). Two such registers
+mattered:
+
+1. **The driver's own notification to the host.** A request sent while QEMU still worked on
+   the one before did not come back from its notification write until QEMU was done: up to
+   92 ms per display update in the single-texturing test, 83% of the guest's time. The
+   mini-VDD now tells the host once per batch (a fence and the display update behind it go
+   with one notification) and waits for answers inside the guest, where the ticks keep
+   coming. In the same test the time blocked in the notification went from 83% to 0.0%.
+2. **The USB controller.** Windows 98's driver for the UHCI controller reads its frame
+   number register a few times a second, with or without a USB device, and each read stands
+   still for as long as QEMU is drawing (up to 72 ms measured). No display driver can prevent
+   that. **If the guest uses no USB device, switch the controller off:** Device Manager,
+   Universal Serial Bus controllers, the host controller's Properties, "Disable in this
+   hardware profile", restart. Or give the VM no USB controller where the host lets you.
+
+3DMark03 3.1.3 on a headless Proxmox host (Core i9-9900K, UHD 630), guest clock against the
+host's over each whole scene:
+
+| | Game tests 1 / 2 / 3 / 4 | Single / multi texturing | All eleven scenes | 3DMarks shown | 3DMarks at the true clock |
+|---|---|---|---:|---:|---:|
+| Before | 0.997 / 0.956 / 0.965 / 0.978 | 0.702 / 1.000 | 0.974 | 29,703 | 28,807 |
+| One notification per batch | 1.000 / 0.976 / 0.981 / 0.989 | 0.760 / 0.991 | 0.984 | 29,162 | 28,699 |
+| The same, VM without a USB controller | 1.000 / 1.000 / 1.000 / 0.999 | 1.000 / 1.000 | 1.000 | 28,676 | 28,668 |
+| The same, controller disabled in Device Manager | 1.000 / 0.999 / 1.000 / 0.999 | 1.000 / 1.000 | 1.000 | 28,697 | 28,682 |
+
+Time a benchmark only with the controller off, and check the clock anyway: the guest's
+elapsed time for a scene against the host's (the once-a-second `RFRAMES ms=` lines of
+`rframes.exe` in the debug log, stamped with the host's clock).
+
+## Trips to the host that only cost time (2026-12-01)
+
+Every touch of one of the card's registers takes the guest's processor out to QEMU and back,
+and stands there for as long as QEMU's main thread is busy. Stack samples of 3DMark03's second
+CPU test on the Proxmox host (the guest stopped 600 times through QEMU's monitor, its
+registers and stack read) found 42% of the samples in two such places in the mini-VDD: the
+notification write, and the read of the card's interrupt state after each answer. What was
+done about it:
+
+- **A buffer's requests go to the host together.** The host learns of a new buffer by three
+  requests and forgets a released one by two; each was sent and waited for alone. Now every
+  creation and release is only noted (the program has its memory and handle at once), and the
+  requests of a stretch go out as one train before the next call that needs the host to know:
+  each in a free descriptor pair with memory of its own, one notification, one wait. A request
+  the host refuses is reported in the log only.
+- **The interrupt state is read a few times a second**, not after each answer. The card's
+  interrupt line is switched off in its PCI command register, so nothing depends on that read.
+- **A released buffer's memory is kept for the next buffer.** After the two changes above
+  the same samples showed a tenth of the frame inside Windows' `_PageAllocate` and
+  `_PageFree`: Mesa asks for about five new buffers of a megabyte a frame in that test and
+  releases as many, and Windows 98 is slow to hand out fixed, zeroed pages. The mini-VDD now
+  keeps up to 16 MB of released buffer memory (pieces of up to 8 MB) and gives a new buffer
+  the best-fitting piece of up to twice its size, zeroed again; the rest goes back to
+  Windows when the last 3D context ends.
+- **`ioeventfd=on` on the display device** (advice for the host, not a driver change):
+  `-device virtio-vga-gl,...,ioeventfd=on` lets a notification return at once instead of
+  waiting for QEMU's main thread. QEMU leaves it off for this device by default.
+
+Each step moved less than the samples promised, because the time the guest no longer stands
+in one place it partly stands in the next wait for the host. Same host, USB controller off,
+one run each, guest clock 0.9997 to 0.9998:
+
+| | CPU test 1, fps | CPU test 2, fps | CPU score | Wings of Fury, fps | 3DMarks |
+|---|---:|---:|---:|---:|---:|
+| Before | 262.2 | 41.6 | 2,351 | 489.6 | 29,680 |
+| Before, with `ioeventfd=on` | 267.5 | 42.3 | 2,393 | 486.9 | 29,685 |
+| Requests together, interrupt state read rarely | 271.1 | 43.1 | 2,432 | 492.9 | 29,807 |
+| The same, with `ioeventfd=on` | 270.5 | 43.0 | 2,427 | 498.4 | 29,917 |
+| Requests together, interrupt state read rarely, buffer memory kept | 270.1 | 45.4 | 2,490 | 493.8 | 29,774 |
+
+In the samples the mini-VDD's share went from 42% to 16%, all of the rest in the notification
+write; with `ioeventfd=on` that write returns at once, and the CPU tests still do not move:
+what is left of their frame is the program, Microsoft's runtime and the wait for the host's
+answer itself. The other three game tests keep that host's GPU 91 to 93% busy and do not move
+either.
+
 ## Things learnt the hard way
 
 - **A selector for the frame buffer:** `AllocSelector(0)` gives an empty descriptor that can't
@@ -216,6 +392,18 @@ nothing to do with our driver and cost time:
   install can be tried again.
 - Shutting down often hangs at the last screen (with any display driver). The test script resets
   the VM instead; `AutoScan=0` in `C:\MSDOS.SYS` keeps ScanDisk from running at every start.
+- 3DMark03 keeps its registration in one registry value, `KeyCode` under
+  `HKEY_LOCAL_MACHINE\Software\Futuremark\3DMark03`. Exported once from a registered guest into a
+  `.reg` file (kept with the private keys, never in this repository), `regedit /s` on that file
+  registers a fresh guest in seconds: without it the free edition has no Details window (the
+  frame rate of each test), no choice of tests and no Image Quality tool. Checked 2026-11-27 on
+  Windows 98 SE: free edition with the value removed, Professional Edition after the import.
+- **Newer host processors (11th-generation Intel, AMD Zen 2 and later) under KVM:** an unpatched
+  Windows 98 loses memory mappings there. It shows as Explorer ending with an illegal operation
+  at start-up, or "The SHELL32.DLL file is linked to missing export", at random. The patcher9x
+  boot floppy cures it (`patch9x -auto c:\windows\system`, which patches `VMM32.VXD` and
+  `NDIS.VXD`). Seen 2026-11-27 on a Core i7-1160G7: the same disk that ran on a Core i9-9900K
+  did not get to its desktop until it was patched.
 
 `tools/win9x/vm.sh` runs the VM headless under plain QEMU on the build host: start, stop,
 screenshots, keys, typed text, a folder shared as drive D:, COM1 and the debug port in files.

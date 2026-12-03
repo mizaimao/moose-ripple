@@ -29,6 +29,7 @@ int d3d_buffers_on(void);
 void *d3d_buffer_new(DWORD size);
 void d3d_buffer_free(FLATPTR mem);
 void d3d_buffer_written(FLATPTR mem);
+void d3d_buffer_lock(FLATPTR mem, int locked);
 
 /* A surface is about to be read or shown (Lock, Flip): rendering still on the GPU for it goes
    into its memory first. */
@@ -37,6 +38,9 @@ int d3d_present(LPDDRAWI_DDRAWSURFACE_LCL front, LPDDRAWI_DDRAWSURFACE_LCL targe
 int d3d_leave_exclusive(void);
 int rdd_prepare_scanout(void);
 int rdd_desktop(DWORD offset);
+/* The memory is a whole page that can be shown: in the card's memory at a line the display can
+   start at, or a back buffer in the system heap. */
+int rdd_shown_page(FLATPTR mem);
 void d3d_profile_flip(int gpu);
 
 /* A trace line (RIPPLE_D3D_TRACE) with two numbers. */

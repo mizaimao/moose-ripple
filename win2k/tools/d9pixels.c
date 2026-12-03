@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "drvcheck.h"
 
 enum { Side = 128 };
 #define CLEAR_COLOR 0xff000066UL
@@ -31,6 +32,9 @@ typedef struct { int x, y; DWORD rgb; } SAMPLE;
 static IDirect3D9 *d3d;
 static IDirect3DDevice9 *device;
 static int passes, failures;
+/* Pixels of a case that may differ from the reference picture: 1 in 1000. On the first run 99 of 107
+ * cases differed in no pixel at all; a shape that is one pixel off differs in about 30. */
+enum { RefLimit = Side * Side / 1000 };
 
 static void fail_hr(const char *name, const char *what, HRESULT hr)
 {
@@ -63,7 +67,9 @@ static void check(const char *name, const SAMPLE *s, int count)
     IDirect3DSurface9 *back = NULL;
     D3DLOCKED_RECT r;
     HRESULT hr = IDirect3DDevice9_EndScene(device);
-    int i, bad = 0;
+    int i, bad = 0, worst = 0;
+    long differ;
+    unsigned long skipped;
     if (FAILED(hr)) { fail_hr(name, "end", hr); return; }
     hr = IDirect3DDevice9_GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &back);
     if (FAILED(hr)) { fail_hr(name, "backbuffer", hr); return; }
@@ -83,10 +89,20 @@ static void check(const char *name, const SAMPLE *s, int count)
             ++bad;
         }
     }
+    /* The automatic checks (drvcheck.h): the picture against the reference rasterizer's, and what
+     * the driver skipped while the case ran. Either fails the case. */
+    differ = ref_case("D9PIX", name, r.pBits, r.Pitch, Side, &worst, bad);
     IDirect3DSurface9_UnlockRect(back);
     IDirect3DSurface9_Release(back);
-    printf("D9PIX case=%s samples=%d mismatches=%d\n", name, count, bad);
-    if (bad) ++failures; else ++passes;
+    skipped = skips_case("D9PIX", name);
+    if (refMode == RefCompare && differ >= 0) {
+        printf("D9PIX case=%s samples=%d mismatches=%d ref_differ=%ld ref_worst=%d\n", name, count, bad, differ, worst);
+        if (differ > RefLimit) {
+            ++refFailed;
+            printf("D9PIX case=%s differs first at=%d,%d ours=%06lx reference=%06lx\n", name, refAtX, refAtY, refMine, refTheirs);
+        }
+    } else printf("D9PIX case=%s samples=%d mismatches=%d\n", name, count, bad);
+    if (bad || skipped || (refMode == RefCompare && differ > RefLimit)) ++failures; else ++passes;
 }
 
 static void case_clear(void)
@@ -492,6 +508,463 @@ done:
     if (decl) IDirect3DVertexDeclaration9_Release(decl);
 }
 
+/* 82: an indexed draw of untransformed vertices from a write-only vertex buffer and index buffer,
+ * the indices from the buffer's start. With hardware vertex processing a driver may keep both on
+ * the GPU, where the draw's index "pointer" is the offset zero. */
+static void static_indexed_case(int only)
+{
+    static const SAMPLE s[] = { { 64, 64, 0x00ffff }, { 40, 88, 0x00ffff }, { 8, 8, CLEAR_COLOR } };
+    static const XYZVERTEX v[4] = {
+        { -0.5f, 0.5f, 0.5f, 0xff00ffff }, { 0.5f, 0.5f, 0.5f, 0xff00ffff },
+        { -0.5f, -0.5f, 0.5f, 0xff00ffff }, { 0.5f, -0.5f, 0.5f, 0xff00ffff } };
+    static const WORD idx[6] = { 0, 1, 2, 2, 1, 3 };
+    IDirect3DVertexBuffer9 *vb;
+    IDirect3DIndexBuffer9 *ib = NULL;
+    D3DMATRIX m;
+    BYTE *p;
+    HRESULT hr;
+    if (only && only != 82) return;
+    vb = vertex_buffer(v, sizeof(v), XYZFVF);
+    if (!vb) { fail_hr("static_indexed", "create", E_FAIL); return; }
+    hr = IDirect3DDevice9_CreateIndexBuffer(device, sizeof(idx), D3DUSAGE_WRITEONLY, D3DFMT_INDEX16,
+                                            D3DPOOL_DEFAULT, &ib, NULL);
+    if (FAILED(hr)) { fail_hr("static_indexed", "index buffer", hr); IDirect3DVertexBuffer9_Release(vb); return; }
+    if (SUCCEEDED(IDirect3DIndexBuffer9_Lock(ib, 0, 0, (void **)&p, 0))) {
+        memcpy(p, idx, sizeof(idx));
+        IDirect3DIndexBuffer9_Unlock(ib);
+    }
+    memset(&m, 0, sizeof(m));
+    m._11 = m._22 = m._33 = m._44 = 1.0f;
+    IDirect3DDevice9_SetTransform(device, D3DTS_WORLD, &m);
+    IDirect3DDevice9_SetTransform(device, D3DTS_VIEW, &m);
+    IDirect3DDevice9_SetTransform(device, D3DTS_PROJECTION, &m);
+    IDirect3DDevice9_SetRenderState(device, D3DRS_LIGHTING, FALSE);
+    if (begin("static_indexed")) {
+        IDirect3DDevice9_SetTexture(device, 0, NULL);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+        IDirect3DDevice9_SetFVF(device, XYZFVF);
+        IDirect3DDevice9_SetStreamSource(device, 0, vb, 0, sizeof(v[0]));
+        IDirect3DDevice9_SetIndices(device, ib);
+        hr = IDirect3DDevice9_DrawIndexedPrimitive(device, D3DPT_TRIANGLELIST, 0, 0, 4, 0, 2);
+        if (FAILED(hr)) { fail_hr("static_indexed", "draw", hr); IDirect3DDevice9_EndScene(device); }
+        else check("static_indexed", s, 3);
+    }
+    IDirect3DDevice9_SetIndices(device, NULL);
+    IDirect3DDevice9_SetStreamSource(device, 0, NULL, 0, 0);
+    IDirect3DIndexBuffer9_Release(ib);
+    IDirect3DVertexBuffer9_Release(vb);
+}
+
+/* 79: a point scaled by its distance from the eye: D3DRS_POINTSCALEENABLE with A = B = 0 and
+ * C = 1, a size of 0.0625, the point 0.5 from the eye, a viewport 128 pixels high:
+ * 128 x 0.0625 x sqrt(1 / 0.25) = 16 pixels around the centre. */
+static void scaled_point_case(int only, BOOL offered)
+{
+    static const SAMPLE s[] = { { 64, 64, 0xffff00 }, { 58, 58, 0xffff00 }, { 70, 70, 0xffff00 },
+                                { 76, 64, CLEAR_COLOR }, { 64, 52, CLEAR_COLOR } };
+    static const XYZVERTEX v = { 0.0f, 0.0f, 0.5f, 0xffffff00 };
+    D3DMATRIX m;
+    HRESULT hr;
+    float f;
+    if (only && only != 79) return;
+    if (!offered) { printf("D9PIX scaled points not offered\n"); return; }
+    memset(&m, 0, sizeof(m));
+    m._11 = m._22 = m._33 = m._44 = 1.0f;
+    IDirect3DDevice9_SetTransform(device, D3DTS_WORLD, &m);
+    IDirect3DDevice9_SetTransform(device, D3DTS_VIEW, &m);
+    IDirect3DDevice9_SetTransform(device, D3DTS_PROJECTION, &m);
+    IDirect3DDevice9_SetRenderState(device, D3DRS_LIGHTING, FALSE);
+    if (begin("scaled_point")) {
+        IDirect3DDevice9_SetTexture(device, 0, NULL);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+        f = 0.0625f;
+        IDirect3DDevice9_SetRenderState(device, D3DRS_POINTSIZE, *(DWORD *)&f);
+        IDirect3DDevice9_SetRenderState(device, D3DRS_POINTSCALEENABLE, TRUE);
+        f = 0.0f;
+        IDirect3DDevice9_SetRenderState(device, D3DRS_POINTSCALE_A, *(DWORD *)&f);
+        IDirect3DDevice9_SetRenderState(device, D3DRS_POINTSCALE_B, *(DWORD *)&f);
+        f = 1.0f;
+        IDirect3DDevice9_SetRenderState(device, D3DRS_POINTSCALE_C, *(DWORD *)&f);
+        IDirect3DDevice9_SetFVF(device, XYZFVF);
+        hr = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_POINTLIST, 1, &v, sizeof(v));
+        IDirect3DDevice9_SetRenderState(device, D3DRS_POINTSCALEENABLE, FALSE);
+        IDirect3DDevice9_SetRenderState(device, D3DRS_POINTSCALE_A, *(DWORD *)&f);
+        IDirect3DDevice9_SetRenderState(device, D3DRS_POINTSIZE, *(DWORD *)&f);
+        f = 0.0f;
+        IDirect3DDevice9_SetRenderState(device, D3DRS_POINTSCALE_C, *(DWORD *)&f);
+        if (FAILED(hr)) { fail_hr("scaled_point", "draw", hr); IDirect3DDevice9_EndScene(device); }
+        else check("scaled_point", s, 5);
+    }
+}
+
+/* 81: points that bring their own sizes (D3DFVF_PSIZE on untransformed vertices): one of 16
+ * pixels at the centre and one of 4 pixels at 32,32 in a single draw, while D3DRS_POINTSIZE says
+ * 2. The vertex's size wins over the render state's, and each point has its own. */
+static void vertex_point_case(int only, BOOL offered)
+{
+    static const SAMPLE s[] = { { 64, 64, 0xffff00 }, { 58, 58, 0xffff00 }, { 70, 70, 0xffff00 },
+                                { 76, 64, CLEAR_COLOR }, { 64, 52, CLEAR_COLOR },
+                                { 32, 32, 0xffff00 }, { 38, 32, CLEAR_COLOR }, { 32, 38, CLEAR_COLOR } };
+    static const struct { float x, y, z, size; DWORD diffuse; } v[2] = {
+        { 0.0f, 0.0f, 0.5f, 16.0f, 0xffffff00 }, { -0.5f, 0.5f, 0.5f, 4.0f, 0xffffff00 } };
+    D3DMATRIX m;
+    HRESULT hr;
+    float f;
+    if (only && only != 81) return;
+    if (!offered) { printf("D9PIX points with their own sizes not offered\n"); return; }
+    memset(&m, 0, sizeof(m));
+    m._11 = m._22 = m._33 = m._44 = 1.0f;
+    IDirect3DDevice9_SetTransform(device, D3DTS_WORLD, &m);
+    IDirect3DDevice9_SetTransform(device, D3DTS_VIEW, &m);
+    IDirect3DDevice9_SetTransform(device, D3DTS_PROJECTION, &m);
+    IDirect3DDevice9_SetRenderState(device, D3DRS_LIGHTING, FALSE);
+    if (begin("vertex_point")) {
+        IDirect3DDevice9_SetTexture(device, 0, NULL);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+        f = 2.0f;
+        IDirect3DDevice9_SetRenderState(device, D3DRS_POINTSIZE, *(DWORD *)&f);
+        IDirect3DDevice9_SetFVF(device, D3DFVF_XYZ | D3DFVF_PSIZE | D3DFVF_DIFFUSE);
+        hr = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_POINTLIST, 2, v, sizeof(v[0]));
+        f = 1.0f;
+        IDirect3DDevice9_SetRenderState(device, D3DRS_POINTSIZE, *(DWORD *)&f);
+        if (FAILED(hr)) { fail_hr("vertex_point", "draw", hr); IDirect3DDevice9_EndScene(device); }
+        else check("vertex_point", s, 8);
+    }
+}
+
+/* 93 to 95: the other vertex shaders that work point sizes out. 93: the scaled point of case 79
+ * with lighting on (no lights, a yellow emissive material). 94: transformed vertices with their
+ * own sizes, as case 81 (16 pixels at 64,64 and 4 pixels at 32,32). 95: the scaled point of
+ * case 79 with a user clip plane that cuts nothing. */
+static void point_variant_cases(int only, BOOL offered, BOOL planes)
+{
+    static const SAMPLE s[] = { { 64, 64, 0xffff00 }, { 58, 58, 0xffff00 }, { 70, 70, 0xffff00 },
+                                { 76, 64, CLEAR_COLOR }, { 64, 52, CLEAR_COLOR },
+                                { 32, 32, 0xffff00 }, { 38, 32, CLEAR_COLOR }, { 32, 38, CLEAR_COLOR } };
+    static const struct { float x, y, z, nx, ny, nz; } lit = { 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, -1.0f };
+    static const struct { float x, y, z, rhw, size; DWORD diffuse; } tl[2] = {
+        { 64.0f, 64.0f, 0.5f, 1.0f, 16.0f, 0xffffff00 }, { 32.0f, 32.0f, 0.5f, 1.0f, 4.0f, 0xffffff00 } };
+    static const XYZVERTEX v = { 0.0f, 0.0f, 0.5f, 0xffffff00 };
+    static const float plane[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
+    D3DMATERIAL9 material;
+    D3DMATRIX m;
+    HRESULT hr;
+    float f;
+    int pass;
+    if (only && (only < 93 || only > 95)) return;
+    if (!offered) { printf("D9PIX point size variants not offered\n"); return; }
+    memset(&m, 0, sizeof(m));
+    m._11 = m._22 = m._33 = m._44 = 1.0f;
+    for (pass = 93; pass <= 95; ++pass) {
+        const char *name = pass == 93 ? "lit_scaled_point" : pass == 94 ? "rhw_vertex_point" : "clip_scaled_point";
+        if (only && only != pass) continue;
+        if (pass == 95 && !planes) { printf("D9PIX clip planes for points not offered\n"); continue; }
+        IDirect3DDevice9_SetTransform(device, D3DTS_WORLD, &m);
+        IDirect3DDevice9_SetTransform(device, D3DTS_VIEW, &m);
+        IDirect3DDevice9_SetTransform(device, D3DTS_PROJECTION, &m);
+        IDirect3DDevice9_SetRenderState(device, D3DRS_LIGHTING, pass == 93);
+        if (!begin(name)) continue;
+        IDirect3DDevice9_SetTexture(device, 0, NULL);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+        f = pass == 94 ? 2.0f : 0.0625f;
+        IDirect3DDevice9_SetRenderState(device, D3DRS_POINTSIZE, *(DWORD *)&f);
+        if (pass != 94) {
+            IDirect3DDevice9_SetRenderState(device, D3DRS_POINTSCALEENABLE, TRUE);
+            f = 0.0f;
+            IDirect3DDevice9_SetRenderState(device, D3DRS_POINTSCALE_A, *(DWORD *)&f);
+            IDirect3DDevice9_SetRenderState(device, D3DRS_POINTSCALE_B, *(DWORD *)&f);
+            f = 1.0f;
+            IDirect3DDevice9_SetRenderState(device, D3DRS_POINTSCALE_C, *(DWORD *)&f);
+        }
+        if (pass == 93) {
+            memset(&material, 0, sizeof(material));
+            material.Emissive.r = material.Emissive.g = material.Emissive.a = material.Diffuse.a = 1.0f;
+            IDirect3DDevice9_SetMaterial(device, &material);
+            IDirect3DDevice9_SetRenderState(device, D3DRS_AMBIENT, 0);
+            IDirect3DDevice9_SetFVF(device, D3DFVF_XYZ | D3DFVF_NORMAL);
+            hr = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_POINTLIST, 1, &lit, sizeof(lit));
+        } else if (pass == 94) {
+            IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW | D3DFVF_PSIZE | D3DFVF_DIFFUSE);
+            hr = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_POINTLIST, 2, tl, sizeof(tl[0]));
+        } else {
+            IDirect3DDevice9_SetClipPlane(device, 0, plane);
+            IDirect3DDevice9_SetRenderState(device, D3DRS_CLIPPLANEENABLE, 1);
+            IDirect3DDevice9_SetFVF(device, XYZFVF);
+            hr = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_POINTLIST, 1, &v, sizeof(v));
+            IDirect3DDevice9_SetRenderState(device, D3DRS_CLIPPLANEENABLE, 0);
+        }
+        IDirect3DDevice9_SetRenderState(device, D3DRS_POINTSCALEENABLE, FALSE);
+        f = 1.0f;
+        IDirect3DDevice9_SetRenderState(device, D3DRS_POINTSCALE_A, *(DWORD *)&f);
+        IDirect3DDevice9_SetRenderState(device, D3DRS_POINTSIZE, *(DWORD *)&f);
+        f = 0.0f;
+        IDirect3DDevice9_SetRenderState(device, D3DRS_POINTSCALE_C, *(DWORD *)&f);
+        IDirect3DDevice9_SetRenderState(device, D3DRS_LIGHTING, FALSE);
+        if (FAILED(hr)) { fail_hr(name, "draw", hr); IDirect3DDevice9_EndScene(device); }
+        else check(name, s, pass == 94 ? 8 : 5);
+    }
+}
+
+/* 106: depth bias (D3DRS_DEPTHBIAS, a float added to a polygon's depth in units of the depth
+ * range). A red quad; then a green one in the same plane with a bias of -0.0005, which the depth
+ * test LESS would refuse everywhere without it; then a blue one a little nearer without bias,
+ * which must still cover the green: the bias is small beside any real distance. */
+static void depth_bias_case(int only, BOOL offered)
+{
+    static const SAMPLE s[] = { { 96, 64, 0x0000ff }, { 60, 64, 0x00ff00 }, { 28, 64, 0xff0000 }, { 8, 8, CLEAR_COLOR } };
+    IDirect3DSurface9 *depth = NULL, *oldDepth = NULL;
+    TLVERTEX v[6];
+    HRESULT hr;
+    float f;
+    int i;
+    if (only && only != 106) return;
+    if (!offered) { printf("D9PIX depth bias not offered\n"); return; }
+    hr = IDirect3DDevice9_CreateDepthStencilSurface(device, Side, Side, D3DFMT_D16, D3DMULTISAMPLE_NONE, 0, TRUE, &depth, NULL);
+    if (FAILED(hr)) { fail_hr("depth_bias", "create", hr); return; }
+    IDirect3DDevice9_GetDepthStencilSurface(device, &oldDepth);
+    hr = IDirect3DDevice9_SetDepthStencilSurface(device, depth);
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_ZBUFFER, 0, 1.0f, 0);
+    if (FAILED(hr)) fail_hr("depth_bias", "depth", hr);
+    else if (begin("depth_bias")) {
+        IDirect3DDevice9_SetTexture(device, 0, NULL);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+        IDirect3DDevice9_SetRenderState(device, D3DRS_ZENABLE, D3DZB_TRUE);
+        IDirect3DDevice9_SetRenderState(device, D3DRS_ZWRITEENABLE, TRUE);
+        IDirect3DDevice9_SetRenderState(device, D3DRS_ZFUNC, D3DCMP_LESS);
+        IDirect3DDevice9_SetFVF(device, TLFVF);
+        quad(v, 16, 16, 112, 112, 0xffff0000);
+        hr = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLELIST, 2, v, sizeof(v[0]));
+        f = -0.0005f;
+        IDirect3DDevice9_SetRenderState(device, D3DRS_DEPTHBIAS, *(DWORD *)&f);
+        quad(v, 44, 16, 112, 112, 0xff00ff00);
+        if (SUCCEEDED(hr)) hr = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLELIST, 2, v, sizeof(v[0]));
+        IDirect3DDevice9_SetRenderState(device, D3DRS_DEPTHBIAS, 0);
+        quad(v, 80, 16, 112, 112, 0xff0000ff);
+        for (i = 0; i < 6; ++i) v[i].z = 0.45f;
+        if (SUCCEEDED(hr)) hr = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLELIST, 2, v, sizeof(v[0]));
+        IDirect3DDevice9_SetRenderState(device, D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+        IDirect3DDevice9_SetRenderState(device, D3DRS_ZENABLE, D3DZB_FALSE);
+        if (FAILED(hr)) { fail_hr("depth_bias", "draw", hr); IDirect3DDevice9_EndScene(device); }
+        else check("depth_bias", s, 4);
+    }
+    IDirect3DDevice9_SetDepthStencilSurface(device, oldDepth);
+    if (oldDepth) IDirect3DSurface9_Release(oldDepth);
+    IDirect3DSurface9_Release(depth);
+}
+
+/* 107: blend operations (D3DRS_BLENDOP): over a quad of (c0, 40, 20) four strips of grey
+ * (80, 80, 80) with both blend factors ONE: source minus destination, destination minus source,
+ * the minimum and the maximum of the two. */
+static void blend_op_case(int only, BOOL offered)
+{
+    static const SAMPLE s[] = { { 28, 64, 0x004060 }, { 52, 64, 0x400000 }, { 76, 64, 0x804020 }, { 100, 64, 0xc08080 },
+                                { 64, 12, 0xc04020 }, { 4, 4, CLEAR_COLOR } };
+    static const DWORD op[4] = { D3DBLENDOP_SUBTRACT, D3DBLENDOP_REVSUBTRACT, D3DBLENDOP_MIN, D3DBLENDOP_MAX };
+    TLVERTEX v[6];
+    HRESULT hr;
+    int i;
+    if (only && only != 107) return;
+    if (!offered) { printf("D9PIX blend operations not offered\n"); return; }
+    if (!begin("blend_op")) return;
+    IDirect3DDevice9_SetTexture(device, 0, NULL);
+    IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+    IDirect3DDevice9_SetFVF(device, TLFVF);
+    quad(v, 8, 8, 120, 120, 0xffc04020);
+    hr = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLELIST, 2, v, sizeof(v[0]));
+    IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHABLENDENABLE, TRUE);
+    IDirect3DDevice9_SetRenderState(device, D3DRS_SRCBLEND, D3DBLEND_ONE);
+    IDirect3DDevice9_SetRenderState(device, D3DRS_DESTBLEND, D3DBLEND_ONE);
+    for (i = 0; i < 4 && SUCCEEDED(hr); ++i) {
+        IDirect3DDevice9_SetRenderState(device, D3DRS_BLENDOP, op[i]);
+        quad(v, 16.0f + 24.0f * i, 24, 40.0f + 24.0f * i, 104, 0xff808080);
+        hr = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLELIST, 2, v, sizeof(v[0]));
+    }
+    IDirect3DDevice9_SetRenderState(device, D3DRS_BLENDOP, D3DBLENDOP_ADD);
+    IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHABLENDENABLE, FALSE);
+    if (FAILED(hr)) { fail_hr("blend_op", "draw", hr); IDirect3DDevice9_EndScene(device); }
+    else check("blend_op", s, 6);
+}
+
+/* 96: lights with numbers of the program's own choosing (1000, and one at 2000000 that is switched
+ * off again): Direct3D lets a program number its lights as it likes, and some count far past the
+ * first few. An untransformed quad lit from the material by a white directional light at number
+ * 1000: half red, a quarter green, full blue. */
+static void far_light_case(int only)
+{
+    static const struct { float x, y, z, nx, ny, nz; } q[6] = {
+        { -0.5f, 0.5f, 0.5f, 0, 0, -1 }, { 0.5f, 0.5f, 0.5f, 0, 0, -1 }, { -0.5f, -0.5f, 0.5f, 0, 0, -1 },
+        { -0.5f, -0.5f, 0.5f, 0, 0, -1 }, { 0.5f, 0.5f, 0.5f, 0, 0, -1 }, { 0.5f, -0.5f, 0.5f, 0, 0, -1 } };
+    SAMPLE s[4];
+    D3DMATERIAL9 m;
+    D3DLIGHT9 l;
+    D3DMATRIX identity;
+    HRESULT hr;
+    int i;
+    if (only && only != 96) return;
+    for (i = 0; i < 3; ++i) { s[i].x = s[i].y = 48 + 16 * i; s[i].rgb = rgb(0.5f, 0.25f, 1.0f); }
+    s[3].x = s[3].y = 8; s[3].rgb = CLEAR_COLOR;
+    memset(&m, 0, sizeof(m));
+    m.Diffuse.r = 0.5f; m.Diffuse.g = 0.25f; m.Diffuse.b = 1.0f; m.Diffuse.a = 1.0f;
+    memset(&l, 0, sizeof(l));
+    l.Type = D3DLIGHT_DIRECTIONAL;
+    l.Diffuse.r = l.Diffuse.g = l.Diffuse.b = l.Diffuse.a = 1.0f;
+    l.Direction.z = 1.0f;
+    memset(&identity, 0, sizeof(identity));
+    identity._11 = identity._22 = identity._33 = identity._44 = 1.0f;
+    IDirect3DDevice9_SetTransform(device, D3DTS_WORLD, &identity);
+    IDirect3DDevice9_SetTransform(device, D3DTS_VIEW, &identity);
+    IDirect3DDevice9_SetTransform(device, D3DTS_PROJECTION, &identity);
+    IDirect3DDevice9_SetMaterial(device, &m);
+    IDirect3DDevice9_LightEnable(device, 0, FALSE);     /* an earlier case leaves light 0 on */
+    IDirect3DDevice9_SetLight(device, 1000, &l);
+    IDirect3DDevice9_LightEnable(device, 1000, TRUE);
+    l.Diffuse.g = l.Diffuse.b = 0.0f;       /* a red one that must not light anything */
+    IDirect3DDevice9_SetLight(device, 2000000, &l);
+    IDirect3DDevice9_LightEnable(device, 2000000, TRUE);
+    IDirect3DDevice9_LightEnable(device, 2000000, FALSE);
+    IDirect3DDevice9_SetRenderState(device, D3DRS_LIGHTING, TRUE);
+    IDirect3DDevice9_SetRenderState(device, D3DRS_AMBIENT, 0);
+    IDirect3DDevice9_SetRenderState(device, D3DRS_COLORVERTEX, FALSE);
+    if (begin("lit_far_light")) {
+        IDirect3DDevice9_SetTexture(device, 0, NULL);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+        IDirect3DDevice9_SetFVF(device, D3DFVF_XYZ | D3DFVF_NORMAL);
+        hr = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLELIST, 2, q, sizeof(q[0]));
+        if (FAILED(hr)) { fail_hr("lit_far_light", "draw", hr); IDirect3DDevice9_EndScene(device); }
+        else check("lit_far_light", s, 4);
+    }
+    IDirect3DDevice9_LightEnable(device, 1000, FALSE);
+    IDirect3DDevice9_SetRenderState(device, D3DRS_LIGHTING, FALSE);
+    IDirect3DDevice9_SetRenderState(device, D3DRS_COLORVERTEX, TRUE);
+}
+
+/* 80: the fixed-function pipeline through a declaration with two streams (no vertex shader):
+ * positions in stream 0, colours in stream 1, six unused vertices first in both, drawn from
+ * vertex 6: a red quad on the left and a green one on the right. */
+static void ff_streams_case(int only, BOOL hardware)
+{
+    static const D3DVERTEXELEMENT9 split[] = {
+        { 0, 0, D3DDECLTYPE_FLOAT3, 0, D3DDECLUSAGE_POSITION, 0 },
+        { 1, 0, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 0 }, D3DDECL_END() };
+    static const SAMPLE s[] = { { 48, 64, 0xff0000 }, { 80, 64, 0x00ff00 }, { 8, 8, CLEAR_COLOR },
+                                { 120, 120, CLEAR_COLOR } };
+    static const float quad[3][4] = { { 1, 1, 1, 1 }, { -0.5f, 0.5f, 0, -0.5f }, { 0, 0.5f, 0.5f, -0.5f } };
+    static const DWORD colour[3] = { 0xff0000ff, 0xffff0000, 0xff00ff00 };
+    float pos[18][3];
+    DWORD col[18];
+    IDirect3DVertexDeclaration9 *decl = NULL;
+    IDirect3DVertexBuffer9 *pvb = NULL, *cvb = NULL;
+    D3DCAPS9 dc;
+    D3DMATRIX m;
+    HRESULT hr;
+    int k, q;
+    if (only && only != 80 && only != 92) return;
+    IDirect3DDevice9_GetDeviceCaps(device, &dc);
+    if (dc.MaxStreams < 2) { printf("D9PIX fixed-function streams not offered (%lu)\n", (unsigned long)dc.MaxStreams); return; }
+    for (q = 0; q < 3; ++q) {           /* x0, y0, x1, y1: two triangles each */
+        static const int cx[6] = { 0, 2, 0, 0, 2, 2 }, cy[6] = { 1, 1, 3, 3, 1, 3 };
+        for (k = 0; k < 6; ++k) {
+            pos[q * 6 + k][0] = quad[q][cx[k]];
+            pos[q * 6 + k][1] = quad[q][cy[k]];
+            pos[q * 6 + k][2] = 0.5f;
+            col[q * 6 + k] = colour[q];
+        }
+    }
+    pvb = vertex_buffer(pos, sizeof(pos), 0);
+    cvb = vertex_buffer(col, sizeof(col), 0);
+    hr = pvb && cvb ? IDirect3DDevice9_CreateVertexDeclaration(device, split, &decl) : E_FAIL;
+    if (only == 92) {}
+    else if (FAILED(hr)) fail_hr("ff_streams", "create", hr);
+    else {
+        memset(&m, 0, sizeof(m));
+        m._11 = m._22 = m._33 = m._44 = 1.0f;
+        IDirect3DDevice9_SetTransform(device, D3DTS_WORLD, &m);
+        IDirect3DDevice9_SetTransform(device, D3DTS_VIEW, &m);
+        IDirect3DDevice9_SetTransform(device, D3DTS_PROJECTION, &m);
+        IDirect3DDevice9_SetRenderState(device, D3DRS_LIGHTING, FALSE);
+        if (begin("ff_streams")) {
+            IDirect3DDevice9_SetTexture(device, 0, NULL);
+            IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+            IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+            IDirect3DDevice9_SetVertexShader(device, NULL);
+            IDirect3DDevice9_SetVertexDeclaration(device, decl);
+            IDirect3DDevice9_SetStreamSource(device, 0, pvb, 0, sizeof(pos[0]));
+            IDirect3DDevice9_SetStreamSource(device, 1, cvb, 0, sizeof(col[0]));
+            hr = IDirect3DDevice9_DrawPrimitive(device, D3DPT_TRIANGLELIST, 6, 4);
+            IDirect3DDevice9_SetStreamSource(device, 0, NULL, 0, 0);
+            IDirect3DDevice9_SetStreamSource(device, 1, NULL, 0, 0);
+            if (FAILED(hr)) { fail_hr("ff_streams", "draw", hr); IDirect3DDevice9_EndScene(device); }
+            else check("ff_streams", s, 4);
+        }
+    }
+    /* 92: the same through an index buffer, with each colour 4 bytes into the vertices of the
+     * second stream: base vertex 6 and indices 6 to 11 are the green quad alone. Hardware vertex
+     * processing only: with software vertex processing the runtime refuses this draw itself
+     * (D3DERR_INVALIDCALL), which was not looked into. */
+    if (!hardware) printf("D9PIX indexed fixed-function streams not offered\n");
+    else if (!only || only == 92) {
+        static const D3DVERTEXELEMENT9 padded[] = {
+            { 0, 0, D3DDECLTYPE_FLOAT3, 0, D3DDECLUSAGE_POSITION, 0 },
+            { 1, 4, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 0 }, D3DDECL_END() };
+        static const SAMPLE si[] = { { 80, 64, 0x00ff00 }, { 48, 64, CLEAR_COLOR }, { 8, 8, CLEAR_COLOR },
+                                     { 120, 120, CLEAR_COLOR } };
+        static const WORD idx[6] = { 6, 7, 8, 9, 10, 11 };
+        DWORD wide[18][2];
+        IDirect3DVertexDeclaration9 *padDecl = NULL;
+        IDirect3DVertexBuffer9 *wvb;
+        IDirect3DIndexBuffer9 *ib = NULL;
+        void *to;
+        for (k = 0; k < 18; ++k) { wide[k][0] = 0xff0000ff; wide[k][1] = col[k]; }
+        wvb = vertex_buffer(wide, sizeof(wide), 0);
+        hr = pvb && wvb ? IDirect3DDevice9_CreateVertexDeclaration(device, padded, &padDecl) : E_FAIL;
+        if (SUCCEEDED(hr))
+            hr = IDirect3DDevice9_CreateIndexBuffer(device, sizeof(idx), D3DUSAGE_WRITEONLY, D3DFMT_INDEX16,
+                                                    D3DPOOL_DEFAULT, &ib, NULL);
+        if (SUCCEEDED(hr) && SUCCEEDED(hr = IDirect3DIndexBuffer9_Lock(ib, 0, 0, &to, 0))) {
+            memcpy(to, idx, sizeof(idx));
+            IDirect3DIndexBuffer9_Unlock(ib);
+        }
+        if (FAILED(hr)) fail_hr("ff_streams_indexed", "create", hr);
+        else {
+            memset(&m, 0, sizeof(m));
+            m._11 = m._22 = m._33 = m._44 = 1.0f;
+            IDirect3DDevice9_SetTransform(device, D3DTS_WORLD, &m);
+            IDirect3DDevice9_SetTransform(device, D3DTS_VIEW, &m);
+            IDirect3DDevice9_SetTransform(device, D3DTS_PROJECTION, &m);
+            IDirect3DDevice9_SetRenderState(device, D3DRS_LIGHTING, FALSE);
+            if (begin("ff_streams_indexed")) {
+                IDirect3DDevice9_SetTexture(device, 0, NULL);
+                IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+                IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+                IDirect3DDevice9_SetVertexShader(device, NULL);
+                IDirect3DDevice9_SetVertexDeclaration(device, padDecl);
+                IDirect3DDevice9_SetStreamSource(device, 0, pvb, 0, sizeof(pos[0]));
+                IDirect3DDevice9_SetStreamSource(device, 1, wvb, 0, sizeof(wide[0]));
+                IDirect3DDevice9_SetIndices(device, ib);
+                hr = IDirect3DDevice9_DrawIndexedPrimitive(device, D3DPT_TRIANGLELIST, 6, 6, 6, 0, 2);
+                IDirect3DDevice9_SetStreamSource(device, 0, NULL, 0, 0);
+                IDirect3DDevice9_SetStreamSource(device, 1, NULL, 0, 0);
+                IDirect3DDevice9_SetIndices(device, NULL);
+                if (FAILED(hr)) { fail_hr("ff_streams_indexed", "draw", hr); IDirect3DDevice9_EndScene(device); }
+                else check("ff_streams_indexed", si, 4);
+            }
+        }
+        if (padDecl) IDirect3DVertexDeclaration9_Release(padDecl);
+        if (wvb) IDirect3DVertexBuffer9_Release(wvb);
+        if (ib) IDirect3DIndexBuffer9_Release(ib);
+    }
+    if (decl) IDirect3DVertexDeclaration9_Release(decl);
+    if (pvb) IDirect3DVertexBuffer9_Release(pvb);
+    if (cvb) IDirect3DVertexBuffer9_Release(cvb);
+}
+
 /* 73: a line list (red lines at y 38 to 41 from x 8 to 120) and a point list (a 2x2 block of green
  * points at 95 and 96): pixels on them, and the clear colour beside. Then an indexed line list
  * (blue lines at y 86 to 89, the indices reversed in each line). The counts (8, 4 and 8
@@ -605,6 +1078,18 @@ static void pixel_shaders(int only, BOOL version2)
         quad_samples(s, want);
         ps_run("ps_mov", ps, v, 1, s, 5);
     }
+    if (!only || only == 97) {
+        /* tex t0; mov r0, t0 with no texture on stage 0: a pixel shader reads black from an empty
+         * stage (the reference rasterizers of Direct3D 8 and 9 both say so), not the white of a
+         * fixed-function stage without a texture. */
+        static const DWORD ps[] = { PSV(1), OTex, DST(RT, 0), OMov, DST(RR, 0), SRC(RT, 0), PSEND };
+        ps_quad(v, 32, 32, 96, 96, 0xff4080c0, 0, 0, 1, 1);
+        for (i = 0; i < 4; ++i) want[i][0] = want[i][1] = want[i][2] = 0.0f;
+        quad_samples(s, want);
+        IDirect3DDevice9_SetTexture(device, 0, NULL);
+        ps_run("ps_empty_stage", ps, v, 1, s, 5);
+        IDirect3DDevice9_SetTexture(device, 0, (IDirect3DBaseTexture9 *)ps_textures[0]);
+    }
     if (!only || only == 2) {   /* tex t0; mul r0, t0, v0 */
         static const DWORD ps[] = { PSV(1), OTex, DST(RT, 0), OMul, DST(RR, 0), SRC(RT, 0), SRC(RV, 0), PSEND };
         ps_quad(v, 32, 32, 96, 96, 0x80808080, 0, 0, 1, 1);
@@ -612,6 +1097,21 @@ static void pixel_shaders(int only, BOOL version2)
         for (i = 0; i < 4; ++i) { texel(i, t); for (k = 0; k < 3; ++k) want[i][k] = t[k] * d; }
         quad_samples(s, want);
         ps_run("ps_texture", ps, v, 1, s, 5);
+    }
+    if (!only || only == 104) {
+        /* tex t0 with transformed vertices while stage 0 asks for generated coordinates and a
+         * texture transform. Both belong to Direct3D's own vertex processing, which transformed
+         * vertices (a program's, or those the runtime shaded in software) do not go through: the
+         * texture shows as the vertices map it. */
+        static const DWORD ps[] = { PSV(1), OTex, DST(RT, 0), OMov, DST(RR, 0), SRC(RT, 0), PSEND };
+        ps_quad(v, 32, 32, 96, 96, 0xffffffff, 0, 0, 1, 1);
+        for (i = 0; i < 4; ++i) texel(i, want[i]);
+        quad_samples(s, want);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_TEXCOORDINDEX, D3DTSS_TCI_CAMERASPACEPOSITION);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_COUNT2);
+        ps_run("ps_rhw_texgen", ps, v, 1, s, 5);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_TEXCOORDINDEX, 0);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
     }
     if (!only || only == 3) {   /* def c0; mad r0, v0, c1, c0 with c1 set by the program; the blue sum clamps */
         static const DWORD ps[] = { PSV(1), DEF(0, F025, F05, F075, F1),
@@ -986,14 +1486,35 @@ static void vs_quad(VSVERTEX *v, float x0, float y0, float x1, float y1, DWORD c
     for (i = 0; i < 6; ++i) { v[i].x = xs[i]; v[i].y = ys[i]; v[i].z = 0.5f; v[i].color = color; }
 }
 
+/* Set for a second pass over the vertex shader cases: vs_run then draws from a vertex buffer
+ * (with eight unused bytes before the vertices) instead of the program's memory, and the case
+ * names end in "_vb". A driver that keeps vertex buffers on the GPU reads them there. */
+static BOOL vsFromBuffer;
+static UINT vsLead;     /* the unused bytes: 8 where stream offsets are offered, else none */
+
 static void vs_run(const char *name, const D3DVERTEXELEMENT9 *elements, const DWORD *vs, const DWORD *ps,
                    const void *vertices, UINT stride, UINT triangles, const SAMPLE *s, int samples)
 {
     IDirect3DVertexDeclaration9 *decl = NULL;
     IDirect3DVertexShader9 *vsh = NULL;
     IDirect3DPixelShader9 *psh = NULL;
+    IDirect3DVertexBuffer9 *vb = NULL;
+    char named[64];
     HRESULT hr = IDirect3DDevice9_CreateVertexDeclaration(device, elements, &decl);
-    if (FAILED(hr)) { fail_hr(name, "declaration", hr); return; }
+    if (vsFromBuffer) {
+        BYTE *p;
+        sprintf(named, "%.50s_vb", name);
+        name = named;
+        if (SUCCEEDED(hr)) hr = IDirect3DDevice9_CreateVertexBuffer(device, vsLead + triangles * 3 * stride, D3DUSAGE_WRITEONLY, 0,
+                                                                    D3DPOOL_DEFAULT, &vb, NULL);
+        if (SUCCEEDED(hr)) hr = IDirect3DVertexBuffer9_Lock(vb, 0, 0, (void **)&p, 0);
+        if (SUCCEEDED(hr)) {
+            memset(p, 0xee, vsLead);
+            memcpy(p + vsLead, vertices, triangles * 3 * stride);
+            IDirect3DVertexBuffer9_Unlock(vb);
+        }
+    }
+    if (FAILED(hr)) { fail_hr(name, "declaration", hr); if (vb) IDirect3DVertexBuffer9_Release(vb); if (decl) IDirect3DVertexDeclaration9_Release(decl); return; }
     hr = IDirect3DDevice9_CreateVertexShader(device, vs, &vsh);
     if (FAILED(hr)) fail_hr(name, "vertex shader", hr);
     else {
@@ -1003,7 +1524,11 @@ static void vs_run(const char *name, const D3DVERTEXELEMENT9 *elements, const DW
             IDirect3DDevice9_SetVertexDeclaration(device, decl);
             IDirect3DDevice9_SetVertexShader(device, vsh);
             IDirect3DDevice9_SetPixelShader(device, psh);
-            hr = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLELIST, triangles, vertices, stride);
+            if (vb) {
+                IDirect3DDevice9_SetStreamSource(device, 0, vb, vsLead, stride);
+                hr = IDirect3DDevice9_DrawPrimitive(device, D3DPT_TRIANGLELIST, 0, triangles);
+                IDirect3DDevice9_SetStreamSource(device, 0, NULL, 0, 0);
+            } else hr = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLELIST, triangles, vertices, stride);
             IDirect3DDevice9_SetVertexShader(device, NULL);
             IDirect3DDevice9_SetPixelShader(device, NULL);
             if (FAILED(hr)) { fail_hr(name, "draw", hr); IDirect3DDevice9_EndScene(device); }
@@ -1012,6 +1537,7 @@ static void vs_run(const char *name, const D3DVERTEXELEMENT9 *elements, const DW
     }
     if (psh) IDirect3DPixelShader9_Release(psh);
     if (vsh) IDirect3DVertexShader9_Release(vsh);
+    if (vb) IDirect3DVertexBuffer9_Release(vb);
     IDirect3DVertexDeclaration9_Release(decl);
 }
 
@@ -1042,6 +1568,52 @@ static void vertex_shaders(int only)
         IDirect3DDevice9_SetVertexShaderConstantF(device, 0, m, 4);
         vs_run("vs2_transform", colored, vs, ps_color, v, sizeof(v[0]), 8, s, 6);
     }
+    if (!only || only == 110) {
+        /* vs_2_0's sincos: the angle is the vertex colour's red times c4.x plus c4.y (-3 to 3),
+         * the colour drawn is (cos / 2 + 0.5, sin / 2 + 0.5, 0). c5 and c6 are the constants
+         * the instruction takes in vs_2_0 (D3DSINCOSCONST1 and 2).
+         *   mad r1.x, v1.x, c4.x, c4.y;  sincos r0.xy, r1.x, c5, c6;  mad r0.xy, r0, c7.x, c7.x;
+         *   mov r0.zw, c7.yyyz;  mov oD0, r0 */
+        static const DWORD vs[] = { 0xfffe0200, VDCL2(0, 0), VDCL2(10, 1),
+            P2I(ODp4, 3), P2D(VPos, 0, 1), P2SRC(RV, 0), P2SRC(RC, 0),
+            P2I(ODp4, 3), P2D(VPos, 0, 2), P2SRC(RV, 0), P2SRC(RC, 1),
+            P2I(ODp4, 3), P2D(VPos, 0, 4), P2SRC(RV, 0), P2SRC(RC, 2),
+            P2I(ODp4, 3), P2D(VPos, 0, 8), P2SRC(RV, 0), P2SRC(RC, 3),
+            P2I(OMad, 4), P2D(RR, 1, 1), P2S(RV, 1, 0x00, MNone), P2S(RC, 4, 0x00, MNone), P2S(RC, 4, 0x55, MNone),
+            P2I(37, 4), P2D(RR, 0, 3), P2S(RR, 1, 0x00, MNone), P2SRC(RC, 5), P2SRC(RC, 6),
+            P2I(OMad, 4), P2D(RR, 0, 3), P2SRC(RR, 0), P2S(RC, 7, 0x00, MNone), P2S(RC, 7, 0x00, MNone),
+            P2I(OMov, 2), P2D(RR, 0, 12), P2S(RC, 7, 0x95, MNone),
+            P2I(OMov, 2), P2D(VAttr, 0, 15), P2SRC(RR, 0), PSEND };
+        static const float m[16] = { 2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2 };
+        static const float k[16] = { 6, -3, 0, 0,
+                                     -1.5500992e-006f, -2.1701389e-005f, 0.0026041667f, 0.00026041668f,
+                                     -0.020833334f, -0.12500000f, 1.0f, 0.50000000f,
+                                     0.5f, 0, 1, 0 };
+        /* red 255: 3 radians; 0: -3; 128: 0.012; 191: 1.494 */
+        static const SAMPLE s[] = { { 48, 48, 0x019100 }, { 80, 48, 0x016e00 }, { 48, 80, 0xff8100 },
+                                    { 80, 80, 0x89ff00 }, { 8, 8, CLEAR_COLOR }, { 120, 120, CLEAR_COLOR } };
+        vs_quad(v, -0.5f, 0.5f, 0, 0, 0xffff0000);
+        vs_quad(v + 6, 0, 0.5f, 0.5f, 0, 0xff000000);
+        vs_quad(v + 12, -0.5f, 0, 0, -0.5f, 0xff800000);
+        vs_quad(v + 18, 0, 0, 0.5f, -0.5f, 0xffbf0000);
+        IDirect3DDevice9_SetVertexShaderConstantF(device, 0, m, 4);
+        IDirect3DDevice9_SetVertexShaderConstantF(device, 4, k, 4);
+        vs_run("vs2_sincos", colored, vs, ps_color, v, sizeof(v[0]), 8, s, 6);
+    }
+    if (!only || only == 38) {
+        /* def statements before the dcl statements, as a compiled HLSL shader has them:
+         * oPos = v0 + c5 (zero), oD0 = v1 * c6 (one). A driver that looks for the dcl statements
+         * only at the start reads no vertex data, and nothing is drawn. */
+        static const DWORD vs[] = { 0xfffe0200,
+            P2I(ODef, 5), P2D(RC, 5, 15), 0, 0, 0, 0,
+            P2I(ODef, 5), P2D(RC, 6, 15), 0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000,
+            VDCL2(0, 0), VDCL2(10, 1),
+            P2I(OAdd, 3), P2D(VPos, 0, 15), P2SRC(RV, 0), P2SRC(RC, 5),
+            P2I(OMul, 3), P2D(VAttr, 0, 15), P2SRC(RV, 1), P2SRC(RC, 6), PSEND };
+        static const SAMPLE s[] = { { 64, 64, 0xffff00 }, { 40, 40, 0xffff00 }, { 8, 8, CLEAR_COLOR } };
+        vs_quad(v, -0.5f, 0.5f, 0.5f, -0.5f, 0xffffff00);
+        vs_run("vs2_def_first", colored, vs, ps_color, v, sizeof(v[0]), 2, s, 3);
+    }
     if (!only || only == 31) {
         /* The same shader through a viewport on the top right quarter. */
         static const DWORD vs[] = { 0xfffe0200, VDCL2(0, 0), VDCL2(10, 1),
@@ -1056,7 +1628,7 @@ static void vertex_shaders(int only)
         vs_run("vs2_viewport", colored, vs, ps_color, v, sizeof(v[0]), 2, s, 4);
         IDirect3DDevice9_SetViewport(device, &full);
     }
-    if (!only || only == 33) {
+    if ((!only || only == 33) && !vsFromBuffer) {   /* draws from vertex buffers in both passes */
         /* Two streams: positions in stream 0, colours in stream 1, both vertex
          * buffers with six unused vertices first, drawn from vertex 6: a red
          * quad on the left and a green one on the right. */
@@ -1208,7 +1780,7 @@ static void vertex_shaders(int only)
         IDirect3DDevice9_SetTexture(device, 0, NULL);
         if (t) IDirect3DTexture9_Release(t);
     }
-    if (!only || only == 35 || only == 36) {
+    if ((!only || only == 35 || only == 36) && !vsFromBuffer) {
         /* Alpha blending after shaders: an opaque red quad, then a quad of
          * (0, 0, 1, 0.25) over it with SRCALPHA, INVSRCALPHA. 35 takes the
          * colour from a vertex shader constant, 36 from a pixel shader alone
@@ -1411,6 +1983,308 @@ static void clip_cases(int only, BOOL offered, BOOL shaders)
     }
 }
 
+/* ---- vertex and index buffers through a vertex shader (84 to 89, 120 to 127) ----
+ * What a driver that keeps the buffers on the GPU has to get right: a buffer rewritten between
+ * two draws of one scene (each draw shows what the buffer held when it was drawn), vertices
+ * appended without overwriting, indices rewritten, a base vertex (also a negative one) with a
+ * start index, strips and fans, and a stream offset. */
+static void four_corners(VSVERTEX *v, float x0, float y0, float x1, float y1, DWORD color, BOOL fan)
+{
+    const float xs[4] = { x0, x1, fan ? x1 : x0, fan ? x0 : x1 }, ys[4] = { y0, y0, y1, y1 };
+    int i;
+    for (i = 0; i < 4; ++i) { v[i].x = xs[i]; v[i].y = ys[i]; v[i].z = 0.5f; v[i].color = color; }
+}
+
+/* A transformed strip with a nonzero base and start index. The repeated first
+ * corner is degenerate. Most entries between the four live vertices are unused. */
+static void sparse_tl_strip(int only)
+{
+    static const char name[] = "sparse_tl_strip";
+    static const DWORD ps[] = { 0xffff0200, P2DCL_V(0), P2I(OMov, 2), P2D(8, 0, 15), P2SRC(RV, 0), PSEND };
+    static const WORD indices[] = { 65535, 11, 11, 37, 82, 132, 65535 };
+    static const SAMPLE samples[] = { { 36, 36, 0x30cc80 }, { 92, 92, 0x30cc80 },
+                                      { 42, 85, 0x30cc80 }, { 12, 64, CLEAR_COLOR } };
+    enum { Base = 3 };
+    TLVERTEX vertices[136] = { 0 };
+    IDirect3DVertexBuffer9 *vb;
+    IDirect3DIndexBuffer9 *ib = NULL;
+    IDirect3DPixelShader9 *shader = NULL;
+    WORD *data;
+    HRESULT hr;
+    int i;
+    if (only && only != 128) return;
+    for (i = 0; i < 4; ++i) {
+        TLVERTEX *v = &vertices[Base + indices[2 + i]];
+        v->x = i & 1 ? 96.0f : 32.0f;
+        v->y = i & 2 ? 96.0f : 32.0f;
+        v->z = 0.5f; v->rhw = 1.0f; v->diffuse = 0xff30cc80;
+    }
+    vb = vertex_buffer(vertices, sizeof(vertices), TLFVF);
+    if (!vb) { fail_hr(name, "vertex buffer", E_FAIL); return; }
+    hr = IDirect3DDevice9_CreateIndexBuffer(device, sizeof(indices), D3DUSAGE_WRITEONLY, D3DFMT_INDEX16,
+                                             D3DPOOL_DEFAULT, &ib, NULL);
+    if (SUCCEEDED(hr)) hr = IDirect3DIndexBuffer9_Lock(ib, 0, 0, (void **)&data, 0);
+    if (SUCCEEDED(hr)) {
+        memcpy(data, indices, sizeof(indices));
+        hr = IDirect3DIndexBuffer9_Unlock(ib);
+    }
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_CreatePixelShader(device, ps, &shader);
+    if (FAILED(hr)) fail_hr(name, "setup", hr);
+    else if (begin(name)) {
+        IDirect3DDevice9_SetVertexShader(device, NULL);
+        IDirect3DDevice9_SetFVF(device, TLFVF);
+        IDirect3DDevice9_SetPixelShader(device, shader);
+        IDirect3DDevice9_SetStreamSource(device, 0, vb, 0, sizeof(vertices[0]));
+        IDirect3DDevice9_SetIndices(device, ib);
+        hr = IDirect3DDevice9_DrawIndexedPrimitive(device, D3DPT_TRIANGLESTRIP, Base, 11, 122, 1, 3);
+        if (FAILED(hr)) { fail_hr(name, "draw", hr); IDirect3DDevice9_EndScene(device); }
+        else check(name, samples, sizeof(samples) / sizeof(samples[0]));
+        IDirect3DDevice9_SetIndices(device, NULL);
+        IDirect3DDevice9_SetStreamSource(device, 0, NULL, 0, 0);
+        IDirect3DDevice9_SetPixelShader(device, NULL);
+    }
+    if (shader) IDirect3DPixelShader9_Release(shader);
+    if (ib) IDirect3DIndexBuffer9_Release(ib);
+    IDirect3DVertexBuffer9_Release(vb);
+}
+
+enum { LastRangeVertex = 260 };
+
+static HRESULT alternating_index_ranges(IDirect3DVertexBuffer9 *vb, IDirect3DIndexBuffer9 *ib, const WORD *quad)
+{
+    VSVERTEX *v;
+    WORD *indices;
+    int k;
+    HRESULT hr = IDirect3DVertexBuffer9_Lock(vb, 0, 0, (void **)&v, 0);
+    if (FAILED(hr)) return hr;
+    memset(v, 0, (LastRangeVertex + 4) * sizeof(*v));
+    four_corners(v, -0.5f, 0.5f, 0, -0.5f, 0xffff0000, FALSE);
+    four_corners(v + 4, 0, 0.5f, 0.5f, -0.5f, 0xff0000ff, FALSE);
+    four_corners(v + LastRangeVertex, 0, 0.5f, 0.5f, -0.5f, 0xff00ff00, FALSE);
+    hr = IDirect3DVertexBuffer9_Unlock(vb);
+    if (SUCCEEDED(hr)) hr = IDirect3DIndexBuffer9_Lock(ib, 0, 0, (void **)&indices, 0);
+    if (FAILED(hr)) return hr;
+    for (k = 0; k < 6; ++k) { indices[k] = quad[k]; indices[6 + k] = 4 + quad[k]; }
+    hr = IDirect3DIndexBuffer9_Unlock(ib);
+    /* Alternate two ranges, flush them, then change just the second one to
+     * vertices in a different buffer chunk. Nothing has drawn green yet. */
+    for (k = 0; k < 4 && SUCCEEDED(hr); ++k)
+        hr = IDirect3DDevice9_DrawIndexedPrimitive(device, D3DPT_TRIANGLELIST, 0, 0, 8, 6 * (k & 1), 2);
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_EndScene(device);
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL);
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, CLEAR_COLOR, 1, 0);
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_BeginScene(device);
+    if (SUCCEEDED(hr)) hr = IDirect3DIndexBuffer9_Lock(ib, 6 * sizeof(WORD), 6 * sizeof(WORD), (void **)&indices, 0);
+    if (FAILED(hr)) return hr;
+    for (k = 0; k < 6; ++k) indices[k] = LastRangeVertex + quad[k];
+    hr = IDirect3DIndexBuffer9_Unlock(ib);
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_DrawIndexedPrimitive(device, D3DPT_TRIANGLELIST, 0, 0, 4, 0, 2);
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_DrawIndexedPrimitive(device, D3DPT_TRIANGLELIST, 0, 0, LastRangeVertex + 4, 6, 2);
+    return hr;
+}
+
+static void buffer_cases(int only, BOOL streamOffset)
+{
+    static const D3DVERTEXELEMENT9 colored[] = {
+        { 0, 0, D3DDECLTYPE_FLOAT3, 0, D3DDECLUSAGE_POSITION, 0 },
+        { 0, 12, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 0 }, D3DDECL_END() };
+    static const DWORD vs[] = { 0xfffe0200, VDCL2(0, 0), VDCL2(10, 1),
+        P2I(OMov, 2), P2D(VPos, 0, 15), P2SRC(RV, 0), P2I(OMov, 2), P2D(VAttr, 0, 15), P2SRC(RV, 1), PSEND };
+    static const DWORD ps_color[] = { 0xffff0200, P2DCL_V(0), P2I(OMov, 2), P2D(8, 0, 15), P2SRC(RV, 0), PSEND };
+    /* Left and right halves of the middle, and the corners that stay clear. */
+    static const SAMPLE two[] = { { 48, 64, 0xff0000 }, { 80, 64, 0x00ff00 }, { 8, 8, CLEAR_COLOR }, { 120, 120, CLEAR_COLOR } };
+    static const WORD list[6] = { 0, 1, 2, 2, 1, 3 };
+    IDirect3DVertexDeclaration9 *decl = NULL;
+    IDirect3DVertexShader9 *vsh = NULL;
+    IDirect3DPixelShader9 *psh = NULL;
+    IDirect3DVertexBuffer9 *vb = NULL;
+    IDirect3DIndexBuffer9 *ib = NULL;
+    VSVERTEX v[18], *p;
+    WORD *x;
+    DWORD cull = D3DCULL_CCW;
+    HRESULT hr = IDirect3DDevice9_CreateVertexDeclaration(device, colored, &decl);
+    enum { RewriteVertices, AppendVertices, RewriteIndices, BaseVertex, StripFan, StreamOffset, ReusedPair, AlternatingRanges };
+    static const struct {
+        int number, geometry;
+        const char *name;
+        BOOL dynamic;
+        D3DPOOL pool;
+    } cases[] = {
+        { 84, RewriteVertices, "vb_rewrite", TRUE, D3DPOOL_DEFAULT },
+        { 85, AppendVertices, "vb_append", TRUE, D3DPOOL_DEFAULT },
+        { 86, RewriteIndices, "ib_rewrite", TRUE, D3DPOOL_DEFAULT },
+        { 87, BaseVertex, "vb_base", TRUE, D3DPOOL_DEFAULT },
+        { 88, StripFan, "vb_strip_fan", TRUE, D3DPOOL_DEFAULT },
+        { 89, StreamOffset, "vb_offset", TRUE, D3DPOOL_DEFAULT },
+        { 120, RewriteVertices, "static_vb_rewrite", FALSE, D3DPOOL_DEFAULT },
+        { 121, AppendVertices, "static_vb_append", FALSE, D3DPOOL_DEFAULT },
+        { 122, RewriteIndices, "static_ib_rewrite", FALSE, D3DPOOL_DEFAULT },
+        { 123, RewriteVertices, "managed_vb_rewrite", FALSE, D3DPOOL_MANAGED },
+        { 124, AppendVertices, "managed_vb_append", FALSE, D3DPOOL_MANAGED },
+        { 125, RewriteIndices, "managed_ib_rewrite", FALSE, D3DPOOL_MANAGED },
+        { 126, ReusedPair, "static_pair_reuse", FALSE, D3DPOOL_DEFAULT },
+        { 127, ReusedPair, "managed_pair_reuse", FALSE, D3DPOOL_MANAGED },
+        { 129, AlternatingRanges, "static_index_ranges", FALSE, D3DPOOL_DEFAULT },
+        { 130, AlternatingRanges, "managed_index_ranges", FALSE, D3DPOOL_MANAGED }
+    };
+    unsigned int i;
+    int k;
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_CreateVertexShader(device, vs, &vsh);
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_CreatePixelShader(device, ps_color, &psh);
+    if (FAILED(hr)) { fail_hr("buffers", "create", hr); goto done; }
+    IDirect3DDevice9_GetRenderState(device, D3DRS_CULLMODE, &cull);
+    IDirect3DDevice9_SetRenderState(device, D3DRS_CULLMODE, D3DCULL_NONE);
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const char *name = cases[i].name;
+        int geometry = cases[i].geometry;
+        BOOL managed = cases[i].pool == D3DPOOL_MANAGED;
+        DWORD usage = D3DUSAGE_WRITEONLY | (cases[i].dynamic ? D3DUSAGE_DYNAMIC : 0);
+        DWORD writeLock = cases[i].dynamic ? D3DLOCK_DISCARD : 0;
+        if (only && only != cases[i].number) continue;
+        if (geometry == StreamOffset && !streamOffset) { printf("D9PIX stream offsets not offered\n"); continue; }
+        vb = NULL; ib = NULL;
+        hr = IDirect3DDevice9_CreateVertexBuffer(device, geometry == AlternatingRanges ? (LastRangeVertex + 4) * sizeof(*v) : sizeof(v),
+                                                 usage, 0, cases[i].pool, &vb, NULL);
+        if (SUCCEEDED(hr) && (geometry == RewriteIndices || geometry == BaseVertex || geometry == ReusedPair || geometry == AlternatingRanges))
+            hr = IDirect3DDevice9_CreateIndexBuffer(device, 12 * sizeof(WORD), usage, D3DFMT_INDEX16, cases[i].pool, &ib, NULL);
+        if (FAILED(hr)) { fail_hr(name, "buffer", hr); goto next; }
+        if (!begin(name)) goto next;
+        IDirect3DDevice9_SetVertexDeclaration(device, decl);
+        IDirect3DDevice9_SetVertexShader(device, vsh);
+        IDirect3DDevice9_SetPixelShader(device, psh);
+        IDirect3DDevice9_SetStreamSource(device, 0, vb, geometry == StreamOffset ? 6 * sizeof(v[0]) : 0, sizeof(v[0]));
+        if (ib) IDirect3DDevice9_SetIndices(device, ib);
+        switch (geometry) {
+        case AlternatingRanges:
+            hr = alternating_index_ranges(vb, ib, list);
+            break;
+        case RewriteVertices:
+            /* The same six vertices twice: a red quad on the left, then a green one on the right. */
+            for (k = 0; k < 2 && SUCCEEDED(hr); ++k) {
+                hr = IDirect3DVertexBuffer9_Lock(vb, 0, 0, (void **)&p, writeLock);
+                if (FAILED(hr)) break;
+                if (k) vs_quad(p, 0, 0.5f, 0.5f, -0.5f, 0xff00ff00); else vs_quad(p, -0.5f, 0.5f, 0, -0.5f, 0xffff0000);
+                IDirect3DVertexBuffer9_Unlock(vb);
+                hr = IDirect3DDevice9_DrawPrimitive(device, D3DPT_TRIANGLELIST, 0, 2);
+            }
+            break;
+        case AppendVertices:
+            /* Six vertices, drawn; six more after them without overwriting, drawn from vertex 6. */
+            for (k = 0; k < 2 && SUCCEEDED(hr); ++k) {
+                DWORD flags = k && cases[i].dynamic ? D3DLOCK_NOOVERWRITE : writeLock;
+                hr = IDirect3DVertexBuffer9_Lock(vb, k * 6 * sizeof(v[0]), 6 * sizeof(v[0]), (void **)&p, flags);
+                if (FAILED(hr)) break;
+                if (k) vs_quad(p, 0, 0.5f, 0.5f, -0.5f, 0xff00ff00); else vs_quad(p, -0.5f, 0.5f, 0, -0.5f, 0xffff0000);
+                IDirect3DVertexBuffer9_Unlock(vb);
+                hr = IDirect3DDevice9_DrawPrimitive(device, D3DPT_TRIANGLELIST, k * 6, 2);
+            }
+            break;
+        case RewriteIndices:
+        case ReusedPair:
+            /* Eight corners that stay; the six indices name the left quad, then the right one. */
+            four_corners(v, -0.5f, 0.5f, 0, -0.5f, 0xffff0000, FALSE);
+            four_corners(v + 4, 0, 0.5f, 0.5f, -0.5f, geometry == ReusedPair ? 0xff0000ff : 0xff00ff00, FALSE);
+            hr = IDirect3DVertexBuffer9_Lock(vb, 0, 0, (void **)&p, writeLock);
+            if (FAILED(hr)) break;
+            memcpy(p, v, 8 * sizeof(v[0]));
+            IDirect3DVertexBuffer9_Unlock(vb);
+            for (k = 0; k < 2 && SUCCEEDED(hr); ++k) {
+                int i;
+                if (k && geometry == ReusedPair) {
+                    /* A partial vertex write and a new index range. Stale vertices would
+                     * leave the right quad blue; stale indices would leave it clear. */
+                    hr = IDirect3DVertexBuffer9_Lock(vb, 4 * sizeof(*p), 4 * sizeof(*p), (void **)&p, 0);
+                    if (FAILED(hr)) break;
+                    four_corners(p, 0, 0.5f, 0.5f, -0.5f, 0xff00ff00, FALSE);
+                    IDirect3DVertexBuffer9_Unlock(vb);
+                }
+                hr = IDirect3DIndexBuffer9_Lock(ib, 0, 0, (void **)&x, writeLock);
+                if (FAILED(hr)) break;
+                for (i = 0; i < 6; ++i) x[i] = (WORD)(list[i] + 4 * k);
+                IDirect3DIndexBuffer9_Unlock(ib);
+                hr = IDirect3DDevice9_DrawIndexedPrimitive(device, D3DPT_TRIANGLELIST, 0, 4 * k, 4, 0, 2);
+                if (!k && geometry == ReusedPair) {
+                    /* Present separates command batches. Both GPU copies can be reused
+                     * for the left quad before the program changes either buffer. */
+                    for (i = 0; i < 2 && SUCCEEDED(hr); ++i) {
+                        hr = IDirect3DDevice9_EndScene(device);
+                        if (SUCCEEDED(hr)) hr = IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL);
+                        if (i == 1 && SUCCEEDED(hr)) {
+                            /* Draw the left quad again on a clean target. The managed pair
+                             * first loses its video copy and must restore it on the next draw. */
+                            if (managed) {
+                                hr = IDirect3DDevice9_SetStreamSource(device, 0, NULL, 0, 0);
+                                if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetIndices(device, NULL);
+                                if (SUCCEEDED(hr)) hr = IDirect3DDevice9_EvictManagedResources(device);
+                                if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetStreamSource(device, 0, vb, 0, sizeof(v[0]));
+                                if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetIndices(device, ib);
+                            }
+                            if (SUCCEEDED(hr)) hr = IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, CLEAR_COLOR, 1, 0);
+                        }
+                        if (SUCCEEDED(hr)) hr = IDirect3DDevice9_BeginScene(device);
+                        if (SUCCEEDED(hr)) hr = IDirect3DDevice9_DrawIndexedPrimitive(device, D3DPT_TRIANGLELIST, 0, 0, 4, 0, 2);
+                    }
+                }
+            }
+            break;
+        case BaseVertex:
+            /* Corners 4 to 7 are the left quad and 8 to 11 the right one. The left is drawn with
+             * base vertex 4 from index 6 on (indices 0 to 3); the right with base vertex -4 from
+             * index 0 on (indices 12 to 15). */
+            four_corners(v, 1, 1, 1, 1, 0xff0000ff, FALSE);
+            four_corners(v + 4, -0.5f, 0.5f, 0, -0.5f, 0xffff0000, FALSE);
+            four_corners(v + 8, 0, 0.5f, 0.5f, -0.5f, 0xff00ff00, FALSE);
+            hr = IDirect3DVertexBuffer9_Lock(vb, 0, 0, (void **)&p, D3DLOCK_DISCARD);
+            if (FAILED(hr)) break;
+            memcpy(p, v, 12 * sizeof(v[0]));
+            IDirect3DVertexBuffer9_Unlock(vb);
+            hr = IDirect3DIndexBuffer9_Lock(ib, 0, 0, (void **)&x, D3DLOCK_DISCARD);
+            if (FAILED(hr)) break;
+            for (k = 0; k < 6; ++k) { x[k] = (WORD)(list[k] + 12); x[6 + k] = list[k]; }
+            IDirect3DIndexBuffer9_Unlock(ib);
+            hr = IDirect3DDevice9_DrawIndexedPrimitive(device, D3DPT_TRIANGLELIST, 4, 0, 4, 6, 2);
+            if (SUCCEEDED(hr)) hr = IDirect3DDevice9_DrawIndexedPrimitive(device, D3DPT_TRIANGLELIST, -4, 12, 4, 0, 2);
+            break;
+        case StripFan:
+            /* The left quad as a strip of four corners, the right one as a fan. */
+            four_corners(v, -0.5f, 0.5f, 0, -0.5f, 0xffff0000, FALSE);
+            four_corners(v + 4, 0, 0.5f, 0.5f, -0.5f, 0xff00ff00, TRUE);
+            hr = IDirect3DVertexBuffer9_Lock(vb, 0, 0, (void **)&p, D3DLOCK_DISCARD);
+            if (FAILED(hr)) break;
+            memcpy(p, v, 8 * sizeof(v[0]));
+            IDirect3DVertexBuffer9_Unlock(vb);
+            hr = IDirect3DDevice9_DrawPrimitive(device, D3DPT_TRIANGLESTRIP, 0, 2);
+            if (SUCCEEDED(hr)) hr = IDirect3DDevice9_DrawPrimitive(device, D3DPT_TRIANGLEFAN, 4, 2);
+            break;
+        case StreamOffset:
+            /* The stream starts six vertices into the buffer: both quads follow them. */
+            vs_quad(v, 1, 1, 1, 1, 0xff0000ff);
+            hr = IDirect3DVertexBuffer9_Lock(vb, 0, 0, (void **)&p, D3DLOCK_DISCARD);
+            if (FAILED(hr)) break;
+            memcpy(p, v, 6 * sizeof(v[0]));
+            vs_quad(p + 6, -0.5f, 0.5f, 0, -0.5f, 0xffff0000);
+            vs_quad(p + 12, 0, 0.5f, 0.5f, -0.5f, 0xff00ff00);
+            IDirect3DVertexBuffer9_Unlock(vb);
+            hr = IDirect3DDevice9_DrawPrimitive(device, D3DPT_TRIANGLELIST, 0, 4);
+            break;
+        }
+        IDirect3DDevice9_SetStreamSource(device, 0, NULL, 0, 0);
+        IDirect3DDevice9_SetIndices(device, NULL);
+        IDirect3DDevice9_SetVertexShader(device, NULL);
+        IDirect3DDevice9_SetPixelShader(device, NULL);
+        if (FAILED(hr)) { fail_hr(name, "draw", hr); IDirect3DDevice9_EndScene(device); }
+        else check(name, two, 4);
+    next:
+        if (ib) IDirect3DIndexBuffer9_Release(ib);
+        if (vb) IDirect3DVertexBuffer9_Release(vb);
+    }
+    IDirect3DDevice9_SetRenderState(device, D3DRS_CULLMODE, cull);
+done:
+    if (psh) IDirect3DPixelShader9_Release(psh);
+    if (vsh) IDirect3DVertexShader9_Release(vsh);
+    if (decl) IDirect3DVertexDeclaration9_Release(decl);
+}
+
 /* ---- compressed textures ---- */
 
 /* A managed texture of the given format from raw blocks. */
@@ -1539,6 +2413,60 @@ static void cube_cases(int only, BOOL version2)
         }
         IDirect3DPixelShader9_Release(handle);
     }
+    /* 90: the same six quads through the fixed-function stage alone (no pixel shader): the stage
+     * program samples the cube map. 91: the stage after a vertex shader that passes the three
+     * coordinates on, as 3DMark03 draws the reflections on its planes. */
+    for (pass = 90; pass <= 91; ++pass) {
+        static const D3DVERTEXELEMENT9 elements[] = {
+            { 0, 0, D3DDECLTYPE_FLOAT3, 0, D3DDECLUSAGE_POSITION, 0 },
+            { 0, 12, D3DDECLTYPE_FLOAT3, 0, D3DDECLUSAGE_TEXCOORD, 0 }, D3DDECL_END() };
+        static const DWORD vs[] = { 0xfffe0200, VDCL2(0, 0), VDCL2(5, 1),
+            P2I(OMov, 2), P2D(VPos, 0, 15), P2SRC(RV, 0), P2I(OMov, 2), P2D(VAttr, 0, 15), P2SRC(RC, 0),
+            P2I(OMov, 2), P2D(VTex, 0, 15), P2SRC(RV, 1), PSEND };
+        static const float white[4] = { 1, 1, 1, 1 };
+        typedef struct { float x, y, z, u, v, w; } VV;
+        const char *name = pass == 90 ? "ff_cube" : "vs_ff_cube";
+        IDirect3DVertexDeclaration9 *decl = NULL;
+        IDirect3DVertexShader9 *vsh = NULL;
+        VV vv[36];
+        HRESULT hr = D3D_OK;
+        if (only && only != pass) continue;
+        if (pass == 91) {
+            if (!version2) continue;
+            for (i = 0; i < 36; ++i) {
+                vv[i].x = v[i].x / 64.0f - 1.0f; vv[i].y = 1.0f - v[i].y / 64.0f; vv[i].z = 0.5f;
+                vv[i].u = v[i].u; vv[i].v = v[i].v; vv[i].w = v[i].w;
+            }
+            hr = IDirect3DDevice9_CreateVertexDeclaration(device, elements, &decl);
+            if (SUCCEEDED(hr)) hr = IDirect3DDevice9_CreateVertexShader(device, vs, &vsh);
+            if (FAILED(hr)) { fail_hr(name, "create", hr); if (decl) IDirect3DVertexDeclaration9_Release(decl); continue; }
+        }
+        if (begin(name)) {
+            IDirect3DDevice9_SetPixelShader(device, NULL);
+            IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+            IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+            IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_TEXCOORDINDEX, 0);
+            if (pass == 90) {
+                IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1 | D3DFVF_TEXCOORDSIZE3(0));
+                hr = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLELIST, 12, v, sizeof(v[0]));
+            } else {
+                DWORD cull = D3DCULL_CCW;
+                IDirect3DDevice9_GetRenderState(device, D3DRS_CULLMODE, &cull);
+                IDirect3DDevice9_SetRenderState(device, D3DRS_CULLMODE, D3DCULL_NONE);
+                IDirect3DDevice9_SetVertexDeclaration(device, decl);
+                IDirect3DDevice9_SetVertexShader(device, vsh);
+                IDirect3DDevice9_SetVertexShaderConstantF(device, 0, white, 1);
+                hr = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLELIST, 12, vv, sizeof(vv[0]));
+                IDirect3DDevice9_SetVertexShader(device, NULL);
+                IDirect3DDevice9_SetRenderState(device, D3DRS_CULLMODE, cull);
+            }
+            IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+            if (FAILED(hr)) { fail_hr(name, "draw", hr); IDirect3DDevice9_EndScene(device); }
+            else check(name, s, 7);
+        }
+        if (vsh) IDirect3DVertexShader9_Release(vsh);
+        if (decl) IDirect3DVertexDeclaration9_Release(decl);
+    }
     /* 71: a render target cube map (64x64), each face cleared to its colour as a render target, then
      * sampled the same way (3DMark05 draws its reflections into one). */
     if ((!only || only == 71) && version2) {
@@ -1576,6 +2504,78 @@ static void cube_cases(int only, BOOL version2)
     }
     IDirect3DDevice9_SetTexture(device, 0, NULL);
     IDirect3DCubeTexture9_Release(cube);
+}
+
+/* 111: 28800 pairs of points, untransformed, from user memory in four vertex formats (a texture
+ * coordinate set of one, two, three or four parts), in an order that keeps changing. With
+ * software vertex processing the runtime writes each draw's transformed vertices into one
+ * buffer of its own, behind the last draw's at whatever byte comes next, and goes back to the
+ * front when the buffer is full. A draw that ends in the buffer's last bytes must still get all
+ * its vertices: a driver that counts what is left in whole vertices from the buffer's start
+ * loses the last one there and leaves the draw out (3DMark03's CPU tests ran into that). Four
+ * passes over a square of 120 by 120 pixels, red, blue, red and then green: green at the end,
+ * and no draw skipped. With hardware vertex processing the draws reach the driver as they are. */
+static void up_buffer_end_case(int only)
+{
+    enum { Edge = 4, Span = Side - 2 * Edge };
+    static const DWORD white[4] = { 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff };
+    static const DWORD colors[4] = { 0xffff0000, 0xff0000ff, 0xffff0000, 0xff00ff00 };
+    static const DWORD fvf[4] = { D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1 | D3DFVF_TEXCOORDSIZE1(0),
+                                  D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1 | D3DFVF_TEXCOORDSIZE2(0),
+                                  D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1 | D3DFVF_TEXCOORDSIZE3(0),
+                                  D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1 | D3DFVF_TEXCOORDSIZE4(0) };
+    static const SAMPLE s[] = { { 4, 4, 0x00ff00 }, { 5, 4, 0x00ff00 }, { 64, 64, 0x00ff00 }, { 37, 91, 0x00ff00 },
+                                { 123, 123, 0x00ff00 }, { 2, 2, CLEAR_COLOR }, { 125, 64, CLEAR_COLOR } };
+    struct { float x, y, z; DWORD diffuse; float t[4]; } point;
+    BYTE pair[2 * 32];
+    IDirect3DTexture9 *t;
+    D3DMATRIX identity;
+    DWORD seed = 12345;
+    HRESULT hr = D3D_OK;
+    float one = 1.0f;
+    int pass, p, k;
+    if (only && only != 111) return;
+    t = texture2x2(white);
+    if (!t) { fail_hr("up_buffer_end", "texture", E_FAIL); return; }
+    memset(&identity, 0, sizeof(identity));
+    identity._11 = identity._22 = identity._33 = identity._44 = 1.0f;
+    IDirect3DDevice9_SetTransform(device, D3DTS_WORLD, &identity);
+    IDirect3DDevice9_SetTransform(device, D3DTS_VIEW, &identity);
+    IDirect3DDevice9_SetTransform(device, D3DTS_PROJECTION, &identity);
+    if (begin("up_buffer_end")) {
+        IDirect3DDevice9_SetRenderState(device, D3DRS_LIGHTING, FALSE);
+        IDirect3DDevice9_SetRenderState(device, D3DRS_POINTSIZE, *(DWORD *)&one);
+        IDirect3DDevice9_SetTexture(device, 0, (IDirect3DBaseTexture9 *)t);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+        point.z = 0.5f;
+        point.t[0] = point.t[1] = point.t[2] = 0.5f;
+        point.t[3] = 1.0f;
+        for (pass = 0; pass < 4 && SUCCEEDED(hr); ++pass)
+            for (p = 0; p < Span * Span / 2 && SUCCEEDED(hr); ++p) {
+                /* the pixel at (px, py): a pixel's centre is at whole screen coordinates */
+                int px = Edge + p % (Span / 2) * 2, py = Edge + p / (Span / 2);
+                UINT form, size;
+                seed = seed * 1103515245UL + 12345UL;
+                form = (seed >> 16) % 4;
+                size = 16 + 4 * (form + 1);
+                point.y = 1.0f - (float)py / (Side / 2);
+                point.diffuse = colors[pass];
+                for (k = 0; k < 2; ++k) {
+                    point.x = (float)(px + k) / (Side / 2) - 1.0f;
+                    memcpy(pair + k * size, &point, size);
+                }
+                IDirect3DDevice9_SetFVF(device, fvf[form]);
+                hr = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_POINTLIST, 2, pair, size);
+            }
+        IDirect3DDevice9_SetTexture(device, 0, NULL);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+        if (FAILED(hr)) { fail_hr("up_buffer_end", "draw", hr); IDirect3DDevice9_EndScene(device); }
+        else check("up_buffer_end", s, 7);
+    }
+    IDirect3DTexture9_Release(t);
 }
 
 /* ---- luminance and alpha formats ----
@@ -1748,7 +2748,11 @@ static void eviction_case(int only)
         s[i].rgb = color;
     }
     if (made < Count || i < Count) fail_hr("eviction", "create", E_OUTOFMEMORY);
-    else for (scene = 0; scene < 2; ++scene) {
+    /* The third scene: the sixteen textures the host still holds (the last sixteen drawn) and then
+     * the first one, which needs the room of the one drawn first in this scene. That one is freed
+     * while its draw has not gone to the host yet; a driver that frees it there too early loses
+     * the draws that follow it. The eight textures not drawn leave the clear colour. */
+    else for (scene = 0; scene < 3; ++scene) {
         HRESULT hr = S_OK;
         if (!begin("eviction")) break;
         IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
@@ -1757,17 +2761,22 @@ static void eviction_case(int only)
         IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
         IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
         IDirect3DDevice9_SetFVF(device, TLTEXFVF);
-        for (i = 0; SUCCEEDED(hr) && i < Count; ++i) {
-            float x0 = 2.0f + 20 * (i % 6), y0 = 2.0f + 20 * (i / 6);
+        for (i = 0; SUCCEEDED(hr) && i < (scene == 2 ? 17 : Count); ++i) {
+            int t = scene == 2 ? (i < 16 ? Count - 16 + i : 0) : i;
+            float x0 = 2.0f + 20 * (t % 6), y0 = 2.0f + 20 * (t / 6);
             TLTEXVERTEX v[4] = {
                 { x0, y0, 0.5f, 1, 0xffffffff, 0, 0 }, { x0 + 14, y0, 0.5f, 1, 0xffffffff, 1, 0 },
                 { x0, y0 + 14, 0.5f, 1, 0xffffffff, 0, 1 }, { x0 + 14, y0 + 14, 0.5f, 1, 0xffffffff, 1, 1 } };
-            IDirect3DDevice9_SetTexture(device, 0, (IDirect3DBaseTexture9 *)tex[i]);
+            IDirect3DDevice9_SetTexture(device, 0, (IDirect3DBaseTexture9 *)tex[t]);
             hr = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, v, sizeof(v[0]));
         }
         IDirect3DDevice9_SetTexture(device, 0, NULL);
         if (FAILED(hr)) { fail_hr("eviction", "draw", hr); IDirect3DDevice9_EndScene(device); break; }
-        check(scene ? "eviction_again" : "eviction", s, Count);
+        if (scene == 2) {
+            SAMPLE in[Count];
+            for (i = 0; i < Count; ++i) { in[i] = s[i]; if (i >= 1 && i < Count - 16) in[i].rgb = CLEAR_COLOR; }
+            check("eviction_in_scene", in, Count);
+        } else check(scene ? "eviction_again" : "eviction", s, Count);
     }
     for (i = 0; i < made; ++i) IDirect3DTexture9_Release(tex[i]);
 }
@@ -2110,6 +3119,33 @@ static void volume_cases(int only, BOOL version2)
         }
         IDirect3DPixelShader9_Release(handle);
     }
+    /* 112 and 113: the third coordinate has an address mode of its own. The same quads one whole
+     * volume further along w: wrapped they show the four slices again, clamped all the last one.
+     * (A program that reads a noise volume at several scales, like 3DMark03's Pixel Shader 2.0
+     * test, counts on the wrap.) */
+    for (pass = 112; pass <= 113 && version2; ++pass) {
+        IDirect3DPixelShader9 *handle = NULL;
+        const char *name = pass == 112 ? "ps2_volume_wrap_w" : "ps2_volume_clamp_w";
+        SAMPLE beyond[5];
+        VV shifted[24];
+        HRESULT hr;
+        if (only && only != pass) continue;
+        for (i = 0; i < 24; ++i) { shifted[i] = v[i]; shifted[i].w += 1.0f; }
+        for (i = 0; i < 5; ++i) { beyond[i] = s[i]; if (pass == 113 && i < 4) beyond[i].rgb = colors[3] & 0xffffff; }
+        hr = IDirect3DDevice9_CreatePixelShader(device, ps2, &handle);
+        if (FAILED(hr)) { fail_hr(name, "create", hr); continue; }
+        IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_ADDRESSW, pass == 112 ? D3DTADDRESS_WRAP : D3DTADDRESS_CLAMP);
+        if (begin(name)) {
+            IDirect3DDevice9_SetPixelShader(device, handle);
+            IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1 | D3DFVF_TEXCOORDSIZE3(0));
+            hr = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLELIST, 8, shifted, sizeof(shifted[0]));
+            IDirect3DDevice9_SetPixelShader(device, NULL);
+            if (FAILED(hr)) { fail_hr(name, "draw", hr); IDirect3DDevice9_EndScene(device); }
+            else check(name, beyond, 5);
+        }
+        IDirect3DPixelShader9_Release(handle);
+    }
+    IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_ADDRESSW, D3DTADDRESS_WRAP);
     IDirect3DDevice9_SetTexture(device, 0, NULL);
     IDirect3DVolumeTexture9_Release(volume);
     /* 49: the same slices in a DXT1 volume, one block each (565 colours, both ends alike). */
@@ -2190,6 +3226,644 @@ static void rt2048_case(int only)
     IDirect3DTexture9_Release(t);
 }
 
+/* 78: a render target texture larger than the depth buffer that stays set, drawn into with the
+ * depth test off (3DMark05 fills its 2048x2048 shadow textures this way while the 1024x768
+ * depth buffer of the scene is set). In one scene: the texture is cleared blue, a red quad
+ * covers its left half, and it is drawn over the back buffer. */
+static void rt_small_depth_case(int only)
+{
+    typedef struct { float x, y, z, rhw; DWORD diffuse; float u, v; } TV;
+    enum { Big = 512 };
+    static const SAMPLE s[] = { { 32, 64, 0xff0000 }, { 96, 64, 0x0000ff }, { 16, 16, 0xff0000 }, { 112, 112, 0x0000ff } };
+    TV q[4] = { { 0, 0, 0.5f, 1, 0xffff0000, 0, 0 }, { Big / 2, 0, 0.5f, 1, 0xffff0000, 0, 0 },
+                { 0, Big, 0.5f, 1, 0xffff0000, 0, 0 }, { Big / 2, Big, 0.5f, 1, 0xffff0000, 0, 0 } };
+    TV v[4] = { { 0, 0, 0.5f, 1, 0xffffffff, 0, 0 }, { Side, 0, 0.5f, 1, 0xffffffff, 1, 0 },
+                { 0, Side, 0.5f, 1, 0xffffffff, 0, 1 }, { Side, Side, 0.5f, 1, 0xffffffff, 1, 1 } };
+    IDirect3DTexture9 *t = NULL;
+    IDirect3DSurface9 *surface = NULL, *back = NULL, *depth = NULL, *oldDepth = NULL;
+    DWORD oldZ = D3DZB_FALSE;
+    HRESULT hr;
+    if (only && only != 78) return;
+    hr = IDirect3DDevice9_CreateTexture(device, Big, Big, 1, D3DUSAGE_RENDERTARGET, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, &t, NULL);
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_CreateDepthStencilSurface(device, Side, Side, D3DFMT_D16, D3DMULTISAMPLE_NONE, 0, TRUE, &depth, NULL);
+    if (FAILED(hr)) { fail_hr("rt_small_depth", "create", hr); if (t) IDirect3DTexture9_Release(t); return; }
+    IDirect3DTexture9_GetSurfaceLevel(t, 0, &surface);
+    IDirect3DDevice9_GetRenderTarget(device, 0, &back);
+    IDirect3DDevice9_GetDepthStencilSurface(device, &oldDepth);
+    IDirect3DDevice9_GetRenderState(device, D3DRS_ZENABLE, &oldZ);
+    hr = IDirect3DDevice9_SetDepthStencilSurface(device, depth);    /* the back buffer's size */
+    if (FAILED(hr)) fail_hr("rt_small_depth", "depth", hr);
+    else if (begin("rt_small_depth")) {
+        IDirect3DDevice9_SetRenderState(device, D3DRS_ZENABLE, D3DZB_FALSE);
+        hr = IDirect3DDevice9_SetRenderTarget(device, 0, surface);  /* larger than the depth buffer */
+        if (SUCCEEDED(hr)) hr = IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, 0xff0000ff, 1.0f, 0);
+        IDirect3DDevice9_SetTexture(device, 0, NULL);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+        IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+        if (SUCCEEDED(hr)) hr = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, q, sizeof(q[0]));
+        IDirect3DDevice9_SetRenderTarget(device, 0, back);
+        if (SUCCEEDED(hr)) {
+            IDirect3DDevice9_SetTexture(device, 0, (IDirect3DBaseTexture9 *)t);
+            IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+            hr = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, v, sizeof(v[0]));
+            IDirect3DDevice9_SetTexture(device, 0, NULL);
+            IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+        }
+        if (FAILED(hr)) { fail_hr("rt_small_depth", "draw", hr); IDirect3DDevice9_EndScene(device); }
+        else check("rt_small_depth", s, 4);
+    }
+    IDirect3DDevice9_SetRenderTarget(device, 0, back);
+    IDirect3DDevice9_SetDepthStencilSurface(device, oldDepth);
+    IDirect3DDevice9_SetRenderState(device, D3DRS_ZENABLE, oldZ);
+    if (oldDepth) IDirect3DSurface9_Release(oldDepth);
+    IDirect3DSurface9_Release(depth);
+    IDirect3DSurface9_Release(surface);
+    if (back) IDirect3DSurface9_Release(back);
+    IDirect3DTexture9_Release(t);
+}
+
+/* 98: the lake of 3DMark03's Mother Nature test, its ps_2_0 pixel shader token for token:
+ *   texld r0, t0, s3; texld r4, t3, s3; texld r3, t0, s0; mad r3, c1.x, r3, c1.y; rcp r2.w, t1.w;
+ *   mul r2, t1, r2.w; mad r2, c0, r3, r2; mad r0, c1.x, r0, c1.y; mad r4, c1.x, r4, c1.y;
+ *   add r0, r4, r0; mul r0, c2.x, r0; dp3 r4.x, t2, r0; add r3.x, r4.x, r4.x; mad r0, r0, r3.x, -t2;
+ *   add r1.x, r4, -c1.w; pow r1.x, r1.x, c1.z; texld r0, r0, s4 (a cube map); texld r4, r2, s1;
+ *   texld r3, r2, s2; texld r2, t4, s5; mul r1.x, r2.w, r1.x; add r0, r4, r0; lrp r0, r1.x, r0, r3;
+ *   mul r0, r2, r0; mov oC0, r0
+ * Both normal maps hold (0, 0, 1) and the view vector t2 is (0, 0, 1), so the reflected vector
+ * reads the cube's +Z face (grey 0x20). t1 = (0.5, 0.5, 0, 2) reads the top left texel of the
+ * reflection (s1, red) and of the refraction (s2, blue). The Fresnel term is (1 - 0.5)^2 times the
+ * alpha 0x80 of s5: about an eighth of red plus grey over seven eighths of blue. */
+static void ps2_water_case(int only, BOOL version2)
+{
+    typedef struct { float x, y, z, rhw, t0[2], t1[4], t2[3], t3[2], t4[2]; } WV;
+    static const DWORD ps[] = {
+        0xffff0200UL, 0x200001fUL, 0x80000000UL, 0xb00f0000UL, 0x200001fUL, 0x80000000UL, 0xb00f0001UL, 0x200001fUL,
+        0x80000000UL, 0xb00f0002UL, 0x200001fUL, 0x80000000UL, 0xb00f0003UL, 0x200001fUL, 0x80000000UL, 0xb00f0004UL,
+        0x200001fUL, 0x90000000UL, 0xa00f0800UL, 0x200001fUL, 0x90000000UL, 0xa00f0801UL, 0x200001fUL, 0x90000000UL,
+        0xa00f0802UL, 0x200001fUL, 0x90000000UL, 0xa00f0803UL, 0x200001fUL, 0x98000000UL, 0xa00f0804UL, 0x200001fUL,
+        0x90000000UL, 0xa00f0805UL, 0x3000042UL, 0x800f0000UL, 0xb0e40000UL, 0xa0e40803UL, 0x3000042UL, 0x800f0004UL,
+        0xb0e40003UL, 0xa0e40803UL, 0x3000042UL, 0x800f0003UL, 0xb0e40000UL, 0xa0e40800UL, 0x4000004UL, 0x800f0003UL,
+        0xa0000001UL, 0x80e40003UL, 0xa0550001UL, 0x2000006UL, 0x80080002UL, 0xb0ff0001UL, 0x3000005UL, 0x800f0002UL,
+        0xb0e40001UL, 0x80ff0002UL, 0x4000004UL, 0x800f0002UL, 0xa0e40000UL, 0x80e40003UL, 0x80e40002UL, 0x4000004UL,
+        0x800f0000UL, 0xa0000001UL, 0x80e40000UL, 0xa0550001UL, 0x4000004UL, 0x800f0004UL, 0xa0000001UL, 0x80e40004UL,
+        0xa0550001UL, 0x3000002UL, 0x800f0000UL, 0x80e40004UL, 0x80e40000UL, 0x3000005UL, 0x800f0000UL, 0xa0000002UL,
+        0x80e40000UL, 0x3000008UL, 0x80010004UL, 0xb0e40002UL, 0x80e40000UL, 0x3000002UL, 0x80010003UL, 0x80000004UL,
+        0x80000004UL, 0x4000004UL, 0x800f0000UL, 0x80e40000UL, 0x80000003UL, 0xb1e40002UL, 0x3000002UL, 0x80010001UL,
+        0x80e40004UL, 0xa1ff0001UL, 0x3000020UL, 0x80010001UL, 0x80000001UL, 0xa0aa0001UL, 0x3000042UL, 0x800f0000UL,
+        0x80e40000UL, 0xa0e40804UL, 0x3000042UL, 0x800f0004UL, 0x80e40002UL, 0xa0e40801UL, 0x3000042UL, 0x800f0003UL,
+        0x80e40002UL, 0xa0e40802UL, 0x3000042UL, 0x800f0002UL, 0xb0e40004UL, 0xa0e40805UL, 0x3000005UL, 0x80010001UL,
+        0x80ff0002UL, 0x80000001UL, 0x3000002UL, 0x800f0000UL, 0x80e40004UL, 0x80e40000UL, 0x4000012UL, 0x800f0000UL,
+        0x80000001UL, 0x80e40000UL, 0x80e40003UL, 0x3000005UL, 0x800f0000UL, 0x80e40002UL, 0x80e40000UL, 0x2000001UL,
+        0x800f0800UL, 0x80e40000UL, 0xffffUL,
+    };
+    static const DWORD faces[6] = { 0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffff00, 0xff202020, 0xffff00ff };
+    static const DWORD normal[4] = { 0xff8080ff, 0xff8080ff, 0xff8080ff, 0xff8080ff };
+    static const DWORD below[4] = { 0xff0000ff, 0xff000000, 0xff000000, 0xff000000 };
+    static const DWORD tint[4] = { 0x80ffffff, 0x80ffffff, 0x80ffffff, 0x80ffffff };
+    static const float constants[12] = { 0.25f, 0.25f, 0, 0, 2.0f, -1.0f, 2.0f, 0.5f, 0.5f, 0, 0, 0 };
+    static const float xs[6] = { 32, 96, 32, 32, 96, 96 }, ys[6] = { 32, 32, 96, 96, 32, 96 };
+    static const SAMPLE s[] = { { 48, 48, 0x2404e3 }, { 80, 48, 0x2404e3 }, { 48, 80, 0x2404e3 }, { 80, 80, 0x2404e3 },
+                                { 64, 64, 0x2404e3 }, { 8, 8, CLEAR_COLOR } };
+    IDirect3DTexture9 *t[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
+    IDirect3DCubeTexture9 *cube = NULL;
+    IDirect3DPixelShader9 *handle = NULL;
+    WV v[6];
+    HRESULT hr;
+    int face, i, k;
+    if (only && only != 98) return;
+    if (!version2) { printf("D9PIX shader model 2 not offered\n"); return; }
+    if (FAILED(IDirect3DDevice9_CreateCubeTexture(device, 4, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &cube, NULL))) {
+        printf("D9PIX cube textures not offered\n");
+        return;
+    }
+    for (face = 0; face < 6; ++face) {
+        D3DLOCKED_RECT r;
+        int y, x;
+        if (FAILED(IDirect3DCubeTexture9_LockRect(cube, (D3DCUBEMAP_FACES)face, 0, &r, NULL, 0))) continue;
+        for (y = 0; y < 4; ++y) for (x = 0; x < 4; ++x) ((DWORD *)((BYTE *)r.pBits + y * r.Pitch))[x] = faces[face];
+        IDirect3DCubeTexture9_UnlockRect(cube, (D3DCUBEMAP_FACES)face, 0);
+    }
+    t[0] = texture2x2(normal); t[1] = texture2x2(texels0); t[2] = texture2x2(below);
+    t[3] = texture2x2(normal); t[5] = texture2x2(tint);
+    memset(v, 0, sizeof(v));
+    for (i = 0; i < 6; ++i) {
+        v[i].x = xs[i]; v[i].y = ys[i]; v[i].z = 0.5f; v[i].rhw = 1.0f;
+        v[i].t0[0] = v[i].t0[1] = v[i].t3[0] = v[i].t3[1] = v[i].t4[0] = v[i].t4[1] = 0.5f;
+        v[i].t1[0] = v[i].t1[1] = 0.5f; v[i].t1[3] = 2.0f;
+        v[i].t2[2] = 1.0f;
+    }
+    for (k = 0; k < 6; ++k) {
+        IDirect3DDevice9_SetTexture(device, k, k == 4 ? (IDirect3DBaseTexture9 *)cube : (IDirect3DBaseTexture9 *)t[k]);
+        IDirect3DDevice9_SetSamplerState(device, k, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+        IDirect3DDevice9_SetSamplerState(device, k, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+        IDirect3DDevice9_SetSamplerState(device, k, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+        IDirect3DDevice9_SetSamplerState(device, k, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+        IDirect3DDevice9_SetSamplerState(device, k, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+    }
+    hr = IDirect3DDevice9_CreatePixelShader(device, ps, &handle);
+    if (FAILED(hr)) fail_hr("ps2_water", "create", hr);
+    else {
+        if (begin("ps2_water")) {
+            IDirect3DDevice9_SetPixelShader(device, handle);
+            IDirect3DDevice9_SetPixelShaderConstantF(device, 0, constants, 3);
+            IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW | D3DFVF_TEX5 | D3DFVF_TEXCOORDSIZE2(0) | D3DFVF_TEXCOORDSIZE4(1) |
+                                            D3DFVF_TEXCOORDSIZE3(2) | D3DFVF_TEXCOORDSIZE2(3) | D3DFVF_TEXCOORDSIZE2(4));
+            hr = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLELIST, 2, v, sizeof(v[0]));
+            IDirect3DDevice9_SetPixelShader(device, NULL);
+            if (FAILED(hr)) { fail_hr("ps2_water", "draw", hr); IDirect3DDevice9_EndScene(device); }
+            else check("ps2_water", s, 6);
+        }
+        IDirect3DPixelShader9_Release(handle);
+    }
+    for (k = 0; k < 6; ++k) {
+        IDirect3DDevice9_SetTexture(device, k, NULL);
+        if (t[k]) IDirect3DTexture9_Release(t[k]);
+    }
+    IDirect3DCubeTexture9_Release(cube);
+}
+
+/* 99: six hundred vertex declarations alive at once, as a program has that makes one for every
+ * mesh (3DMark03's Mother Nature makes more than 500), in two layouts by turns. Three quads through
+ * mov oPos, v0; mov oD0, v1: red with the first declaration, then, after the first is released,
+ * green with the 300th and blue with the 600th. */
+static void many_declarations_case(int only, BOOL offered)
+{
+    enum { Count = 600 };
+    static const D3DVERTEXELEMENT9 plain[] = {
+        { 0, 0, D3DDECLTYPE_FLOAT3, 0, D3DDECLUSAGE_POSITION, 0 },
+        { 0, 12, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 0 }, D3DDECL_END() };
+    static const D3DVERTEXELEMENT9 wide[] = {
+        { 0, 0, D3DDECLTYPE_FLOAT3, 0, D3DDECLUSAGE_POSITION, 0 },
+        { 0, 12, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 0 },
+        { 0, 16, D3DDECLTYPE_FLOAT2, 0, D3DDECLUSAGE_TEXCOORD, 0 }, D3DDECL_END() };
+    static const DWORD vs[] = { 0xfffe0101,
+        0x0000001f, 0x80000000, 0x900f0000,     /* dcl_position v0 */
+        0x0000001f, 0x8000000a, 0x900f0001,     /* dcl_color v1 */
+        0x00000001, 0xc00f0000, 0x90e40000,     /* mov oPos, v0 */
+        0x00000001, 0xd00f0000, 0x90e40001,     /* mov oD0, v1 */
+        0x0000ffff };
+    static const SAMPLE s[] = { { 32, 64, 0xff0000 }, { 64, 64, 0x00ff00 }, { 96, 64, 0x0000ff }, { 8, 8, CLEAR_COLOR } };
+    static const DWORD colors[3] = { 0xffff0000, 0xff00ff00, 0xff0000ff };
+    static const int which[3] = { 0, 299, Count - 1 };
+    static IDirect3DVertexDeclaration9 *decls[Count];
+    struct { float x, y, z; DWORD color; float u, v; } v[4];
+    IDirect3DVertexShader9 *shader = NULL;
+    HRESULT hr = D3D_OK;
+    int i, k;
+    if (only && only != 99) return;
+    if (!offered) { printf("D9PIX vertex shaders 1.1 not offered\n"); return; }
+    memset(decls, 0, sizeof(decls));
+    for (i = 0; i < Count && SUCCEEDED(hr); ++i)
+        hr = IDirect3DDevice9_CreateVertexDeclaration(device, i & 1 ? wide : plain, &decls[i]);
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_CreateVertexShader(device, vs, &shader);
+    if (FAILED(hr)) { fail_hr("many_declarations", "create", hr); goto done; }
+    if (begin("many_declarations")) {
+        IDirect3DDevice9_SetTexture(device, 0, NULL);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+        IDirect3DDevice9_SetVertexShader(device, shader);
+        for (k = 0; k < 3 && SUCCEEDED(hr); ++k) {
+            /* a quad 24 pixels wide and 32 high around x = 32, 64, 96 */
+            float x0 = (20.0f + 32 * k) / 64 - 1, x1 = (44.0f + 32 * k) / 64 - 1;
+            memset(v, 0, sizeof(v));
+            for (i = 0; i < 4; ++i) {
+                v[i].x = i & 1 ? x1 : x0;
+                v[i].y = i & 2 ? -0.25f : 0.25f;
+                v[i].z = 0.5f;
+                v[i].color = colors[k];
+            }
+            IDirect3DDevice9_SetVertexDeclaration(device, decls[which[k]]);
+            if (k == 1) { IDirect3DVertexDeclaration9_Release(decls[0]); decls[0] = NULL; }   /* the first of its layout goes */
+            hr = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, v, sizeof(v[0]));
+        }
+        IDirect3DDevice9_SetVertexShader(device, NULL);
+        IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+        if (FAILED(hr)) { fail_hr("many_declarations", "draw", hr); IDirect3DDevice9_EndScene(device); }
+        else check("many_declarations", s, 4);
+    }
+done:
+    if (shader) IDirect3DVertexShader9_Release(shader);
+    for (i = 0; i < Count; ++i) if (decls[i]) IDirect3DVertexDeclaration9_Release(decls[i]);
+}
+
+/* 105: the coordinates a vertex shader writes are final as well: mov oPos, v0; mov oT0, v1 and
+ * tex t0, while stage 0 asks for generated coordinates and a texture transform (state a program
+ * may leave behind; a vertex shader takes no notice). With software vertex processing the driver
+ * gets these vertices already transformed, as 3DMark03's CPU tests send theirs. */
+static void vs_texgen_case(int only, BOOL offered)
+{
+    static const D3DVERTEXELEMENT9 elements[] = {
+        { 0, 0, D3DDECLTYPE_FLOAT3, 0, D3DDECLUSAGE_POSITION, 0 },
+        { 0, 12, D3DDECLTYPE_FLOAT2, 0, D3DDECLUSAGE_TEXCOORD, 0 }, D3DDECL_END() };
+    static const DWORD vs[] = { 0xfffe0101,
+        0x0000001f, 0x80000000, 0x900f0000,     /* dcl_position v0 */
+        0x0000001f, 0x80000005, 0x900f0001,     /* dcl_texcoord v1 */
+        0x00000001, 0xc00f0000, 0x90e40000,     /* mov oPos, v0 */
+        0x00000001, 0xe00f0000, 0x90e40001,     /* mov oT0, v1 */
+        0x0000ffff };
+    static const DWORD ps[] = { PSV(1), OTex, DST(RT, 0), OMov, DST(RR, 0), SRC(RT, 0), PSEND };
+    static const SAMPLE s[] = { { 48, 48, 0xff0000 }, { 80, 48, 0x00ff00 }, { 48, 80, 0x0000ff }, { 80, 80, 0xffffff },
+                                { 8, 8, CLEAR_COLOR } };
+    struct { float x, y, z, u, v; } v[4];
+    IDirect3DVertexDeclaration9 *decl = NULL;
+    IDirect3DVertexShader9 *shader = NULL;
+    IDirect3DPixelShader9 *pixel = NULL;
+    IDirect3DTexture9 *t = NULL;
+    HRESULT hr;
+    int i;
+    if (only && only != 105) return;
+    if (!offered) { printf("D9PIX vertex shaders 1.1 not offered\n"); return; }
+    t = texture2x2(texels0);
+    hr = t ? IDirect3DDevice9_CreateVertexDeclaration(device, elements, &decl) : E_FAIL;
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_CreateVertexShader(device, vs, &shader);
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_CreatePixelShader(device, ps, &pixel);
+    if (FAILED(hr)) { fail_hr("vs_texgen_ignored", "create", hr); goto done; }
+    for (i = 0; i < 4; ++i) {
+        v[i].x = i & 1 ? 0.5f : -0.5f;
+        v[i].y = i & 2 ? -0.5f : 0.5f;
+        v[i].z = 0.5f;
+        v[i].u = i & 1 ? 1.0f : 0.0f;
+        v[i].v = i & 2 ? 1.0f : 0.0f;
+    }
+    if (begin("vs_texgen_ignored")) {
+        IDirect3DDevice9_SetTexture(device, 0, (IDirect3DBaseTexture9 *)t);
+        IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+        IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+        IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+        IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_TEXCOORDINDEX, D3DTSS_TCI_CAMERASPACEPOSITION);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_COUNT2);
+        IDirect3DDevice9_SetVertexDeclaration(device, decl);
+        IDirect3DDevice9_SetVertexShader(device, shader);
+        IDirect3DDevice9_SetPixelShader(device, pixel);
+        hr = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, v, sizeof(v[0]));
+        IDirect3DDevice9_SetPixelShader(device, NULL);
+        IDirect3DDevice9_SetVertexShader(device, NULL);
+        IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_TEXCOORDINDEX, 0);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+        IDirect3DDevice9_SetTexture(device, 0, NULL);
+        if (FAILED(hr)) { fail_hr("vs_texgen_ignored", "draw", hr); IDirect3DDevice9_EndScene(device); }
+        else check("vs_texgen_ignored", s, 5);
+    }
+done:
+    if (pixel) IDirect3DPixelShader9_Release(pixel);
+    if (shader) IDirect3DVertexShader9_Release(shader);
+    if (decl) IDirect3DVertexDeclaration9_Release(decl);
+    if (t) IDirect3DTexture9_Release(t);
+}
+
+/* 114 and 115: the lower levels of a mipmap are used. A 64x64 texture whose levels are red, green,
+ * blue, yellow and white below that, with point filtering between levels: a quad of 32x32 pixels
+ * shows level 1 (green), one of 16x16 level 2 (blue). 114 in the managed pool, which is how
+ * programs keep their textures (the runtime copies it into a video-memory texture that has one
+ * surface only and expects the driver to hold the levels below); 115 in the default pool. */
+static void mip_levels_case(int only)
+{
+    typedef struct { float x, y, z, rhw, u, v; } MV;
+    static const DWORD colors[7] = { 0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffff00, 0xffffffff, 0xffffffff, 0xffffffff };
+    static const SAMPLE s[] = { { 32, 32, 0x00ff00 }, { 88, 88, 0x0000ff }, { 8, 8, CLEAR_COLOR } };
+    static const float boxes[2][4] = { { 16, 16, 48, 48 }, { 80, 80, 96, 96 } };
+    int pass;
+    for (pass = 114; pass <= 115; ++pass) {
+        const char *name = pass == 114 ? "mip_levels_managed" : "mip_levels_default";
+        IDirect3DTexture9 *t = NULL;
+        MV v[8];
+        HRESULT hr;
+        DWORD level;
+        DWORD keep[4];
+        int q, i;
+        if (only && only != pass) continue;
+        hr = IDirect3DDevice9_CreateTexture(device, 64, 64, 0, pass == 114 ? 0 : D3DUSAGE_DYNAMIC, D3DFMT_A8R8G8B8,
+                                            pass == 114 ? D3DPOOL_MANAGED : D3DPOOL_DEFAULT, &t, NULL);
+        if (FAILED(hr)) { printf("D9PIX %s texture not made hr=%08lx\n", name, (unsigned long)hr); continue; }
+        for (level = 0; level < IDirect3DTexture9_GetLevelCount(t) && level < 7; ++level) {
+            D3DLOCKED_RECT r;
+            int side = 64 >> level, x, y;
+            if (FAILED(IDirect3DTexture9_LockRect(t, level, &r, NULL, 0))) continue;
+            for (y = 0; y < side; ++y) for (x = 0; x < side; ++x) ((DWORD *)((BYTE *)r.pBits + y * r.Pitch))[x] = colors[level];
+            IDirect3DTexture9_UnlockRect(t, level);
+        }
+        for (q = 0; q < 2; ++q)
+            for (i = 0; i < 4; ++i) {
+                MV *p = &v[q * 4 + i];
+                p->x = boxes[q][i & 1 ? 2 : 0] - 0.5f;
+                p->y = boxes[q][i & 2 ? 3 : 1] - 0.5f;
+                p->z = 0.5f; p->rhw = 1.0f;
+                p->u = i & 1 ? 1.0f : 0.0f;
+                p->v = i & 2 ? 1.0f : 0.0f;
+            }
+        IDirect3DDevice9_GetTextureStageState(device, 0, D3DTSS_COLOROP, &keep[0]);
+        IDirect3DDevice9_GetTextureStageState(device, 0, D3DTSS_COLORARG1, &keep[1]);
+        IDirect3DDevice9_GetTextureStageState(device, 0, D3DTSS_ALPHAOP, &keep[2]);
+        IDirect3DDevice9_GetTextureStageState(device, 0, D3DTSS_ALPHAARG1, &keep[3]);
+        if (begin(name)) {
+            IDirect3DDevice9_SetTexture(device, 0, (IDirect3DBaseTexture9 *)t);
+            IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+            IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+            IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MIPFILTER, D3DTEXF_POINT);
+            IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+            IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+            IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+            IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+            IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW | D3DFVF_TEX1);
+            hr = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, v, sizeof(v[0]));
+            if (SUCCEEDED(hr)) hr = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, v + 4, sizeof(v[0]));
+            IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+            IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLOROP, keep[0]);
+            IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLORARG1, keep[1]);
+            IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_ALPHAOP, keep[2]);
+            IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_ALPHAARG1, keep[3]);
+            IDirect3DDevice9_SetTexture(device, 0, NULL);
+            if (FAILED(hr)) { fail_hr(name, "draw", hr); IDirect3DDevice9_EndScene(device); }
+            else check(name, s, 3);
+        }
+        IDirect3DTexture9_Release(t);
+    }
+}
+
+/* 116: stages that read a texture while none is set, the way the reference rasterizer draws them:
+ * a stage is left out, with the ones after it, when its first colour argument is the texture;
+ * any other read of the missing texture gives opaque black. Red vertices with half alpha, a green
+ * texture factor, eight quads in two rows of four:
+ * 0  colour = factor, alpha = texture (Direct3D's default alpha of stage 0);
+ * 1  colour = SELECTARG2 of texture and factor: left out although the texture is not read;
+ * 2  colour = factor x texture;
+ * 3  as 0, blended by the alpha that comes out;
+ * 4  as 1 with the complement of the texture as first argument;
+ * 5  colour = the complement of the texture;
+ * 6  stage 0 gives the factor, stage 1 = texture x current: stage 1 left out;
+ * 7  stage 0 gives the factor, stage 1 = current x texture. */
+static void stage_without_texture_case(int only)
+{
+    typedef struct { float x, y, z, rhw; DWORD diffuse; } DV;
+    static const SAMPLE s[] = { { 16, 32, 0x00ff00 }, { 48, 32, 0xff0000 }, { 80, 32, 0x000000 }, { 112, 32, 0x00ff00 },
+                                { 16, 96, 0x00ff00 }, { 48, 96, 0xffffff }, { 80, 96, 0x00ff00 }, { 112, 96, 0x000000 } };
+    static const DWORD colorOp[8] = { D3DTOP_SELECTARG1, D3DTOP_SELECTARG2, D3DTOP_MODULATE, D3DTOP_SELECTARG1,
+                                      D3DTOP_SELECTARG2, D3DTOP_SELECTARG1, D3DTOP_SELECTARG1, D3DTOP_SELECTARG1 };
+    static const DWORD colorArg1[8] = { D3DTA_TFACTOR, D3DTA_TEXTURE, D3DTA_TFACTOR, D3DTA_TFACTOR,
+                                        D3DTA_TEXTURE | D3DTA_COMPLEMENT, D3DTA_TEXTURE | D3DTA_COMPLEMENT,
+                                        D3DTA_TFACTOR, D3DTA_TFACTOR };
+    static const DWORD colorArg2[8] = { D3DTA_TEXTURE, D3DTA_TFACTOR, D3DTA_TEXTURE, D3DTA_TEXTURE,
+                                        D3DTA_TFACTOR, D3DTA_TFACTOR, D3DTA_CURRENT, D3DTA_CURRENT };
+    static const DWORD stateIds[6] = { D3DTSS_COLOROP, D3DTSS_COLORARG1, D3DTSS_COLORARG2,
+                                       D3DTSS_ALPHAOP, D3DTSS_ALPHAARG1, D3DTSS_ALPHAARG2 };
+    DWORD keep[2][6];
+    int k, i;
+    if (only && only != 116) return;
+    for (k = 0; k < 2; ++k)
+        for (i = 0; i < 6; ++i) IDirect3DDevice9_GetTextureStageState(device, k, stateIds[i], &keep[k][i]);
+    if (begin("stage_without_texture")) {
+        IDirect3DDevice9_SetTexture(device, 0, NULL);
+        IDirect3DDevice9_SetTexture(device, 1, NULL);
+        IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+        IDirect3DDevice9_SetRenderState(device, D3DRS_TEXTUREFACTOR, 0xff00ff00);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+        for (k = 0; k < 8; ++k) {
+            float x0 = (k & 3) * 32.0f, y0 = (k >> 2) * 64.0f, x1 = x0 + 32, y1 = y0 + 64;
+            DV v[4] = { { x0, y0, 0.5f, 1, 0x80ff0000 }, { x1, y0, 0.5f, 1, 0x80ff0000 },
+                        { x0, y1, 0.5f, 1, 0x80ff0000 }, { x1, y1, 0.5f, 1, 0x80ff0000 } };
+            IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLOROP, colorOp[k]);
+            IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLORARG1, colorArg1[k]);
+            IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLORARG2, colorArg2[k]);
+            IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_ALPHAARG1, k == 0 || k == 3 ? D3DTA_TEXTURE : D3DTA_DIFFUSE);
+            IDirect3DDevice9_SetRenderState(device, D3DRS_ALPHABLENDENABLE, k == 3);
+            IDirect3DDevice9_SetRenderState(device, D3DRS_SRCBLEND, k == 3 ? D3DBLEND_SRCALPHA : D3DBLEND_ONE);
+            IDirect3DDevice9_SetRenderState(device, D3DRS_DESTBLEND, k == 3 ? D3DBLEND_INVSRCALPHA : D3DBLEND_ZERO);
+            IDirect3DDevice9_SetTextureStageState(device, 1, D3DTSS_COLOROP, k >= 6 ? D3DTOP_MODULATE : D3DTOP_DISABLE);
+            IDirect3DDevice9_SetTextureStageState(device, 1, D3DTSS_COLORARG1, k == 6 ? D3DTA_TEXTURE : D3DTA_CURRENT);
+            IDirect3DDevice9_SetTextureStageState(device, 1, D3DTSS_COLORARG2, k == 6 ? D3DTA_CURRENT : D3DTA_TEXTURE);
+            IDirect3DDevice9_SetTextureStageState(device, 1, D3DTSS_ALPHAOP, k >= 6 ? D3DTOP_SELECTARG1 : D3DTOP_DISABLE);
+            IDirect3DDevice9_SetTextureStageState(device, 1, D3DTSS_ALPHAARG1, D3DTA_CURRENT);
+            IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, v, sizeof(v[0]));
+        }
+        check("stage_without_texture", s, 8);
+    }
+    for (k = 0; k < 2; ++k)
+        for (i = 0; i < 6; ++i) IDirect3DDevice9_SetTextureStageState(device, k, stateIds[i], keep[k][i]);
+}
+
+/* 117 and 118 paint 8x8 textures and draw them on quads of 32x32 pixels, point filtered: the left
+ * half of a quad shows the texture's columns 0 to 3 and the right half its columns 4 to 7. */
+static BOOL paint8(IDirect3DTexture9 *t, int x0, int x1, DWORD color, DWORD flags)
+{
+    D3DLOCKED_RECT r;
+    RECT rc;
+    int x, y;
+    rc.left = x0; rc.top = 0; rc.right = x1; rc.bottom = 8;
+    if (FAILED(IDirect3DTexture9_LockRect(t, 0, &r, &rc, flags))) return FALSE;
+    for (y = 0; y < 8; ++y) for (x = 0; x < x1 - x0; ++x) ((DWORD *)((BYTE *)r.pBits + y * r.Pitch))[x] = color;
+    IDirect3DTexture9_UnlockRect(t, 0);
+    return TRUE;
+}
+
+static HRESULT quad8(IDirect3DTexture9 *t, int n)
+{
+    struct { float x, y, z, rhw, u, v; } v[4];
+    int i;
+    for (i = 0; i < 4; ++i) {
+        v[i].x = n * 32.0f + (i & 1 ? 32.0f : 0.0f) - 0.5f;
+        v[i].y = (i & 2 ? 32.0f : 0.0f) - 0.5f;
+        v[i].z = 0.5f; v[i].rhw = 1.0f;
+        v[i].u = i & 1 ? 1.0f : 0.0f;
+        v[i].v = i & 2 ? 1.0f : 0.0f;
+    }
+    IDirect3DDevice9_SetTexture(device, 0, (IDirect3DBaseTexture9 *)t);
+    return IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, v, sizeof(v[0]));
+}
+
+static void quad8_states(DWORD *keep, BOOL set)
+{
+    static const DWORD ids[4] = { D3DTSS_COLOROP, D3DTSS_COLORARG1, D3DTSS_ALPHAOP, D3DTSS_ALPHAARG1 };
+    static const DWORD values[4] = { D3DTOP_SELECTARG1, D3DTA_TEXTURE, D3DTOP_SELECTARG1, D3DTA_TEXTURE };
+    int i;
+    for (i = 0; i < 4; ++i) {
+        if (set) IDirect3DDevice9_GetTextureStageState(device, 0, ids[i], &keep[i]);
+        IDirect3DDevice9_SetTextureStageState(device, 0, ids[i], set ? values[i] : keep[i]);
+    }
+    if (set) {
+        IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+        IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+        IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+        IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW | D3DFVF_TEX1);
+    } else IDirect3DDevice9_SetTexture(device, 0, NULL);
+}
+
+/* 117: UpdateTexture copies what the system-memory texture holds at that moment. One texture in
+ * system memory fills two of the default pool, red into the first and green into the second, and
+ * is then painted blue without another update: the first must still draw red and the second
+ * green. Then its left half is painted white and the first texture updated again, which takes
+ * the whole area painted since the last update: a third quad shows white and blue, and the first
+ * quad, drawn before, stays red. A driver that keeps a note of where a texture's picture came
+ * from instead of the picture draws the later colours. */
+static void update_texture_case(int only)
+{
+    static const SAMPLE s[] = { { 8, 16, 0xff0000 }, { 24, 16, 0xff0000 }, { 40, 16, 0x00ff00 }, { 56, 16, 0x00ff00 },
+                                { 72, 16, 0xffffff }, { 88, 16, 0x0000ff }, { 110, 16, CLEAR_COLOR } };
+    IDirect3DTexture9 *scratch = NULL, *a = NULL, *b = NULL;
+    DWORD keep[4];
+    HRESULT hr;
+    if (only && only != 117) return;
+    if (FAILED(hr = IDirect3DDevice9_CreateTexture(device, 8, 8, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &scratch, NULL)) ||
+        FAILED(hr = IDirect3DDevice9_CreateTexture(device, 8, 8, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &a, NULL)) ||
+        FAILED(hr = IDirect3DDevice9_CreateTexture(device, 8, 8, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &b, NULL))) {
+        fail_hr("update_texture", "texture", hr);
+        goto done;
+    }
+    if (!paint8(scratch, 0, 8, 0xffff0000, 0) ||
+        FAILED(hr = IDirect3DDevice9_UpdateTexture(device, (IDirect3DBaseTexture9 *)scratch, (IDirect3DBaseTexture9 *)a)) ||
+        !paint8(scratch, 0, 8, 0xff00ff00, 0) ||
+        FAILED(hr = IDirect3DDevice9_UpdateTexture(device, (IDirect3DBaseTexture9 *)scratch, (IDirect3DBaseTexture9 *)b)) ||
+        !paint8(scratch, 0, 8, 0xff0000ff, 0)) {
+        fail_hr("update_texture", "update", hr);
+        goto done;
+    }
+    if (begin("update_texture")) {
+        quad8_states(keep, TRUE);
+        hr = quad8(a, 0);
+        if (SUCCEEDED(hr)) hr = quad8(b, 1);
+        if (SUCCEEDED(hr) && !paint8(scratch, 0, 4, 0xffffffff, 0)) hr = E_FAIL;
+        if (SUCCEEDED(hr)) hr = IDirect3DDevice9_UpdateTexture(device, (IDirect3DBaseTexture9 *)scratch, (IDirect3DBaseTexture9 *)a);
+        if (SUCCEEDED(hr)) hr = quad8(a, 2);
+        quad8_states(keep, FALSE);
+        if (FAILED(hr)) { fail_hr("update_texture", "draw", hr); IDirect3DDevice9_EndScene(device); }
+        else check("update_texture", s, 7);
+    }
+done:
+    if (b) IDirect3DTexture9_Release(b);
+    if (a) IDirect3DTexture9_Release(a);
+    if (scratch) IDirect3DTexture9_Release(scratch);
+}
+
+/* 118: a managed texture painted again between draws. Red, drawn; its right half painted green,
+ * drawn: red and green; all of it painted blue, drawn: blue. Each quad keeps the colours the
+ * texture had when it was drawn. (A repaint under D3DLOCK_NO_DIRTY_UPDATE is left out: a card
+ * goes on drawing the old picture, the reference rasterizer the new one.) */
+static void managed_update_case(int only)
+{
+    static const SAMPLE s[] = { { 8, 16, 0xff0000 }, { 24, 16, 0xff0000 }, { 40, 16, 0xff0000 }, { 56, 16, 0x00ff00 },
+                                { 72, 16, 0x0000ff }, { 88, 16, 0x0000ff }, { 110, 16, CLEAR_COLOR } };
+    IDirect3DTexture9 *m = NULL;
+    DWORD keep[4];
+    HRESULT hr;
+    if (only && only != 118) return;
+    if (FAILED(hr = IDirect3DDevice9_CreateTexture(device, 8, 8, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &m, NULL))) {
+        fail_hr("managed_update", "texture", hr);
+        return;
+    }
+    if (paint8(m, 0, 8, 0xffff0000, 0) && begin("managed_update")) {
+        quad8_states(keep, TRUE);
+        hr = quad8(m, 0);
+        if (SUCCEEDED(hr) && !paint8(m, 4, 8, 0xff00ff00, 0)) hr = E_FAIL;
+        if (SUCCEEDED(hr)) hr = quad8(m, 1);
+        if (SUCCEEDED(hr) && !paint8(m, 0, 8, 0xff0000ff, 0)) hr = E_FAIL;
+        if (SUCCEEDED(hr)) hr = quad8(m, 2);
+        quad8_states(keep, FALSE);
+        if (FAILED(hr)) { fail_hr("managed_update", "draw", hr); IDirect3DDevice9_EndScene(device); }
+        else check("managed_update", s, 7);
+    }
+    IDirect3DTexture9_Release(m);
+}
+
+/* 119: as 118 with a DXT1 texture, whose pictures travel as blocks of 4x4: two columns of two
+ * blocks, each block one colour. Red, drawn; the right column painted green, drawn; all painted
+ * blue, drawn. */
+static BOOL paint8_dxt1(IDirect3DTexture9 *t, int column0, int column1, WORD color)
+{
+    D3DLOCKED_RECT r;
+    RECT rc;
+    int x, y;
+    rc.left = column0 * 4; rc.top = 0; rc.right = column1 * 4; rc.bottom = 8;
+    if (FAILED(IDirect3DTexture9_LockRect(t, 0, &r, &rc, 0))) return FALSE;
+    for (y = 0; y < 2; ++y)
+        for (x = 0; x < column1 - column0; ++x) {
+            WORD *block = (WORD *)((BYTE *)r.pBits + y * r.Pitch + x * 8);
+            block[0] = block[1] = color;        /* both of the block's colours, and every texel the first */
+            block[2] = block[3] = 0;
+        }
+    IDirect3DTexture9_UnlockRect(t, 0);
+    return TRUE;
+}
+
+static void managed_update_dxt_case(int only)
+{
+    static const SAMPLE s[] = { { 8, 16, 0xff0000 }, { 24, 16, 0xff0000 }, { 40, 16, 0xff0000 }, { 56, 16, 0x00ff00 },
+                                { 72, 16, 0x0000ff }, { 88, 16, 0x0000ff }, { 110, 16, CLEAR_COLOR } };
+    IDirect3DTexture9 *m = NULL;
+    DWORD keep[4];
+    HRESULT hr;
+    if (only && only != 119) return;
+    if (FAILED(hr = IDirect3DDevice9_CreateTexture(device, 8, 8, 1, 0, D3DFMT_DXT1, D3DPOOL_MANAGED, &m, NULL))) {
+        printf("D9PIX managed_update_dxt texture not made hr=%08lx\n", (unsigned long)hr);
+        return;
+    }
+    if (paint8_dxt1(m, 0, 2, 0xf800) && begin("managed_update_dxt")) {
+        quad8_states(keep, TRUE);
+        hr = quad8(m, 0);
+        if (SUCCEEDED(hr) && !paint8_dxt1(m, 1, 2, 0x07e0)) hr = E_FAIL;
+        if (SUCCEEDED(hr)) hr = quad8(m, 1);
+        if (SUCCEEDED(hr) && !paint8_dxt1(m, 0, 2, 0x001f)) hr = E_FAIL;
+        if (SUCCEEDED(hr)) hr = quad8(m, 2);
+        quad8_states(keep, FALSE);
+        if (FAILED(hr)) { fail_hr("managed_update_dxt", "draw", hr); IDirect3DDevice9_EndScene(device); }
+        else check("managed_update_dxt", s, 7);
+    }
+    IDirect3DTexture9_Release(m);
+}
+
+/* 83: a ps_2_0 shader that reads samplers 9 and 15 (shader model 2 has sixteen; 3DMark05's third
+ * game test draws its water with a ninth one): texld r0, t0, s9; texld r1, t0, s15;
+ * add r0, r0, r1. A green texture on sampler 9 and a blue one on sampler 15 give cyan. */
+static void ps2_sixteen_samplers_case(int only, BOOL version2)
+{
+    typedef struct { float x, y, z, rhw; DWORD diffuse; float u, v; } TV;
+    static const DWORD ps[] = { 0xffff0200, P2DCL_T(0, 3), P2DCL_S(9), P2DCL_S(15),
+        P2I(OTex, 3), P2D(RR, 0, 15), P2SRC(RT, 0), P2SRC(10, 9),
+        P2I(OTex, 3), P2D(RR, 1, 15), P2SRC(RT, 0), P2SRC(10, 15),
+        P2I(OAdd, 3), P2D(RR, 0, 15), P2SRC(RR, 0), P2SRC(RR, 1),
+        P2I(OMov, 2), P2D(8, 0, 15), P2SRC(RR, 0), PSEND };
+    static const DWORD green[4] = { 0xff00ff00, 0xff00ff00, 0xff00ff00, 0xff00ff00 };
+    static const DWORD blue[4] = { 0xff0000ff, 0xff0000ff, 0xff0000ff, 0xff0000ff };
+    static const SAMPLE s[] = { { 16, 16, 0x00ffff }, { 96, 32, 0x00ffff }, { 32, 96, 0x00ffff }, { 112, 112, 0x00ffff } };
+    TV v[4] = { { 0, 0, 0.5f, 1, 0xffffffff, 0, 0 }, { Side, 0, 0.5f, 1, 0xffffffff, 1, 0 },
+                { 0, Side, 0.5f, 1, 0xffffffff, 0, 1 }, { Side, Side, 0.5f, 1, 0xffffffff, 1, 1 } };
+    IDirect3DTexture9 *g, *b;
+    IDirect3DPixelShader9 *handle = NULL;
+    HRESULT hr;
+    int k;
+    if (!version2 || (only && only != 83)) return;
+    g = texture2x2(green);
+    b = texture2x2(blue);
+    if (!g || !b) { fail_hr("ps2_sixteen_samplers", "texture", E_FAIL); if (g) IDirect3DTexture9_Release(g); if (b) IDirect3DTexture9_Release(b); return; }
+    IDirect3DDevice9_SetTexture(device, 9, (IDirect3DBaseTexture9 *)g);
+    IDirect3DDevice9_SetTexture(device, 15, (IDirect3DBaseTexture9 *)b);
+    for (k = 9; k < 16; k += 6) {
+        IDirect3DDevice9_SetSamplerState(device, k, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+        IDirect3DDevice9_SetSamplerState(device, k, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+        IDirect3DDevice9_SetSamplerState(device, k, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+        IDirect3DDevice9_SetSamplerState(device, k, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+        IDirect3DDevice9_SetSamplerState(device, k, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+    }
+    hr = IDirect3DDevice9_CreatePixelShader(device, ps, &handle);
+    if (FAILED(hr)) fail_hr("ps2_sixteen_samplers", "create", hr);
+    else {
+        if (begin("ps2_sixteen_samplers")) {
+            IDirect3DDevice9_SetPixelShader(device, handle);
+            IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+            hr = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, v, sizeof(v[0]));
+            IDirect3DDevice9_SetPixelShader(device, NULL);
+            if (FAILED(hr)) { fail_hr("ps2_sixteen_samplers", "draw", hr); IDirect3DDevice9_EndScene(device); }
+            else check("ps2_sixteen_samplers", s, 4);
+        }
+        IDirect3DPixelShader9_Release(handle);
+    }
+    IDirect3DDevice9_SetTexture(device, 9, NULL);
+    IDirect3DDevice9_SetTexture(device, 15, NULL);
+    IDirect3DTexture9_Release(g);
+    IDirect3DTexture9_Release(b);
+}
+
 /* ---- the scissor test ----
  * 60: a red quad over the whole back buffer with the scissor rectangle 32,32 to 96,96: red
  * inside it, the clear colour outside. */
@@ -2222,6 +3896,7 @@ static void rt_cases(int only)
     static const DWORD ps1[] = { PSV(1), OTex, DST(RT, 0), OMov, DST(RR, 0), SRC(RT, 0), PSEND };
     IDirect3DTexture9 *texture = NULL;
     IDirect3DSurface9 *surface = NULL, *back = NULL;
+    D3DCAPS9 dc;                        /* declared here: Visual C++ 6 (the Windows 9x toolchain) is C89 */
     TLVERTEX half[6];
     TV v[4] = { { 0, 0, 0.5f, 1, 0xffffffff, 0, 0 }, { Side, 0, 0.5f, 1, 0xffffffff, 1, 0 },
                 { 0, Side, 0.5f, 1, 0xffffffff, 0, 1 }, { Side, Side, 0.5f, 1, 0xffffffff, 1, 1 } };
@@ -2314,7 +3989,6 @@ static void rt_cases(int only)
     }
     /* 59: StretchRect of the whole back buffer (red left, green right) into the 64x64 texture with
      * linear filtering, then the texture drawn over the back buffer. */
-    D3DCAPS9 dc;
     if (FAILED(IDirect3DDevice9_GetDeviceCaps(device, &dc)) || (~dc.StretchRectFilterCaps & (D3DPTFILTERCAPS_MINFLINEAR | D3DPTFILTERCAPS_MAGFLINEAR)))
         printf("D9PIX linear StretchRect not offered\n");
     else if (!only || only == 59) {
@@ -2361,7 +4035,7 @@ int main(int argc, char **argv)
     D3DCAPS9 caps;
     HWND window;
     DWORD flags;
-    BOOL software = FALSE;
+    BOOL software = FALSE, reference = FALSE, noref = FALSE;
     int only = 0, a;
     HRESULT hr;
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -2369,6 +4043,11 @@ int main(int argc, char **argv)
      * cases (pixel shaders below 30, vertex shaders from 30). */
     for (a = 1; a < argc; ++a) {
         if (!lstrcmpiA(argv[a], "sw")) software = TRUE;
+        /* "ref": draw on the reference rasterizer and keep the pictures; "-noref" and "-noskips":
+         * leave the automatic checks out (drvcheck.h). */
+        else if (!lstrcmpiA(argv[a], "ref")) reference = TRUE;
+        else if (!lstrcmpiA(argv[a], "-noref")) noref = TRUE;
+        else if (!lstrcmpiA(argv[a], "-noskips")) skipsOff = 1;
         else if (!strncmp(argv[a], "ps=", 3)) only = atoi(argv[a] + 3);
     }
     create = lib ? (IDirect3D9 *(WINAPI *)(UINT))GetProcAddress(lib, "Direct3DCreate9") : NULL;
@@ -2424,10 +4103,39 @@ int main(int argc, char **argv)
     pp.Flags = D3DPRESENTFLAG_LOCKABLE_BACKBUFFER;
     flags = !software && (caps.DevCaps & D3DDEVCAPS_HWTRANSFORMANDLIGHT) ?
             D3DCREATE_HARDWARE_VERTEXPROCESSING : D3DCREATE_SOFTWARE_VERTEXPROCESSING;
-    hr = IDirect3D9_CreateDevice(d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window, flags, &pp, &device);
+    hr = IDirect3D9_CreateDevice(d3d, D3DADAPTER_DEFAULT, reference ? D3DDEVTYPE_REF : D3DDEVTYPE_HAL, window, flags, &pp, &device);
+    if (reference && FAILED(hr)) {
+        /* Without d3dref9.dll, or on a runtime without it: no reference pictures, and no failure. */
+        printf("D9PIX reference not available hr=%08lx\nD9PIX end result=NOREFERENCE\n", (unsigned long)hr);
+        return 0;
+    }
     printf("D9PIX device hr=%08lx vertex_processing=%s format=%lu\n", (unsigned long)hr,
            flags == D3DCREATE_HARDWARE_VERTEXPROCESSING ? "hardware" : "software", (unsigned long)mode.Format);
     if (FAILED(hr)) { printf("D9PIX end result=UNAVAILABLE\n"); return 2; }
+    if (reference) {
+        /* A runtime without the reference rasterizer still makes the device, and it draws nothing:
+         * clear to a colour of our own and read it back before trusting its pictures. */
+        IDirect3DSurface9 *probe = NULL;
+        D3DLOCKED_RECT lr;
+        DWORD seen = 0;
+        IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, 0xff123456UL, 1.0f, 0);
+        if (SUCCEEDED(IDirect3DDevice9_GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &probe))) {
+            if (SUCCEEDED(IDirect3DSurface9_LockRect(probe, &lr, NULL, D3DLOCK_READONLY))) {
+                seen = *(const DWORD *)lr.pBits & 0xffffff;
+                IDirect3DSurface9_UnlockRect(probe);
+            }
+            IDirect3DSurface9_Release(probe);
+        }
+        if (seen != 0x123456) {
+            printf("D9PIX reference not available: its device draws nothing (%06lx)\nD9PIX end result=NOREFERENCE\n", (unsigned long)seen);
+            return 0;
+        }
+        printf("D9PIX reference rasterizer: pictures kept in refpix9\n");
+    }
+    refFolder = "refpix9";
+    refMode = reference ? RefWrite : noref ? RefOff : RefCompare;
+    if (reference) skipsOff = 1;
+    skips_start();
     IDirect3DDevice9_SetRenderState(device, D3DRS_CULLMODE, D3DCULL_NONE);
     IDirect3DDevice9_SetRenderState(device, D3DRS_ZENABLE, D3DZB_FALSE);
     IDirect3DDevice9_SetRenderState(device, D3DRS_LIGHTING, FALSE);
@@ -2450,14 +4158,34 @@ int main(int argc, char **argv)
         cube_cases(only, caps.PixelShaderVersion >= D3DPS_VERSION(2, 0));
     if (caps.PixelShaderVersion >= D3DPS_VERSION(1, 1) && (!only || only >= 43)) rt_cases(only);
     rt2048_case(only);
+    rt_small_depth_case(only);
+    ps2_sixteen_samplers_case(only, caps.PixelShaderVersion >= D3DPS_VERSION(2, 0));
+    ps2_water_case(only, caps.PixelShaderVersion >= D3DPS_VERSION(2, 0) && (caps.TextureCaps & D3DPTEXTURECAPS_CUBEMAP));
     scissor_case(only, (caps.RasterCaps & D3DPRASTERCAPS_SCISSORTEST) != 0);
     luminance_case(only);
+    mip_levels_case(only);
+    stage_without_texture_case(only);
+    update_texture_case(only);
+    managed_update_case(only);
+    managed_update_dxt_case(only);
     lines_points_case(only);
     index32_case(only, caps.MaxVertexIndex > 0xffff);
+    if (caps.PixelShaderVersion >= D3DPS_VERSION(2, 0)) sparse_tl_strip(only);
     printf("D9PIX max_point_size=%d\n", (int)caps.MaxPointSize);
     point_case(only);
     program_point_case(only, caps.VertexShaderVersion >= D3DVS_VERSION(1, 1));
+    many_declarations_case(only, caps.VertexShaderVersion >= D3DVS_VERSION(1, 1));
+    vs_texgen_case(only, caps.VertexShaderVersion >= D3DVS_VERSION(1, 1) && caps.PixelShaderVersion >= D3DPS_VERSION(1, 1));
+    static_indexed_case(only);
+    scaled_point_case(only, caps.MaxPointSize >= 16.0f);
+    vertex_point_case(only, caps.MaxPointSize >= 16.0f && flags == D3DCREATE_HARDWARE_VERTEXPROCESSING);
+    point_variant_cases(only, caps.MaxPointSize >= 16.0f, caps.MaxUserClipPlanes >= 1);
+    far_light_case(only);
+    ff_streams_case(only, flags == D3DCREATE_HARDWARE_VERTEXPROCESSING);
+    depth_bias_case(only, (caps.RasterCaps & D3DPRASTERCAPS_DEPTHBIAS) != 0);
+    blend_op_case(only, (caps.PrimitiveMiscCaps & D3DPMISCCAPS_BLENDOP) != 0);
     l16_case(only);
+    up_buffer_end_case(only);
     if (caps.PixelShaderVersion >= D3DPS_VERSION(1, 1)) bump_case(only);
     colorwrite_case(only);
     eviction_case(only);
@@ -2470,13 +4198,25 @@ int main(int argc, char **argv)
         volume_cases(only, caps.PixelShaderVersion >= D3DPS_VERSION(2, 0));
     if (caps.PixelShaderVersion < D3DPS_VERSION(2, 0)) printf("D9PIX vertex shader cases need pixel shader 2.0\n");
     else if (flags == D3DCREATE_SOFTWARE_VERTEXPROCESSING || caps.VertexShaderVersion >= D3DVS_VERSION(2, 0)) {
+        BOOL offsets = (caps.DevCaps2 & D3DDEVCAPS2_STREAMOFFSET) != 0;
         if (!only || only >= 30) vertex_shaders(only);
-        if (!only || only >= 61) vs_flow_cases(only, (caps.DevCaps2 & D3DDEVCAPS2_STREAMOFFSET) != 0);
+        if (!only || only >= 61) vs_flow_cases(only, offsets);
+        if (!only || only >= 84) buffer_cases(only, offsets);
+        if (!only) {
+            /* The vertex shader cases once more, drawn from vertex buffers ("_vb"). */
+            vsFromBuffer = TRUE;
+            vsLead = offsets ? 8 : 0;
+            vertex_shaders(0);
+            vs_flow_cases(0, offsets);
+            if (caps.MaxUserClipPlanes >= 1) clip_cases(65, TRUE, TRUE);
+            vsFromBuffer = FALSE;
+        }
     } else printf("D9PIX vertex shaders not offered\n");
     clip_cases(only, caps.MaxUserClipPlanes >= 1, caps.PixelShaderVersion >= D3DPS_VERSION(2, 0) && (flags == D3DCREATE_SOFTWARE_VERTEXPROCESSING || caps.VertexShaderVersion >= D3DVS_VERSION(2, 0)));
     IDirect3DDevice9_Release(device);
     IDirect3D9_Release(d3d);
     DestroyWindow(window);
-    printf("D9PIX end pass=%d fail=%d result=%s\n", passes, failures, failures ? "FAIL" : "PASS");
+    printf("D9PIX end pass=%d fail=%d%s%s result=%s\n", passes, failures, skips_summary(), ref_summary(),
+           reference ? "REFERENCE" : failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }

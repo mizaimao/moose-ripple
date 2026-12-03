@@ -1,6 +1,7 @@
 /* Windows 2000 XDDM framebuffer display driver for the Ripple miniport. */
 #include "display_private.h"
 #include "rb2kd3d7.h"
+#include "rbskips.h"
 #include "rb2krvd.h"
 
 /* Ask the paired miniport for its current mode table on each enumeration. */
@@ -161,6 +162,9 @@ VOID DrvCompletePDEV(DHPDEV pdev, HDEV device)
 VOID DrvDisablePDEV(DHPDEV pdev)
 {
     DISPLAY *display = (DISPLAY *)pdev;
+#if RB2K_DEVCHECKS
+    rb_d7_skips_keep(display);   /* what it skipped stays counted through mode changes */
+#endif
     if (display->cursorLock) {
         rb_display_cursor_release(display);
         EngDeleteSemaphore(display->cursorLock);
@@ -299,9 +303,14 @@ ULONG DrvEscape(SURFOBJ *surface, ULONG code, ULONG inSize, PVOID in,
                    *(ULONG *)in == RB2K_RVD_STATS_ESCAPE || *(ULONG *)in == RB2K_GL_PRESENT_ESCAPE ||
                    *(ULONG *)in == RB2K_GL_STATS_ESCAPE || *(ULONG *)in == RB2K_GL_TIMING_ESCAPE ||
                    *(ULONG *)in == RB2K_GL_PROFILE_ESCAPE || *(ULONG *)in == RB2K_GL_RECT_PRESENT_ESCAPE ||
-                   *(ULONG *)in == RB2K_GL_INLINE_PRESENT_ESCAPE || *(ULONG *)in == RB2K_D3D7_STATS_ESCAPE ||
+                   *(ULONG *)in == RB2K_GL_INLINE_PRESENT_ESCAPE || *(ULONG *)in == RB2K_GL_MEMORY_PRESENT_ESCAPE ||
+                   *(ULONG *)in == RB2K_D3D7_STATS_ESCAPE ||
                    *(ULONG *)in == RB2K_D3D7_PROFILE_ESCAPE || *(ULONG *)in == RB2K_D3D7_FLIGHT_ESCAPE ||
-                   *(ULONG *)in == RB2K_D3D7_DRAW_ESCAPE);
+                   *(ULONG *)in == RB2K_D3D7_DRAW_ESCAPE
+#if RB2K_DEVCHECKS
+                   || *(ULONG *)in == RB2K_D3D7_SKIPS_ESCAPE
+#endif
+                   );
     /* opengl32.dll passes a small input buffer of its own with this one. */
     if (code == OPENGL_GETINFO) return opengl_info(outSize, out);
     /* Mesa's winsys on Windows 2000 (display_rvd.c). */
@@ -344,11 +353,15 @@ ULONG DrvEscape(SURFOBJ *surface, ULONG code, ULONG inSize, PVOID in,
                !EngDeviceIoControl(display->miniport, IOCTL_RB2K_D3D7_FLIGHT,
                                    NULL, 0, out, outSize, &returned) && returned == outSize;
     if (code == RB2K_D3D7_PROFILE_ESCAPE)
-        return outSize == sizeof(RB2K_D7_PROFILE) &&
+        return (outSize == sizeof(RB2K_D7_PROFILE) || outSize == sizeof(RB2K_PS_CONSTANT_STATS) ||
+                outSize == sizeof(RB2K_QUEUE_WAIT_STATS)) &&
                !EngDeviceIoControl(display->miniport, IOCTL_RB2K_D3D7_PROFILE,
                                    NULL, 0, out, outSize, &returned) && returned == outSize;
     if (code == RB2K_D3D7_STATS_ESCAPE) return rb_d7_stats(display, outSize, out);
     if (code == RB2K_D3D7_DRAW_ESCAPE) return rb_d7_drawstats(display, outSize, out);
+#if RB2K_DEVCHECKS
+    if (code == RB2K_D3D7_SKIPS_ESCAPE) return rb_d7_skips(display, outSize, out);
+#endif
     if (code == RB2K_DD_SCANOUT_ESCAPE)
         return outSize == sizeof(RB2K_DD_FLIP_INFO) &&
                !EngDeviceIoControl(display->miniport, IOCTL_RB2K_DD_FLIP_INFO,

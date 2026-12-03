@@ -128,11 +128,14 @@ def build_programs(work):
         ("tstage.exe", ["tools/tstage"], ["-lddraw", "-ldxguid", "-luser32"]),
         ("tmip.exe", ["tools/tmip"], ["-lddraw", "-ldxguid", "-luser32"]),
         ("d7draw.exe", ["tools/d7draw"], ["-lgdi32"]),
+        ("rbskips.exe", ["tools/rbskips"], ["-lgdi32", "-luser32"]),
         ("zstore.exe", ["tools/zstore"], ["-lddraw", "-ldxguid", "-lgdi32", "-luser32"]),
         ("glpresent.exe", ["tools/glpresent"], ["-lopengl32", "-lgdi32", "-luser32"]),
         ("cursorqa.exe", ["tools/cursorqa"], ["-lgdi32", "-luser32"]),
         ("rundiag.exe", ["tools/rundiag"], ["-luser32"]),
         ("guiclick.exe", ["tools/guiclick"], ["-luser32"]),
+        ("pstacks.exe", ["tools/pstacks"], ["-luser32"]),
+        ("scap.exe", ["tools/scap"], ["-lgdi32", "-luser32"]),
         ("d9asm.exe", ["tools/d9asm"], []),
     ]
     # Only Microsoft's headers declare the Direct3D 8 interfaces here.
@@ -140,10 +143,11 @@ def build_programs(work):
     d3d.mkdir()
     for name in ("d3d8.h", "d3d8types.h", "d3d8caps.h", "d3d9.h", "d3d9types.h", "d3d9caps.h"):
         (d3d / name).write_bytes((wdk / "inc/api" / name).read_bytes())
-    targets.append(("d8pixels.exe", ["tools/d8pixels"], ["-I", d3d, "-luser32"]))
-    targets.append(("d9pixels.exe", ["tools/d9pixels"], ["-I", d3d, "-luser32"]))
+    targets.append(("d8pixels.exe", ["tools/d8pixels"], ["-I", d3d, "-luser32", "-lgdi32"]))
+    targets.append(("d9pixels.exe", ["tools/d9pixels"], ["-I", d3d, "-luser32", "-lgdi32"]))
     targets.append(("d9texload.exe", ["tools/d9texload"], ["-I", d3d, "-luser32"]))
     targets.append(("d9stencil.exe", ["tools/d9stencil"], ["-I", d3d, "-luser32"]))
+    targets.append(("d9plain.exe", ["tools/d9plain"], ["-I", d3d, "-luser32"]))
     targets.append(("d9full.exe", ["tools/d9full"], ["-I", d3d, "-luser32"]))
     # Logging stand-ins for d3d9.dll and d3d8.dll; the exports they do not handle go to d3d9real.dll
     # and d3d8real.dll.
@@ -177,8 +181,11 @@ def main():
                      "rb2kmp gpu_transport gpu_pixel gpu_triangle gpu_present gpu_surface gpu_rvd gpu_memory gpu_view gpu_cursor gpu_primary",
                      [ddk_headers, video_headers, public_headers, vc_headers], ["-Di386=1"],
                      ["videoprt.lib", "ntoskrnl.lib", "hal.lib"], ["/driver", "/entry:DriverEntry@8"])
-        build_kernel(work, overlay, "rb2kdisp.dll", "display display_ddraw display_palette display_rvd display_gdi display_cursor display_d3d7 d3d8_ps",
-                     [public_headers, video_headers, vc_headers], ["-DUNICODE", "-D_UNICODE", "-DWINVER=0x0500"],
+        build_kernel(work, overlay, "rb2kdisp.dll", "display display_ddraw display_palette display_rvd display_gdi display_cursor display_d3d7 d3d8_ps d3d9_decl",
+                     [public_headers, video_headers, vc_headers],
+                     ["-DUNICODE", "-D_UNICODE", "-DWINVER=0x0500", "-DRB_PS2_SAMPLERS=16",
+                      # The skip counts query of the test tools (rbskips.h); DEVCHECKS=0 leaves it out, as release packages do.
+                      "-DRB2K_DEVCHECKS=" + ("0" if os.environ.get("DEVCHECKS") == "0" else "1")],
                      ["win32k.lib", "libcntpr.lib"], ["/dll", "/entry:DrvEnableDriver@12",
                                                       "/export:DrvEnableDriver=_DrvEnableDriver@12"])
         programs = build_programs(work)

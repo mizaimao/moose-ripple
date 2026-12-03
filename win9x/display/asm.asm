@@ -95,8 +95,62 @@ name    endp
         FORWARD         SelectBitmap,           DIB_SelectBitmap, 'm'
         FORWARD         BitmapBits,             DIB_BitmapBits, 'i'
         FORWARD         Inquire,                DIB_Inquire, 'I'
-        FORWARD_PDEV    SetCursor,              DIB_SetCursorExt, 'K'
-        FORWARD_PDEV    MoveCursor,             DIB_MoveCursorExt, 'k'
+
+; SetCursor and MoveCursor: the host's cursor plane if the mini-VDD takes the pointer
+; (hw_set_cursor, hw_move_cursor in enable.c), else the DIB engine. MoveCursor may come at
+; interrupt time: not traced.
+        extrn   _hw_set_cursor:near, _hw_move_cursor:near
+        extrn   DIB_SetCursorExt:far, DIB_MoveCursorExt:far
+        public  SetCursor
+SetCursor proc  far
+        TRACEC  'K'
+        push    bp
+        mov     bp, sp
+        push    ds
+        mov     ax, DGROUP
+        mov     ds, ax
+        push    dword ptr [bp+6]        ; lpCursorShape
+        call    _hw_set_cursor
+        add     sp, 4
+        pop     ds
+        pop     bp
+        test    ax, ax
+        jz      short sc_engine
+        retf    4
+sc_engine:
+        mov     ax, DGROUP
+        mov     es, ax
+        pop     ecx
+        push    dword ptr es:[_lpDriverPDevice]
+        push    ecx
+        jmp     DIB_SetCursorExt
+SetCursor endp
+
+        public  MoveCursor
+MoveCursor proc far
+        push    bp
+        mov     bp, sp
+        push    ds
+        mov     ax, DGROUP
+        mov     ds, ax
+        push    word ptr [bp+6]         ; absY
+        push    word ptr [bp+8]         ; absX
+        call    _hw_move_cursor
+        add     sp, 4
+        pop     ds
+        pop     bp
+        test    ax, ax
+        jz      short mc_engine
+        retf    4
+mc_engine:
+        mov     ax, DGROUP
+        mov     es, ax
+        pop     ecx
+        push    dword ptr es:[_lpDriverPDevice]
+        push    ecx
+        jmp     DIB_MoveCursorExt
+MoveCursor endp
+
 
 ; DibBlt: the engine wants to know whether the screen has a palette (a word, not the PDEVICE).
         extrn   DIB_DibBltExt:far

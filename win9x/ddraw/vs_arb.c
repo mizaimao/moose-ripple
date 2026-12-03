@@ -18,6 +18,14 @@ typedef struct {
     VS_ARB *info;
     unsigned int version;               /* 1 or 2 */
     unsigned int scratch;               /* the next of s0..s2 for a source modifier */
+    /* static flow control (walk): the caller's b# and i#, the shader's own (defb, defi), its
+       labels, and the loops, repeats and calls it is inside */
+    const VS_ARB_FLOW *flow;
+    unsigned int defb_mask, defb_val, defi_mask;
+    int defi[16][3];
+    unsigned int label[16];
+    struct { unsigned int kind, at, left; int al, step; } frame[8];
+    unsigned int frames;
 } VS;
 
 static void emit(OUT *o, const char *s)
@@ -78,11 +86,13 @@ static unsigned int reg_type(unsigned int t)
 }
 
 enum { RegTemp = 0, RegInput = 1, RegConst = 2, RegAddr = 3, RegRastOut = 4, RegAttrOut = 5,
-       RegTexOut = 6, RegLoop = 15 };
+       RegTexOut = 6, RegConstInt = 7, RegConstBool = 14, RegLoop = 15, RegLabel = 18 };
 enum { OpNop = 0, OpMov, OpAdd, OpSub, OpMad, OpMul, OpRcp, OpRsq, OpDp3, OpDp4, OpMin, OpMax,
        OpSlt, OpSge, OpExp, OpLog, OpLit, OpDst, OpLrp, OpFrc, OpM4x4, OpM4x3, OpM3x4, OpM3x3,
-       OpM3x2, OpDcl = 31, OpPow = 32, OpCrs = 33, OpSgn = 34, OpAbs = 35, OpNrm = 36,
-       OpSincos = 37, OpMova = 46, OpDefb = 47, OpDefi = 48, OpExpp = 78, OpLogp = 79,
+       OpM3x2, OpCall = 25, OpCallnz = 26, OpLoop = 27, OpRet = 28, OpEndloop = 29, OpLabel = 30,
+       OpDcl = 31, OpPow = 32, OpCrs = 33, OpSgn = 34, OpAbs = 35, OpNrm = 36,
+       OpSincos = 37, OpRep = 38, OpEndrep = 39, OpIf = 40, OpIfc = 41, OpElse = 42, OpEndif = 43,
+       OpMova = 46, OpDefb = 47, OpDefi = 48, OpExpp = 78, OpLogp = 79,
        OpDef = 81, OpComment = 0xFFFE, OpEnd = 0xFFFF };
 
 static const char comps[] = "xyzw";
@@ -128,7 +138,11 @@ static int reg_name(VS *s, unsigned int t, unsigned int k, unsigned int comp, ST
     case RegConst:
         if (num >= VS_ARB_CONSTANTS)
             return fail(s, VS_ARB_REGISTER, t);
-        if (t & 0x2000) {
+        if ((t & 0x2000) && (comp & 0x80000000u)) {     /* relative to aL, whose value is known */
+            num += (unsigned int)(int)(short)(comp & 0xFFFF);
+            if (num >= VS_ARB_CONSTANTS)
+                return fail(s, VS_ARB_REGISTER, t);
+        } else if (t & 0x2000) {
             emit(&s->o, "ARL A0.x, aT.");
             {
                 char c[2];
@@ -222,7 +236,7 @@ static int dest(VS *s, unsigned int t, STR *b, int *sat, unsigned int *mask)
     case RegRastOut:
         if (num == 0) put(b, "oPos");
         else if (num == 1) put(b, "oFog");
-        else if (num == 2) put(b, "result.pointsize");
+        else if (num == 2) { put(b, "result.pointsize"); s->info->psize = 1; }
         else return fail(s, VS_ARB_REGISTER, t);
         break;
     case RegAttrOut:
@@ -304,8 +318,8 @@ static int instruction(VS *s, unsigned int op, const unsigned int *p, const unsi
     const char *t;
 
     s->scratch = 0;
-    if ((op >= 25 && op <= 30) || (op >= OpSincos && op <= 45))
-        return fail(s, VS_ARB_OPCODE, op);     /* flow control, sincos */
+    if ((op >= 25 && op <= 30) || (op >= OpRep && op <= 45))
+        return fail(s, VS_ARB_OPCODE, op);     /* flow control (walk writes it out) */
     switch (op) {
     case OpNop: case OpDcl: case OpDefb: case OpDefi:
         return 1;
@@ -409,6 +423,31 @@ static int instruction(VS *s, unsigned int op, const unsigned int *p, const unsi
         line(s, "RSQ", "q2.w", "q2.w", 0, 0);
         line(s, "MUL", t, a.s, "q2.w", 0);
         break;
+    case OpSincos:
+        /* cos x into .x and sin x into .y, for x from -pi to pi. An ARB vertex program has
+           neither: the sine and cosine of half the angle as polynomials (SN, CS; the sum of
+           the terms left out is below 0.00003), then the double-angle formulas. That is how
+           Direct3D spells the instruction out too, and what the two constant operands of
+           vs_2_0's form are for; they are not read here. */
+        if (n < 2 || !source(s, p[1], comp[1], 1, &a))
+            return 0;
+        line(s, "MUL", "q2.x", a.s, "K.z", 0);          /* y = x / 2 */
+        line(s, "MUL", "q2.y", "q2.x", "q2.x", 0);      /* y squared */
+        line(s, "MAD", "s2.x", "q2.y", "SN.w", "SN.z");
+        line(s, "MAD", "s2.x", "s2.x", "q2.y", "SN.y");
+        line(s, "MAD", "s2.x", "s2.x", "q2.y", "SN.x");
+        line(s, "MAD", "s2.x", "s2.x", "q2.y", "K.y");
+        line(s, "MUL", "s2.x", "s2.x", "q2.x", 0);      /* sin y */
+        line(s, "MAD", "s2.y", "q2.y", "CS.w", "CS.z");
+        line(s, "MAD", "s2.y", "s2.y", "q2.y", "CS.y");
+        line(s, "MAD", "s2.y", "s2.y", "q2.y", "CS.x");
+        line(s, "MAD", "s2.y", "s2.y", "q2.y", "K.y");  /* cos y */
+        line(s, "MUL", "q2.zw", "s2.xyxy", "s2.xyxy", 0);
+        line(s, "SUB", "q2.x", "q2.w", "q2.z", 0);      /* cos x = cos2 y - sin2 y */
+        line(s, "MUL", "q2.y", "s2.x", "s2.y", 0);
+        line(s, "ADD", "q2.y", "q2.y", "q2.y", 0);      /* sin x = 2 sin y cos y */
+        line(s, "MOV", t, "q2", 0, 0);
+        break;
     case OpSgn:
         if (n < 2 || !source(s, p[1], comp[1], 0, &a))
             return 0;
@@ -456,10 +495,81 @@ static int instruction(VS *s, unsigned int op, const unsigned int *p, const unsi
     return 1;
 }
 
-/* Pass 0: def constants into info; pass 1: instructions. */
+/* ---- Static flow control (vs_2_0: if, else, rep, loop, call, callnz on the boolean and integer
+   constants). An ARB vertex program has no branches, and these only depend on constants, so
+   the program is written out straight for the values they have now: a false branch is left
+   out, a loop's body is written once a round with its counter aL folded into the constants'
+   indices, a subroutine is written where it is called. info says which b# and i# were read,
+   so that the caller keeps one program for each set of their values. ---- */
+#define FLOW_DEPTH 8                    /* loops, repeats and calls inside one another */
+#define FLOW_STEPS 4096                 /* instructions written at most */
+#define AL_FLAG 0x80000000u             /* a relative constant's address is aL: its value follows */
+
+/* The end of the block that i is inside: the index of its closing instruction, or of an else
+   of its own when stop_else; blocks opened inside it by open or open2 are stepped over. */
+static unsigned int block_end(const unsigned int *tok, unsigned int count, unsigned int i,
+                              unsigned int open, unsigned int open2, unsigned int close, int stop_else)
+{
+    unsigned int depth = 0;
+    while (i < count) {
+        unsigned int t = tok[i], op = t & 0xFFFF;
+        if (t == OpEnd)
+            break;
+        if (op == OpComment) {
+            i += 1 + ((t >> 16) & 0x7FFF);
+            continue;
+        }
+        if (op == open || op == open2) {
+            depth++;
+        } else if (op == close) {
+            if (!depth)
+                return i;
+            depth--;
+        } else if (stop_else && op == OpElse && !depth) {
+            return i;
+        }
+        i += 1 + ((t >> 24) & 15);
+    }
+    return count;
+}
+
+/* The value of a boolean constant: the shader's own (defb), else the caller's. */
+static int flow_bool(VS *s, unsigned int t, int *v)
+{
+    unsigned int n = t & 0x7FF;
+    if (reg_type(t) != RegConstBool || n > 15)
+        return fail(s, VS_ARB_REGISTER, t);
+    if (s->defb_mask & (1u << n)) {
+        *v = (s->defb_val >> n) & 1;
+    } else {
+        s->info->flow_bools |= 1u << n;
+        *v = s->flow ? (int)((s->flow->bools >> n) & 1) : 0;
+    }
+    return 1;
+}
+
+/* An integer constant's three numbers (a count, aL's first value, its step). */
+static int flow_int(VS *s, unsigned int t, const int **v)
+{
+    static const int none[3] = { 0, 0, 0 };
+    unsigned int n = t & 0x7FF;
+    if (reg_type(t) != RegConstInt || n > 15)
+        return fail(s, VS_ARB_REGISTER, t);
+    if (s->defi_mask & (1u << n)) {
+        *v = s->defi[n];
+    } else {
+        s->info->flow_ints |= 1u << n;
+        *v = s->flow ? s->flow->ints[n] : none;
+    }
+    return 1;
+}
+
+/* Pass 0: def, defb and defi constants and the labels; pass 1: the instructions, in the order
+   they run. */
 static int walk(VS *s, const unsigned int *tok, unsigned int count, int pass)
 {
-    unsigned int i = 1;
+    unsigned int i = 1, steps = 0;
+    s->frames = 0;
     while (i < count) {
         unsigned int t = tok[i], op = t & 0xFFFF, n, k, m, ops[8], comp[8];
         if (t == OpEnd)
@@ -478,8 +588,8 @@ static int walk(VS *s, const unsigned int *tok, unsigned int count, int pass)
         }
         if (i + 1 + n > count)
             return fail(s, VS_ARB_TRUNCATED, i);
-        if (op == OpDef) {
-            if (pass == 0) {
+        if (pass == 0) {
+            if (op == OpDef) {
                 unsigned int c = tok[i + 1] & 0x7FF, j;
                 VS_ARB *in = s->info;
                 if (n != 5 || reg_type(tok[i + 1]) != RegConst || c >= VS_ARB_CONSTANTS ||
@@ -489,9 +599,115 @@ static int walk(VS *s, const unsigned int *tok, unsigned int count, int pass)
                 for (j = 0; j < 4; j++)
                     in->def[in->defs].v[j] = *(const float *)&tok[i + 2 + j];
                 in->defs++;
+            } else if (op == OpDefb && n == 2 && reg_type(tok[i + 1]) == RegConstBool &&
+                       (tok[i + 1] & 0x7FF) < 16) {
+                unsigned int b = tok[i + 1] & 0x7FF;
+                s->defb_mask |= 1u << b;
+                s->defb_val = tok[i + 2] ? s->defb_val | 1u << b : s->defb_val & ~(1u << b);
+            } else if (op == OpDefi && n == 5 && reg_type(tok[i + 1]) == RegConstInt &&
+                       (tok[i + 1] & 0x7FF) < 16) {
+                unsigned int b = tok[i + 1] & 0x7FF, j;
+                s->defi_mask |= 1u << b;
+                for (j = 0; j < 3; j++)
+                    s->defi[b][j] = (int)tok[i + 2 + j];
+            } else if (op == OpLabel && n == 1 && (tok[i + 1] & 0x7FF) < 16) {
+                s->label[tok[i + 1] & 0x7FF] = i + 2;   /* the subroutine's first instruction */
             }
-        } else if (pass == 1) {
+            i += 1 + n;
+            continue;
+        }
+        if (s->version >= 2 && ((op >= OpCall && op <= OpLabel) || (op >= OpRep && op <= OpEndif))) {
+            int b = 0;
+            const int *v;
+            switch (op) {
+            case OpIf:
+                if (n != 1 || !flow_bool(s, tok[i + 1], &b))
+                    return fail(s, VS_ARB_REGISTER, t);
+                if (b) {
+                    i += 1 + n;
+                } else {                /* to its else, or past its endif */
+                    i = block_end(tok, count, i + 1 + n, OpIf, OpIfc, OpEndif, 1);
+                    if (i < count)
+                        i += 1 + ((tok[i] >> 24) & 15);
+                }
+                continue;
+            case OpElse:                /* met at the end of the branch taken: past the endif */
+                i = block_end(tok, count, i + 1 + n, OpIf, OpIfc, OpEndif, 0);
+                if (i < count)
+                    i += 1 + ((tok[i] >> 24) & 15);
+                continue;
+            case OpEndif:
+                i += 1 + n;
+                continue;
+            case OpRep:
+            case OpLoop:
+                if (n != (op == OpLoop ? 2u : 1u) || !flow_int(s, tok[i + n], &v))
+                    return fail(s, VS_ARB_REGISTER, t);
+                if (v[0] <= 0) {        /* no round: past its end */
+                    i = op == OpLoop ? block_end(tok, count, i + 1 + n, OpLoop, OpLoop, OpEndloop, 0)
+                                     : block_end(tok, count, i + 1 + n, OpRep, OpRep, OpEndrep, 0);
+                    if (i < count)
+                        i += 1 + ((tok[i] >> 24) & 15);
+                    continue;
+                }
+                if (s->frames == FLOW_DEPTH)
+                    return fail(s, VS_ARB_OVERFLOW, t);
+                s->frame[s->frames].kind = op;
+                s->frame[s->frames].at = i + 1 + n;
+                s->frame[s->frames].left = (unsigned int)v[0];
+                s->frame[s->frames].al = op == OpLoop ? v[1] : 0;
+                s->frame[s->frames].step = op == OpLoop ? v[2] : 0;
+                s->frames++;
+                i += 1 + n;
+                continue;
+            case OpEndrep:
+            case OpEndloop:
+                if (!s->frames || s->frame[s->frames - 1].kind != (op == OpEndloop ? (unsigned int)OpLoop : (unsigned int)OpRep))
+                    return fail(s, VS_ARB_OPCODE, t);
+                s->frame[s->frames - 1].al += s->frame[s->frames - 1].step;
+                if (--s->frame[s->frames - 1].left) {
+                    i = s->frame[s->frames - 1].at;
+                } else {
+                    s->frames--;
+                    i += 1 + n;
+                }
+                continue;
+            case OpCallnz:
+                if (n != 2 || !flow_bool(s, tok[i + 2], &b))
+                    return fail(s, VS_ARB_REGISTER, t);
+                if (!b) {
+                    i += 1 + n;
+                    continue;
+                }
+                /* fall through */
+            case OpCall:
+                if (n < 1 || reg_type(tok[i + 1]) != RegLabel || (tok[i + 1] & 0x7FF) > 15 ||
+                    !s->label[tok[i + 1] & 0x7FF] || s->frames == FLOW_DEPTH)
+                    return fail(s, VS_ARB_REGISTER, t);
+                s->frame[s->frames].kind = OpCall;
+                s->frame[s->frames].at = i + 1 + n;
+                s->frame[s->frames].left = 0;
+                s->frame[s->frames].al = s->frame[s->frames].step = 0;
+                s->frames++;
+                i = s->label[tok[i + 1] & 0x7FF];
+                continue;
+            case OpRet:
+            case OpLabel:               /* the main program ends at its ret, or where the
+                                           subroutines begin */
+                while (s->frames && s->frame[s->frames - 1].kind != OpCall)
+                    s->frames--;
+                if (!s->frames)
+                    return 1;
+                i = s->frame[--s->frames].at;
+                continue;
+            default:                    /* ifc: dynamic flow control is not offered */
+                return fail(s, VS_ARB_OPCODE, t);
+            }
+        }
+        if (op != OpDef) {
             /* operands; a vs_2_0 relative source is followed by its address token */
+            if (++steps > FLOW_STEPS)
+                return fail(s, VS_ARB_OVERFLOW, steps);
             for (k = 0, m = 0; k < n && m < 8; k++) {
                 unsigned int o = tok[i + 1 + k], a = 0;
                 if (s->version >= 2 && m > 0 && (o & 0x2000)) {
@@ -499,9 +715,18 @@ static int walk(VS *s, const unsigned int *tok, unsigned int count, int pass)
                     if (k + 1 >= n)
                         return fail(s, VS_ARB_REGISTER, o);
                     at = tok[i + 2 + k];
-                    if (reg_type(at) != RegAddr)
-                        return fail(s, VS_ARB_REGISTER, at);   /* aL: loops */
-                    a = (at >> 16) & 3;
+                    if (reg_type(at) == RegLoop) {      /* aL: the innermost loop's counter */
+                        unsigned int f = s->frames;
+                        while (f && s->frame[f - 1].kind != OpLoop)
+                            f--;
+                        if (!f)
+                            return fail(s, VS_ARB_REGISTER, at);
+                        a = AL_FLAG | ((unsigned int)s->frame[f - 1].al & 0xFFFF);
+                    } else if (reg_type(at) == RegAddr) {
+                        a = (at >> 16) & 3;
+                    } else {
+                        return fail(s, VS_ARB_REGISTER, at);
+                    }
                     k++;
                 }
                 comp[m] = a;
@@ -515,24 +740,28 @@ static int walk(VS *s, const unsigned int *tok, unsigned int count, int pass)
     return fail(s, VS_ARB_TRUNCATED, count);
 }
 
-/* The Direct3D 8 declaration: one stream, its registers and skips; constants (CONSTMEM) are
-   the runtime's to load. */
+/* The Direct3D 8 declaration: each stream's registers and skips; constants (CONSTMEM) are the
+   runtime's to load. */
 static int declaration(VS *s, const unsigned int *decl, unsigned int count)
 {
     static const unsigned char bytes[8] = { 4, 8, 12, 16, 4, 4, 4, 8 };
-    unsigned int i, offset = 0, streams = 0;
+    unsigned int i, offset = 0, stream = 0;
     for (i = 0; i < count; i++) {
         unsigned int t = decl[i];
         if (t == 0xFFFFFFFFu) {
-            s->info->stride = offset;
+            if (!stream)
+                s->info->stride = offset;
             return 1;
         }
         switch (t >> 29) {
         case 0:                         /* NOP */
             break;
-        case 1:                         /* STREAM */
-            if (streams++ || (t & 0x0FFFFFFFu))
-                return fail(s, VS_ARB_DECLARATION, t);     /* one stream, stream 0 */
+        case 1:                         /* STREAM: its number; not the tessellator's */
+            if ((t & 0x10000000u) || (t & 0x0FFFFFFFu) >= VS_ARB_STREAMS)
+                return fail(s, VS_ARB_DECLARATION, t);
+            if (!stream)
+                s->info->stride = offset;   /* what stream 0 laid out so far */
+            stream = t & 0x0FFFFFFFu;
             offset = 0;
             break;
         case 2:                         /* STREAMDATA */
@@ -546,6 +775,7 @@ static int declaration(VS *s, const unsigned int *decl, unsigned int count)
                 s->info->inputs |= 1u << reg;
                 s->info->type[reg] = (unsigned char)type;
                 s->info->offset[reg] = (unsigned char)offset;
+                s->info->stream[reg] = (unsigned char)stream;
                 offset += bytes[type];
             }
             break;
@@ -559,9 +789,28 @@ static int declaration(VS *s, const unsigned int *decl, unsigned int count)
     return fail(s, VS_ARB_DECLARATION, count);
 }
 
+/* A declaration that came without code: the fixed-function pipeline reads its vertices through
+   it (Direct3D 8's way to more than one stream). Its layout into info; 0 if it can't be read. */
+int vs_declared(const unsigned int *decl, unsigned int declWords, VS_ARB *info)
+{
+    VS s;
+    unsigned int k;
+    char *z = (char *)info;
+
+    for (k = 0; k < sizeof *info; k++)
+        z[k] = 0;
+    s.o.p = 0;
+    s.o.n = s.o.size = 0;
+    s.o.overflow = 0;
+    s.info = info;
+    s.version = 0;
+    s.scratch = 0;
+    return declaration(&s, decl, declWords);
+}
+
 unsigned int vs_to_arb(const unsigned int *code, unsigned int codeWords, const unsigned int *decl,
                        unsigned int declWords, unsigned int key, char *out, unsigned int size,
-                       VS_ARB *info)
+                       VS_ARB *info, const VS_ARB_FLOW *flow)
 {
     VS s;
     unsigned int k, fog = key & VS_ARB_FOG, table = (key >> VS_ARB_TABLE_SHIFT) & 3;
@@ -576,6 +825,11 @@ unsigned int vs_to_arb(const unsigned int *code, unsigned int codeWords, const u
     s.o.overflow = 0;
     s.info = info;
     s.scratch = 0;
+    s.flow = flow;
+    s.defb_mask = s.defb_val = s.defi_mask = 0;
+    s.frames = 0;
+    for (k = 0; k < 16; k++)
+        s.label[k] = 0;
     if (!codeWords || (code[0] != 0xFFFE0100u && code[0] != 0xFFFE0101u && code[0] != 0xFFFE0200u))
         return fail(&s, VS_ARB_VERSION, codeWords ? code[0] : 0);
     s.version = (code[0] >> 8) & 0xFF;
@@ -585,6 +839,9 @@ unsigned int vs_to_arb(const unsigned int *code, unsigned int codeWords, const u
     emit(&s.o, "!!ARBvp1.0\n");
     emit(&s.o, "PARAM c[256] = { program.env[0..255] };\n");
     emit(&s.o, "PARAM K = { 0, 1, 0.5, 2 };\n");
+    /* sincos: the sine's terms from the cube up and the cosine's from the square up */
+    emit(&s.o, "PARAM SN = { -0.16666667, 0.0083333333, -0.00019841270, 0.0000027557319 };\n");
+    emit(&s.o, "PARAM CS = { -0.5, 0.041666667, -0.0013888889, 0.000024801587 };\n");
     emit(&s.o, "PARAM L = { -1.4426950408889634, 0.25, 0, 0 };\n");
     emit(&s.o, "PARAM H = program.local[0];\n");
     emit(&s.o, "PARAM F = program.local[1];\n");

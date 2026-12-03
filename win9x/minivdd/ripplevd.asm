@@ -39,6 +39,11 @@ RVD_SCANOUT_QUERY equ   53434F55h       ; EDX with HIRES_ON: ask for scanout dis
 RVD_SIGNATURE2  equ     32445652h       ; "RVD2"
 RVD_MODE        equ     52564400h       ; low byte = bpp, EDX = (width << 16) | height
 RVD_PALETTE     equ     52565000h       ; low byte = palette index, EDX = 00RRGGBBh
+RVD_GAMMA       equ     52564700h       ; low byte = gamma ramp index, EDX = 00RRGGBBh
+RVD_GAMMA_SET   equ     52564800h       ; the ramp collected so is in force from now
+RVD_GAMMA_QUERY equ     52564900h       ; does this mini-VDD take gamma ramps? Answered with "RVD2"
+RVD_CURSOR_SHAPE equ    52564A00h       ; ES:DI = SetCursor's CURSORSHAPE (0:0 hides); "RVD3": ours
+RVD_CURSOR_MOVE equ     52564B00h       ; EDX = (y << 16) | x of the hot spot; "RVD3": ours
 
 VxD_LOCKED_DATA_SEG
 WindowsVM       dd      0               ; the system VM's handle
@@ -66,9 +71,10 @@ MsgVMEnd        db      'rvd: a VM ends', 13, 10, 0
 VxD_LOCKED_DATA_ENDS
 
 VxD_LOCKED_CODE_SEG
-        extrn   _vgpu_display_mode:near, _vgpu_display_colour:near
+        extrn   _vgpu_display_mode:near, _vgpu_display_colour:near, _vgpu_display_gamma:near
         extrn   _vgpu_leave_windows:near, _vgpu_desktop_tick:near
         extrn   _vgpu_show_dos:near
+        extrn   _vgpu_cursor_shape:near, _vgpu_cursor_move:near
         extrn   _vgpu_dac_vm:dword
         extrn   _vgpu_watch_dac:near, _vgpu_forget_dac:near
         extrn   _vgpu_dac_out:near, _vgpu_dac_read_data:near
@@ -230,9 +236,19 @@ BeginProc MiniVDD_RegisterDisplayDriver
         mov     edx, eax
         and     edx, 0FFFFFF00h
         cmp     edx, RVD_MODE
-        je      short rd_mode
+        je      rd_mode
         cmp     edx, RVD_PALETTE
-        je      short rd_colour
+        je      rd_colour
+        cmp     edx, RVD_GAMMA
+        je      rd_gamma
+        cmp     edx, RVD_GAMMA_SET
+        je      rd_gamma_set
+        cmp     edx, RVD_GAMMA_QUERY
+        je      rd_v2
+        cmp     edx, RVD_CURSOR_MOVE
+        je      rd_cursor_move
+        cmp     edx, RVD_CURSOR_SHAPE
+        je      rd_cursor_shape
         and     eax, 1
         mov     HiRes, eax
         test    eax, eax
@@ -266,7 +282,50 @@ rd_colour:
         call    _vgpu_display_colour
         add     esp, 8
         popad
+        jmp     short rd_v2
+rd_gamma_set:
+        mov     eax, 256                ; vgpu_display_gamma: the ramp is complete
+        jmp     short rd_gamma_call
+rd_gamma:
+        movzx   eax, al
+rd_gamma_call:
+        pushad
+        push    [ebp.Client_EDX]
+        push    eax
+        call    _vgpu_display_gamma
+        add     esp, 8
+        popad
 rd_v2:  mov     [ebp.Client_EAX], RVD_SIGNATURE2
+        ret
+; The pointer (#263). MoveCursor may come at interrupt time: vgpu_cursor_move only writes the
+; cursor queue. The answer, "RVD3" or 0, goes back in EAX.
+rd_cursor_move:
+        pushad
+        push    [ebp.Client_EDX]
+        call    _vgpu_cursor_move
+        add     esp, 4
+        mov     [ebp.Client_EAX], eax
+        popad
+        ret
+rd_cursor_shape:
+        pushad
+        xor     eax, eax
+        cmp     [ebp.Client_ES], 0
+        je      short rd_shape_flat
+        mov     ax, (Client_ES shl 8) + Client_DI
+        VMMCall Map_Flat                ; EAX: the shape's linear address, or -1
+        cmp     eax, -1
+        jne     short rd_shape_flat
+        xor     eax, eax
+        mov     [ebp.Client_EAX], eax   ; (not mapped: the display driver draws it)
+        popad
+        ret
+rd_shape_flat:
+        push    eax
+        call    _vgpu_cursor_shape
+        add     esp, 4
+        mov     [ebp.Client_EAX], eax
+        popad
         ret
 EndProc MiniVDD_RegisterDisplayDriver
 

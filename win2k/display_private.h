@@ -66,6 +66,10 @@ typedef struct {
     BOOL d3d8;                  /* the Direct3D 8 driver interface is offered */
     BOOL vertexShaders;         /* and vertex shaders run on the host GPU */
     BOOL d3d9Ddi;               /* and the Direct3D 9 driver interface is offered */
+    BOOL hostBuffers;           /* and vertex and index buffers are kept on the host */
+    BOOL tlPacked;              /* measuring: transformed vertices repacked as before (RB2K_DD_TL_PACKED) */
+    BOOL drawsAt;               /* the miniport reads the draw queue where it is (IOCTL_RB2K_D3D7_DRAWS_AT) */
+    BOOL largeDrawQueue;        /* the miniport accepts batched draw requests over 64 KiB */
     BOOL d3dDescribed;          /* the Direct3D HAL description is given in every depth */
     BOOL nativeD3D7;
     BOOL z16Storage, z16Render;
@@ -89,10 +93,12 @@ BOOL rb_dd_chain_front(const DISPLAY *display, const DD_SURFACE_LOCAL *surface);
 DD_SLOT *rb_dd_chain_front_slot(DISPLAY *display, const DD_SURFACE_LOCAL *surface);
 void rb_d7_init(void);
 void rb_d7_disable(DISPLAY *display);
-void rb_d7_caps(DD_HALINFO *info, BOOL depth);
+void rb_d7_caps(DD_HALINFO *info, BOOL depth, BOOL hostBuffers);
 BOOL rb_d7_info(PDD_GETDRIVERINFODATA data);
 ULONG rb_d7_stats(DISPLAY *display, ULONG size, PVOID out);
 ULONG rb_d7_drawstats(DISPLAY *display, ULONG size, PVOID out);
+ULONG rb_d7_skips(DISPLAY *display, ULONG size, PVOID out);
+void rb_d7_skips_keep(DISPLAY *display);
 /* Direct3D texture formats, each converted to B8G8R8A8 for the host. */
 /* Texture formats; the DXT ones are stored as 4x4 blocks (DXT2 and DXT4
  * decode as DXT3 and DXT5). */
@@ -109,6 +115,7 @@ ULONG rb_d7_rows(ULONG format, ULONG height);
 void rb_d7_texture_written(DISPLAY *d, PDD_SURFACE_GLOBAL g);
 extern ULONG rb_dd_mode_stats[3][4];
 void rb_d7_surface_destroyed(DISPLAY *display, PDD_SURFACE_GLOBAL surface);
+BOOL rb_d7_runtime8(const DISPLAY *display);
 HPALETTE rb_create_palette(DISPLAY *display);
 BOOL rb_restore_palette(DISPLAY *display);
 void rb_rvd_init(void);
@@ -121,5 +128,6 @@ void rb_gl_cpu_unlock(void);
 BOOL rb_gl_cpu_access(DISPLAY *d, const RECTL *rect, ULONG access);
 BOOL rb_gl_cpu_flush(DISPLAY *d);
 BOOL rb_memory_primary_dirty(DISPLAY *d, ULONG page, const RECTL *rect);
+BOOL rb_memory_primary_read(DISPLAY *d, ULONG page);
 void rb_dd_free_views(DISPLAY *display);
 #endif

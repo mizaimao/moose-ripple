@@ -51,6 +51,11 @@
 #include "util/u_debug.h"
 #include "util/u_inlines.h"
 #include "util/u_memory.h"
+#include "cso_cache/cso_context.h"
+#include "tgsi/tgsi_ureg.h"
+#include "util/u_draw_quad.h"
+#include "util/u_sampler.h"
+#include "util/u_simple_shaders.h"
 #include "virgl/virgl_public.h"
 #include "virgl/virgl_resource.h"
 #include "virgl/virgl_winsys.h"
@@ -65,8 +70,22 @@
 #define RB2K_GL_PRESENT_ESCAPE 0x52420012
 #define RB2K_GL_RECT_PRESENT_ESCAPE 0x52420015
 #define RB2K_GL_INLINE_PRESENT_ESCAPE 0x52420017
+#define RB2K_GL_MEMORY_PRESENT_ESCAPE 0x52420040
 
 #define CACHE_TIMEOUT_USEC      1000000
+
+/* The memory behind a buffer is locked in the guest for as long as the buffer lives (the host
+ * reads and writes it), so buffers that only wait must not pile up. Two limits, in bytes, both
+ * for Windows 9x only (issue 336):
+ *  - what the unsent commands name of buffers made, or taken from the cache, since the last
+ *    commands went (the chunks vertices from user memory go through, the staging buffers of
+ *    texture uploads, buffers filled anew): past it Mesa is told to send the commands now
+ *    (rvd_cmd_buf_is_heavy). 3DMark03's second CPU test held 130 MB this way, a whole frame's
+ *    vertices. Buffers from before (a scene's vertex buffers, used frame after frame) do not
+ *    count, or a scene with many of them would send after every draw;
+ *  - what the cache of released buffers holds: past it a released buffer is destroyed. */
+#define RVD_BATCH_LIMIT         (16u << 20)
+#define RVD_CACHE_LIMIT         (16u << 20)
 
 struct rvd_winsys {
    struct virgl_winsys base;
@@ -80,6 +99,26 @@ struct rvd_winsys {
 
    struct virgl_resource_cache cache;
    simple_mtx_t cache_mutex;
+
+   /* The guest memory behind the resources, by use (rvd_held_kind). The VxD keeps it locked:
+    * what is held here the rest of the guest cannot use, and cannot page out. For the log's
+    * line on the most that was held (rvd_held_peak). */
+   uint32_t held[5], held_count;
+   uint32_t held_cache, held_batch;    /* of it: waiting in the cache; named by unsent commands */
+   uint32_t held_peak;
+   uint32_t epoch;                     /* counts the submits (virgl_hw_res.epoch) */
+   uint32_t fence_done;                /* a renderer fence known to have come back (rvd_fence_passed) */
+
+   /* The gamma ramp's lookup pass (copy_through_ramp): a context of its own, made when a ramp
+    * is first in force. */
+   simple_mtx_t gamma_mutex;
+   struct pipe_context *gamma_pipe;
+   struct cso_context *gamma_cso;
+   void *gamma_vs, *gamma_fs;
+   struct pipe_resource *gamma_lut;            /* 256 x 1: the ramp */
+   struct pipe_sampler_view *gamma_lut_view;
+   uint32_t gamma_serial;                      /* the ramp the texture holds (rvd_gamma.serial) */
+   bool gamma_made, gamma_failed;
 };
 
 struct virgl_hw_res {
@@ -88,6 +127,9 @@ struct virgl_hw_res {
    uint32_t res_handle;                /* the RVD buffer handle = virgl resource id */
    uint32_t bind;
    uint32_t size;                      /* as requested */
+   uint32_t held;                      /* bytes of guest memory behind it */
+   uint32_t epoch;                     /* the winsys's when it was made or last left the cache */
+   uint32_t busy_fence;                /* the fence behind the last commands that named it; 0: none */
    uint32_t format;                    /* virgl_formats */
    uint32_t width, height;
    void *ptr;                          /* the buffer's memory */
@@ -108,12 +150,24 @@ struct rvd_cmd_buf {
 
    unsigned nres, cres;
    struct virgl_hw_res **res;
+   uint32_t held;                      /* guest memory behind the listed resources, bytes */
+   uint32_t held_new;                  /* ...of those made or taken from the cache since the last submit */
    char is_added[512];
    unsigned hash_index[512];
 };
 
 #define cache_entry_container_res(ptr) \
    (struct virgl_hw_res *)((char *)(ptr) - offsetof(struct virgl_hw_res, cache_entry))
+
+static void rvd_held_peak(struct rvd_winsys *ws);
+
+static inline unsigned rvd_held_kind(uint32_t bind)
+{
+   return bind == VIRGL_BIND_VERTEX_BUFFER ? 0 :
+          bind == VIRGL_BIND_INDEX_BUFFER ? 1 :        /* Mesa's chunks for vertices from user memory */
+          bind == VIRGL_BIND_CONSTANT_BUFFER ? 2 :
+          bind == VIRGL_BIND_STAGING ? 3 : 4;          /* 4: textures and render targets */
+}
 
 static inline struct rvd_winsys *rvd_winsys(struct virgl_winsys *vws)
 {
@@ -241,17 +295,49 @@ static void rvd_hw_res_destroy(struct rvd_winsys *ws, struct virgl_hw_res *res)
    rvd_u32 handle = res->res_handle;
 
    RVD_LOG("destroy %u\n", res->res_handle);
+   ws->held[rvd_held_kind(res->bind)] -= res->held;
+   ws->held_count--;
    rvd_call(ws, RVD_BUFFER_DESTROY, &handle, sizeof(handle), NULL, 0);
    FREE(res);
 }
 
+/* The host writes a buffer's new contents without waiting for the draws it has still to do
+ * from it (virglrenderer maps it unsynchronized unless the upload comes through a staging
+ * buffer). So a resource is busy from the moment commands naming it are sent until the renderer
+ * fence the VxD queued behind them has come back, and Mesa asks here before it writes: a busy
+ * buffer whose contents may go is replaced by another one, anything else is waited for. The
+ * Windows 2000 driver hands out no fence numbers; nothing is busy there, as before. */
+static bool rvd_fence_passed(struct rvd_winsys *ws, uint32_t fence, bool wait)
+{
+   struct rvd_fence_query q = { ws->ctx, fence, wait };
+   uint32_t done = 0;
+
+   if ((int32_t)(ws->fence_done - fence) >= 0)
+      return true;
+   if (!rvd_call(ws, RVD_FENCE, &q, sizeof(q), &done, sizeof(done)))
+      return true;                      /* a device that cannot say: do not wait for ever */
+   if (!done)
+      return false;
+   ws->fence_done = fence;
+   return true;
+}
+
 static bool rvd_resource_is_busy(struct virgl_winsys *vws, struct virgl_hw_res *res)
 {
+   if (!res->busy_fence)
+      return false;
+   if (!rvd_fence_passed(rvd_winsys(vws), res->busy_fence, false))
+      return true;
+   res->busy_fence = 0;
    return false;
 }
 
 static void rvd_resource_wait(struct virgl_winsys *vws, struct virgl_hw_res *res)
 {
+   if (res->busy_fence) {
+      rvd_fence_passed(rvd_winsys(vws), res->busy_fence, true);
+      res->busy_fence = 0;
+   }
 }
 
 static void rvd_resource_reference(struct virgl_winsys *vws, struct virgl_hw_res **dres,
@@ -261,10 +347,12 @@ static void rvd_resource_reference(struct virgl_winsys *vws, struct virgl_hw_res
    struct virgl_hw_res *old = *dres;
 
    if (pipe_reference(old ? &old->reference : NULL, sres ? &sres->reference : NULL)) {
-      if (!can_cache_resource(old->bind)) {
-         rvd_hw_res_destroy(ws, old);
+      if (!can_cache_resource(old->bind) ||
+          (!ws->nt && ws->held_cache + old->held > RVD_CACHE_LIMIT)) {
+         rvd_hw_res_destroy(ws, old);   /* (or the cache holds enough locked memory already) */
       } else {
          simple_mtx_lock(&ws->cache_mutex);
+         ws->held_cache += old->held;
          virgl_resource_cache_add(&ws->cache, &old->cache_entry);
          simple_mtx_unlock(&ws->cache_mutex);
       }
@@ -323,6 +411,11 @@ rvd_resource_create_new(struct rvd_winsys *ws, struct virgl_resource_params para
    res->ptr = buf.address;
    res->bind = params.bind;
    res->size = params.size;
+   res->held = ((bc.size + 4095) >> 12) << 12;
+   res->epoch = ws->epoch;
+   ws->held[rvd_held_kind(res->bind)] += res->held;
+   ws->held_count++;
+   rvd_held_peak(ws);
    res->format = bc.format;
    res->width = params.width;
    res->height = params.height;
@@ -357,8 +450,10 @@ rvd_resource_create(struct virgl_winsys *vws, enum pipe_texture_target target,
       simple_mtx_unlock(&ws->cache_mutex);
       if (entry) {
          struct virgl_hw_res *res = cache_entry_container_res(entry);
+         ws->held_cache -= res->held;
+         res->epoch = ws->epoch;
          pipe_reference_init(&res->reference, 1);
-         return res;
+         return res;                    /* (never a busy one: rvd_cache_entry_is_busy) */
       }
    }
    return rvd_resource_create_new(ws, params);
@@ -465,12 +560,18 @@ static struct virgl_cmd_buf *rvd_cmd_buf_create(struct virgl_winsys *vws, uint32
    return &cbuf->base;
 }
 
-static void rvd_clear_res_list(struct rvd_cmd_buf *cbuf)
+/* fence: the one queued behind the commands that named these resources, 0 when none went. */
+static void rvd_clear_res_list(struct rvd_cmd_buf *cbuf, uint32_t fence)
 {
    for (unsigned i = 0; i < cbuf->cres; i++) {
+      if (fence)
+         cbuf->res[i]->busy_fence = fence;
+      cbuf->ws->held_batch -= cbuf->res[i]->held;
       p_atomic_dec(&cbuf->res[i]->num_cs_references);
       rvd_resource_reference(&cbuf->ws->base, &cbuf->res[i], NULL);
    }
+   cbuf->held = cbuf->held_new = 0;
+   cbuf->ws->epoch++;
    cbuf->cres = 0;
    memset(cbuf->is_added, 0, sizeof(cbuf->is_added));
 }
@@ -479,7 +580,7 @@ static void rvd_cmd_buf_destroy(struct virgl_cmd_buf *_cbuf)
 {
    struct rvd_cmd_buf *cbuf = rvd_cmd_buf(_cbuf);
 
-   rvd_clear_res_list(cbuf);
+   rvd_clear_res_list(cbuf, 0);
    FREE(cbuf->res);
    FREE(cbuf->mem);
    FREE(cbuf);
@@ -534,6 +635,10 @@ static void rvd_add_res(struct rvd_cmd_buf *cbuf, struct virgl_hw_res *res)
    cbuf->hash_index[hash] = cbuf->cres;
    res->cs = cbuf;
    res->cs_index = cbuf->cres;
+   cbuf->ws->held_batch += res->held;
+   cbuf->held += res->held;
+   if (res->epoch == cbuf->ws->epoch)
+      cbuf->held_new += res->held;
    p_atomic_inc(&res->num_cs_references);
    cbuf->cres++;
 }
@@ -548,6 +653,17 @@ static void rvd_emit_res(struct virgl_winsys *vws, struct virgl_cmd_buf *_cbuf,
       cbuf->base.buf[cbuf->base.cdw++] = res->res_handle;
    if (!listed)
       rvd_add_res(cbuf, res);
+}
+
+/* Mesa asks after a draw and after an upload through a staging buffer (virgl_flush_if_heavy):
+ * should these commands go to the host now? Yes when they name more than RVD_BATCH_LIMIT of
+ * guest memory in buffers made or taken from the cache since the last commands went: those are
+ * the ones that only wait for the commands, and sending lets them go. (Whether anything else
+ * still holds a buffer does not tell: Mesa's own queue of uploads holds every chunk until the
+ * commands go.) */
+static bool rvd_cmd_buf_is_heavy(struct virgl_winsys *vws, struct virgl_cmd_buf *_cbuf)
+{
+   return !rvd_winsys(vws)->nt && rvd_cmd_buf(_cbuf)->held_new > RVD_BATCH_LIMIT;
 }
 
 static bool rvd_res_is_referenced(struct virgl_winsys *vws, struct virgl_cmd_buf *cbuf,
@@ -574,12 +690,30 @@ static bool rvd_cmd_buf_is_empty(const struct rvd_cmd_buf *cbuf)
    return true;
 }
 
+/* A line in the log each time the guest memory behind the resources passes its highest so far by
+ * 8 MB: how much, for what, and how much of it only waits (in the cache of released buffers, or
+ * for the commands that name it to be sent). */
+static void rvd_held_peak(struct rvd_winsys *ws)
+{
+   uint32_t all = ws->held[0] + ws->held[1] + ws->held[2] + ws->held[3] + ws->held[4];
+
+   if (all < ws->held_peak + (8u << 20))
+      return;
+   ws->held_peak = all;
+   RVD_LOG_ALWAYS("held %u KB for %u: vertex buffers %u KB, chunks for user vertices %u KB, constants %u KB, "
+                  "staging %u KB, textures and targets %u KB; in the cache %u KB, named by unsent "
+                  "commands %u KB\n", all >> 10, ws->held_count, ws->held[0] >> 10, ws->held[1] >> 10,
+                  ws->held[2] >> 10, ws->held[3] >> 10, ws->held[4] >> 10, ws->held_cache >> 10,
+                  ws->held_batch >> 10);
+}
+
 static int rvd_submit_cmd(struct virgl_winsys *vws, struct virgl_cmd_buf *_cbuf,
                           struct pipe_fence_handle **fence)
 {
    struct rvd_winsys *ws = rvd_winsys(vws);
    struct rvd_cmd_buf *cbuf = rvd_cmd_buf(_cbuf);
    struct rvd_submit *s = (struct rvd_submit *)cbuf->mem;
+   uint32_t queued = 0;                /* the fence behind these commands (an older VxD gives none) */
    int ret = 0;
 
    if (cbuf->base.cdw == 0)
@@ -592,7 +726,7 @@ static int rvd_submit_cmd(struct virgl_winsys *vws, struct virgl_cmd_buf *_cbuf,
       cbuf->base.cdw = 0;
       if (fence)
          *fence = rvd_fence_create();
-      rvd_clear_res_list(cbuf);
+      rvd_clear_res_list(cbuf, 0);
       return 0;
    }
    s->context = ws->ctx;
@@ -626,15 +760,194 @@ static int rvd_submit_cmd(struct virgl_winsys *vws, struct virgl_cmd_buf *_cbuf,
       RVD_LOG("submit %lu bytes, transfers of %lu texels or bytes; commands%s\n", s->bytes,
               texels, line);
    }
-   if (!rvd_call(ws, RVD_SUBMIT, s, sizeof(*s) + s->bytes, NULL, 0)) {
+   if (!rvd_call(ws, RVD_SUBMIT, s, sizeof(*s) + s->bytes, ws->nt ? NULL : &queued,
+                 ws->nt ? 0 : sizeof(queued))) {
       debug_printf("rvd: SUBMIT failed (error %lu) - expect bad rendering\n", GetLastError());
       ret = -1;
+      queued = 0;
    }
    cbuf->base.cdw = 0;
    if (fence && !ret)
       *fence = rvd_fence_create();
-   rvd_clear_res_list(cbuf);
+   rvd_clear_res_list(cbuf, queued);
    return ret;
+}
+
+/* ---- The gamma ramp ------------------------------------------------------------------------
+ * Windows hands the display driver a gamma ramp (a game's brightness setting, Quake III's
+ * overbright lighting). The card has no lookup table for a true-colour picture, so the mini-VDD
+ * keeps the ramp (RVD_GAMMA) and a picture presented from the GPU goes through it here: the
+ * copy into the shown image becomes a draw that looks each colour up in a 256 x 1 texture of
+ * the ramp. A context of its own draws it, so none of the program's state has to be kept. */
+
+/* The ramp in force, if it is not the identity. */
+static bool gamma_ramp(struct rvd_winsys *ws, struct rvd_gamma *g)
+{
+   g->on = 0;
+   return !ws->nt && rvd_call(ws, RVD_GAMMA, NULL, 0, g, sizeof(*g)) && g->on;
+}
+
+/* The context, its shaders and states, once. */
+static bool ramp_setup(struct rvd_winsys *ws, struct pipe_screen *screen)
+{
+   static const enum tgsi_semantic names[2] = { TGSI_SEMANTIC_POSITION, TGSI_SEMANTIC_GENERIC };
+   static const unsigned indexes[2] = { 0, 0 };
+   struct pipe_resource templ = {
+      .target = PIPE_TEXTURE_2D,
+      .format = PIPE_FORMAT_B8G8R8A8_UNORM,
+      .width0 = 256, .height0 = 1, .depth0 = 1, .array_size = 1,
+      .bind = PIPE_BIND_SAMPLER_VIEW,
+   };
+   struct pipe_blend_state blend = {0};
+   struct pipe_depth_stencil_alpha_state dsa = {0};
+   struct pipe_rasterizer_state rast = {0};
+   struct pipe_sampler_state sampler = {0};
+   struct pipe_sampler_view view;
+   struct pipe_context *pipe;
+   struct ureg_program *ureg;
+   struct ureg_src coord, image, lut;
+   struct ureg_dst out, c, t, r;
+   int i;
+
+   if (ws->gamma_made || ws->gamma_failed)
+      return ws->gamma_made;
+   ws->gamma_failed = true;                    /* until all of it is there */
+   pipe = ws->gamma_pipe = screen->context_create(screen, NULL, 0);
+   if (!pipe)
+      return false;
+   ws->gamma_cso = cso_create_context(pipe, 0);     /* 0: it may translate the quad's user buffer */
+   ws->gamma_lut = screen->resource_create(screen, &templ);
+   if (!ws->gamma_cso || !ws->gamma_lut)
+      return false;
+   u_sampler_view_default_template(&view, ws->gamma_lut, templ.format);
+   ws->gamma_lut_view = pipe->create_sampler_view(pipe, ws->gamma_lut, &view);
+   ws->gamma_vs = util_make_vertex_passthrough_shader(pipe, 2, names, indexes, false);
+   ureg = ureg_create(PIPE_SHADER_FRAGMENT);
+   if (!ws->gamma_lut_view || !ws->gamma_vs || !ureg)
+      return false;
+
+   /* colour = the picture's; each channel is then the ramp's entry for it */
+   coord = ureg_DECL_fs_input(ureg, TGSI_SEMANTIC_GENERIC, 0, TGSI_INTERPOLATE_LINEAR);
+   image = ureg_DECL_sampler(ureg, 0);
+   lut = ureg_DECL_sampler(ureg, 1);
+   for (i = 0; i < 2; i++)
+      ureg_DECL_sampler_view(ureg, i, TGSI_TEXTURE_2D, TGSI_RETURN_TYPE_FLOAT,
+                             TGSI_RETURN_TYPE_FLOAT, TGSI_RETURN_TYPE_FLOAT,
+                             TGSI_RETURN_TYPE_FLOAT);
+   out = ureg_DECL_output(ureg, TGSI_SEMANTIC_COLOR, 0);
+   c = ureg_DECL_temporary(ureg);
+   t = ureg_DECL_temporary(ureg);
+   r = ureg_DECL_temporary(ureg);
+   ureg_TEX(ureg, c, TGSI_TEXTURE_2D, coord, image);
+   /* the middle of each of the ramp's 256 texels */
+   ureg_MAD(ureg, c, ureg_src(c), ureg_imm1f(ureg, 255.0f / 256.0f),
+            ureg_imm1f(ureg, 0.5f / 256.0f));
+   for (i = 0; i < 3; i++) {
+      ureg_MOV(ureg, t, ureg_scalar(ureg_src(c), i));
+      ureg_TEX(ureg, r, TGSI_TEXTURE_2D, ureg_src(t), lut);
+      ureg_MOV(ureg, ureg_writemask(out, 1u << i), ureg_src(r));
+   }
+   ureg_MOV(ureg, ureg_writemask(out, TGSI_WRITEMASK_W), ureg_imm1f(ureg, 1.0f));
+   ureg_END(ureg);
+   ws->gamma_fs = ureg_create_shader_and_destroy(ureg, pipe);
+   if (!ws->gamma_fs)
+      return false;
+
+   blend.rt[0].colormask = PIPE_MASK_RGBA;
+   cso_set_blend(ws->gamma_cso, &blend);
+   cso_set_depth_stencil_alpha(ws->gamma_cso, &dsa);
+   rast.half_pixel_center = 1;
+   rast.bottom_edge_rule = 1;
+   rast.depth_clip_near = rast.depth_clip_far = 1;
+   rast.line_width = 1.0f;
+   rast.point_size = 1.0f;
+   cso_set_rasterizer(ws->gamma_cso, &rast);
+   cso_set_sample_mask(ws->gamma_cso, ~0u);
+   sampler.wrap_s = sampler.wrap_t = sampler.wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+   sampler.min_img_filter = sampler.mag_img_filter = PIPE_TEX_FILTER_NEAREST;
+   sampler.min_mip_filter = PIPE_TEX_MIPFILTER_NONE;
+   cso_single_sampler(ws->gamma_cso, PIPE_SHADER_FRAGMENT, 0, &sampler);
+   cso_single_sampler(ws->gamma_cso, PIPE_SHADER_FRAGMENT, 1, &sampler);
+   cso_single_sampler_done(ws->gamma_cso, PIPE_SHADER_FRAGMENT);
+   cso_set_vertex_shader_handle(ws->gamma_cso, ws->gamma_vs);
+   cso_set_fragment_shader_handle(ws->gamma_cso, ws->gamma_fs);
+   ws->gamma_failed = false;
+   ws->gamma_made = true;
+   return true;
+}
+
+/* color into dest through the ramp, rows as copy_to_image's blit puts them; the commands are
+ * sent and *submitted gets their fence. false: nothing shown this way, do the plain copy. */
+static bool
+copy_through_ramp(struct rvd_winsys *ws, struct pipe_context *app, struct pipe_resource *color,
+                  struct pipe_resource *dest, bool flip, const struct rvd_gamma *g,
+                  struct pipe_fence_handle **submitted)
+{
+   const float v0 = flip ? 1.0f : 0.0f, v1 = 1.0f - v0;
+   float verts[4][2][4] = {            /* position, then the picture's coordinates */
+      { { -1.0f, -1.0f, 0.0f, 1.0f }, { 0.0f, v0, 0.0f, 1.0f } },
+      { {  1.0f, -1.0f, 0.0f, 1.0f }, { 1.0f, v0, 0.0f, 1.0f } },
+      { {  1.0f,  1.0f, 0.0f, 1.0f }, { 1.0f, v1, 0.0f, 1.0f } },
+      { { -1.0f,  1.0f, 0.0f, 1.0f }, { 0.0f, v1, 0.0f, 1.0f } },
+   };
+   struct pipe_framebuffer_state fb = {0}, none = {0};
+   struct cso_velems_state ve = {0};
+   struct pipe_surface surf = {0}, *target = NULL;
+   struct pipe_sampler_view templ, *views[2] = { NULL, NULL };
+   struct pipe_context *pipe;
+   bool ok = false;
+   int i;
+
+   simple_mtx_lock(&ws->gamma_mutex);
+   if (!ramp_setup(ws, app->screen))
+      goto out;
+   pipe = ws->gamma_pipe;
+   if (ws->gamma_serial != g->serial) {        /* a new ramp into its texture: B, G, R, A bytes */
+      uint8_t texels[256][4];
+      struct pipe_box box;
+
+      for (i = 0; i < 256; i++) {
+         texels[i][0] = g->ramp[2][i];
+         texels[i][1] = g->ramp[1][i];
+         texels[i][2] = g->ramp[0][i];
+         texels[i][3] = 255;
+      }
+      u_box_2d(0, 0, 256, 1, &box);
+      pipe->texture_subdata(pipe, ws->gamma_lut, 0, PIPE_MAP_WRITE, &box, texels, 256 * 4, 0);
+      ws->gamma_serial = g->serial;
+   }
+   app->flush(app, NULL, 0);                   /* the program's drawing reaches the host first */
+   u_sampler_view_default_template(&templ, color, color->format);
+   views[0] = pipe->create_sampler_view(pipe, color, &templ);
+   views[1] = ws->gamma_lut_view;
+   surf.format = dest->format;
+   target = pipe->create_surface(pipe, dest, &surf);
+   if (views[0] && target) {
+      fb.width = dest->width0;
+      fb.height = dest->height0;
+      fb.nr_cbufs = 1;
+      fb.cbufs[0] = target;
+      cso_set_framebuffer(ws->gamma_cso, &fb);
+      cso_set_viewport_dims(ws->gamma_cso, (float)dest->width0, (float)dest->height0, false);
+      pipe->set_sampler_views(pipe, PIPE_SHADER_FRAGMENT, 0, 2, 0, false, views);
+      ve.count = 2;
+      for (i = 0; i < 2; i++) {
+         ve.velems[i].src_offset = i * 4 * sizeof(float);
+         ve.velems[i].src_stride = 8 * sizeof(float);
+         ve.velems[i].src_format = PIPE_FORMAT_R32G32B32A32_FLOAT;
+      }
+      util_draw_user_vertices(ws->gamma_cso, &ve, verts, MESA_PRIM_TRIANGLE_FAN, 4);
+      pipe->flush(pipe, submitted, 0);
+      ok = *submitted != NULL;
+      /* keep no hold on the picture or the image between presents */
+      pipe->set_sampler_views(pipe, PIPE_SHADER_FRAGMENT, 0, 0, 2, false, NULL);
+      cso_set_framebuffer(ws->gamma_cso, &none);
+   }
+   pipe_sampler_view_reference(&views[0], NULL);
+   pipe_surface_reference(&target, NULL);
+out:
+   simple_mtx_unlock(&ws->gamma_mutex);
+   return ok;
 }
 
 /* The colour buffer copied on the host into a reusable 32-bit image, made (again) at its size,
@@ -646,8 +959,10 @@ copy_to_image(struct pipe_context *pipe, struct pipe_resource *color, struct pip
               struct pipe_resource **replacement, bool flip)
 {
    struct pipe_screen *screen = pipe->screen;
+   struct rvd_winsys *ws = rvd_winsys(virgl_screen(screen)->vws);
    struct pipe_fence_handle *submitted = NULL;
    struct pipe_blit_info blit = {0};
+   struct rvd_gamma ramp;
 
    *replacement = NULL;
    if (color->screen != screen || color->target != PIPE_TEXTURE_2D || color->nr_samples > 1)
@@ -679,8 +994,12 @@ copy_to_image(struct pipe_context *pipe, struct pipe_resource *color, struct pip
    }
    blit.mask = PIPE_MASK_RGBA;
    blit.filter = PIPE_TEX_FILTER_NEAREST;
-   pipe->blit(pipe, &blit);
-   pipe->flush(pipe, &submitted, 0);
+   /* through the gamma ramp while one is in force, else the plain copy */
+   if (!gamma_ramp(ws, &ramp) ||
+       !copy_through_ramp(ws, pipe, color, dest, flip, &ramp, &submitted)) {
+      pipe->blit(pipe, &blit);
+      pipe->flush(pipe, &submitted, 0);
+   }
    if (!submitted) {        /* rvd_submit_cmd only returns a fence after the VxD accepts the commands */
       pipe_resource_reference(replacement, NULL);
       return NULL;
@@ -857,11 +1176,16 @@ static int rvd_get_fd(struct virgl_winsys *vws)
 
 static bool rvd_cache_entry_is_busy(struct virgl_resource_cache_entry *entry, void *user)
 {
-   return false;
+   struct rvd_winsys *ws = user;
+
+   return rvd_resource_is_busy(&ws->base, cache_entry_container_res(entry));
 }
 
 static void rvd_cache_entry_release(struct virgl_resource_cache_entry *entry, void *user)
 {
+   struct virgl_hw_res *res = cache_entry_container_res(entry);
+
+   ((struct rvd_winsys *)user)->held_cache -= res->held;
    rvd_hw_res_destroy(user, cache_entry_container_res(entry));
 }
 
@@ -876,10 +1200,13 @@ static void rvd_winsys_destroy(struct virgl_winsys *vws)
    struct rvd_winsys *ws = rvd_winsys(vws);
    rvd_u32 ctx = ws->ctx;
 
+   /* The gamma pass's context goes with the screen that made it (the process is ending or the
+    * driver is unloading): its objects are the host context's, which is destroyed below. */
    virgl_resource_cache_flush(&ws->cache);
    rvd_call(ws, RVD_CONTEXT_DESTROY, &ctx, sizeof(ctx), NULL, 0);
    rvd_close(ws->dev);
    simple_mtx_destroy(&ws->call_mutex);
+   simple_mtx_destroy(&ws->gamma_mutex);
    simple_mtx_destroy(&ws->cache_mutex);
    FREE(ws);
 }
@@ -917,7 +1244,11 @@ static struct virgl_winsys *rvd_winsys_create(void)
    ws->nt = nt;
    if (nt) {
       const char *present = getenv("RIPPLE_GL_PRESENT");
-      if (present) {
+      /* Not set: the display driver takes frames by host copy when the desktop is in guest
+       * memory and refuses otherwise (then the GDI path below, as with 0). */
+      if (!present)
+         ws->present_escape = RB2K_GL_MEMORY_PRESENT_ESCAPE;
+      else {
          if (!strcmp(present, "1"))
             ws->present_escape = RB2K_GL_PRESENT_ESCAPE;
          else if (!strcmp(present, "rect"))
@@ -929,6 +1260,7 @@ static struct virgl_winsys *rvd_winsys_create(void)
          ws->draw_escape = (void *)GetProcAddress(GetModuleHandleA("gdi32.dll"), "DrawEscape");
    }
    simple_mtx_init(&ws->call_mutex, mtx_plain);
+   simple_mtx_init(&ws->gamma_mutex, mtx_plain);
    if (!rvd_call(ws, RVD_GET_INFO, NULL, 0, &ws->info, sizeof(ws->info)) ||
        ws->info.version != RVD_INTERFACE_VERSION || !ws->info.virgl) {
       rvd_close(dev);
@@ -963,6 +1295,7 @@ static struct virgl_winsys *rvd_winsys_create(void)
    ws->base.resource_map = rvd_resource_map;
    ws->base.resource_wait = rvd_resource_wait;
    ws->base.resource_is_busy = rvd_resource_is_busy;
+   ws->base.cmd_buf_is_heavy = rvd_cmd_buf_is_heavy;
    ws->base.resource_create_from_handle = rvd_resource_create_from_handle;
    ws->base.resource_set_type = rvd_resource_set_type;
    ws->base.resource_get_handle = rvd_resource_get_handle;

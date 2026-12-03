@@ -35,8 +35,20 @@
  * size per vertex from the vertex program in place of pointSize. */
 #define RB2K_POINT_SPRITE 1
 #define RB2K_POINT_PER_VERTEX 2
+/* Fixed-function points whose sizes the host vertex shader works out (RB2K_D3D8_DRAW only, object
+ * space or transformed, with RB2K_POINT_PER_VERTEX): each vertex brings a size as the first
+ * component of the draw's last coordinate set (coordSets is at least 2), and the result is kept
+ * within pointRange. With RB2K_POINT_SCALED (object space only) the size is first scaled by the
+ * distance d from the eye, as D3DRS_POINTSCALEENABLE asks: viewport height x size x
+ * sqrt(1 / (A + B d + C d d)), pointScale holding A, B and C. */
+#define RB2K_POINT_SIZED 4
+#define RB2K_POINT_SCALED 8
 #define RB2K_POINT_SIZE_MAX 0x42800000UL    /* 64.0 */
 #define RB2K_DD_D3D9_DDI 256        /* the Direct3D 9 driver interface (with vertex shaders) */
+#define RB2K_DD_HOST_BUFFERS 512    /* vertex and index buffers kept on the host (with vertex shaders) */
+#define RB2K_DD_LARGE_DRAW_QUEUE 1024   /* accepts a 256 KiB payload in D3D7_DRAWS */
+#define RB2K_DD_DRAWS_AT 2048           /* accepts IOCTL_RB2K_D3D7_DRAWS_AT */
+#define RB2K_DD_TL_PACKED 4096          /* RippleTlPacked: transformed vertices are repacked field by field as before (measuring) */
 #define RB2K_DD_IOCTL(n) CTL_CODE(FILE_DEVICE_VIDEO,n,METHOD_BUFFERED,FILE_ANY_ACCESS)
 #define IOCTL_RB2K_DD_QUERY   RB2K_DD_IOCTL(0x901)
 #define IOCTL_RB2K_DD_CREATE  RB2K_DD_IOCTL(0x902)
@@ -66,7 +78,13 @@
 /* Several draws to one target: the target id, then records of a ULONG byte
  * count and an RB2K_D3D7_DRAW holding that many bytes (header and vertices). */
 #define IOCTL_RB2K_D3D7_DRAWS RB2K_DD_IOCTL(0x91e)
+/* The same request with the payload left where it is: the input names the display driver's
+ * queue. A buffered request copies its input once more, 20 MB a frame in 3DMark03's CPU Test 2.
+ * The miniport reads the queue in the calling thread, at PASSIVE_LEVEL, before it returns. */
+#define IOCTL_RB2K_D3D7_DRAWS_AT RB2K_DD_IOCTL(0x93f)
+typedef struct { const void *queue; ULONG bytes; } RB2K_D7_DRAWS_AT;
 #define RB2K_D7_DRAWS_BYTES (64UL * 1024)
+#define RB2K_D7_LARGE_DRAWS_BYTES (256UL * 1024)
 /* Direct3D 8 pixel shaders. PROGRAM takes an RB2K_D3D8_PROGRAM and returns
  * the program id; PROGRAM_FREE takes the id. A shader draw goes into the
  * same queue as an RB2K_D3D8_DRAW whose byte count has RB2K_D8_RECORD set. */
@@ -76,9 +94,15 @@
  * faces in mask are copied into the host cube texture (made when texture is 0), whose id comes back. */
 #define IOCTL_RB2K_D7_CUBE_SYNC RB2K_DD_IOCTL(0x924)
 typedef struct { ULONG texture, side, mask, images[6]; } RB2K_D7_CUBE_SYNC;
-#define RB2K_D8_PROGRAMS 48
+/* A program id is a serial number above the program's slot plus one (12 bits), so a freed id is
+ * never reused and its slot is read from it. */
+#define RB2K_D8_PROGRAMS 1024
+#define RB2K_D8_PROGRAM_SLOT_BITS 12
+#define RB2K_D8_PROGRAM_SLOT(id) (((id) & ((1UL << RB2K_D8_PROGRAM_SLOT_BITS) - 1)) - 1)
+typedef char rb2k_d8_program_slots_fit[RB2K_D8_PROGRAMS < (1UL << RB2K_D8_PROGRAM_SLOT_BITS) ? 1 : -1];
 #define RB2K_D8_PROGRAM_BYTES 8192
-#define RB2K_D8_STAGES 8            /* samplers, and texture coordinate sets */
+#define RB2K_D8_STAGES 8            /* texture coordinate sets, and the stages of the fixed-function pipeline */
+#define RB2K_D8_SAMPLERS 16         /* samplers of a pixel program (shader model 2 has s0..s15) */
 #define RB2K_D8_VERTICES 48
 #define RB2K_D8_RECORD 0x80000000UL
 /* samplers: the texture stages the program samples; text: TGSI, zero-terminated. */
@@ -108,11 +132,11 @@ typedef struct {
     ULONG stencil, stencilRef;      /* RB2K_STENCIL_ON etc.; reference, masks */
     ULONG program;
     ULONG coordSets;                /* 0..RB2K_D8_STAGES */
-    ULONG textures[RB2K_D8_STAGES], samplers[RB2K_D8_STAGES], borders[RB2K_D8_STAGES];
+    ULONG textures[RB2K_D8_SAMPLERS], samplers[RB2K_D8_SAMPLERS], borders[RB2K_D8_SAMPLERS];
     ULONG constantCount;            /* 8 for version 1 programs (16 with texbem), 32 for shader model 2 */
     ULONG constants[32][4];
     ULONG fog, fogColor, fogStart, fogEnd, fogDensity;   /* as in RB2K_D3D7_DRAW */
-    ULONG transform;                /* 0 transformed, 1 object space, 2 vertex program */
+    ULONG transform;                /* 0 transformed, 1 object space, 2 vertex program, 3 vertex program on host buffers */
     ULONG matrices[3][16];
     ULONG viewport[6];
     /* The Direct3D 9 scissor test: when scissorOn, only pixels inside the rectangle (left, top,
@@ -125,6 +149,8 @@ typedef struct {
     /* User clip planes (D3DRS_CLIPPLANEENABLE bits, IEEE planes): in clip space for vertex programs
      * (transform 2), in world space for object-space draws; pretransformed draws are not clipped. */
     ULONG clipMask, clipPlanes[6][4];
+    /* RB2K_POINT_SIZED: the smallest and largest size; RB2K_POINT_SCALED: A, B and C (IEEE). */
+    ULONG pointRange[2], pointScale[3];
     /* Lighting as in RB2K_D3D7_DRAW (object space only); specular adds
      * the lit specular colour. */
     ULONG lighting, lightCount, lightFlags, ambient, specular;
@@ -134,6 +160,74 @@ typedef struct {
 } RB2K_D3D8_DRAW;
 typedef char rb2k_d8_record_fits[RB2K_D8_VERTICES * RB2K_D8_VERTEX_WORDS(RB2K_D8_STAGES) <= RB2K_D8_RECORD_WORDS &&
     4 * RB2K_D8_VS_CONSTANTS + RB2K_D8_VERTICES * RB2K_D8_VS_VERTEX_WORDS <= RB2K_D8_RECORD_WORDS ? 1 : -1];
+
+/* ---- Vertex and index buffers kept on the host ----
+ * A program's vertex and index buffers as host buffers, so that a draw names its vertices
+ * instead of carrying them. BUFFER_CREATE takes an RB2K_D8_BUFFER_CREATE and returns the
+ * buffer's id (a serial number above its slot plus one); BUFFER_FREE takes the id.
+ *
+ * Bytes reach a buffer through upload records in the draw queue, in order with the draws: a
+ * record whose count word has RB2K_D8_UPLOAD set holds an RB2K_D8_UPLOAD_HEADER and the bytes,
+ * rounded up to whole words.
+ *
+ * A vertex program for such draws reads vertex attributes (RB_VS_ATTRIBUTES in d3d8_ps.h). It is
+ * given with VPROGRAM as an RB2K_D3D8_VPROGRAM: the elements its inputs IN[0..] are fetched from
+ * (RB_VS_ELEMENT words) before the text; the answer and PROGRAM_FREE are as for PROGRAM.
+ *
+ * A draw with transform 3 uses one: after the vertex shader's constants its record holds an
+ * RB2K_D8_BUFFER_DRAW in place of vertices, and its count is that record's count. */
+#define IOCTL_RB2K_D8_BUFFER_CREATE RB2K_DD_IOCTL(0x925)
+#define IOCTL_RB2K_D8_BUFFER_FREE RB2K_DD_IOCTL(0x926)
+#define IOCTL_RB2K_D3D8_VPROGRAM RB2K_DD_IOCTL(0x927)
+/* BUFFER_DIRECT: the display driver writes a buffer's new bytes where the host reads them, with
+ * no copy in between. It takes an RB2K_D8_BUFFER_DIRECT (buffer id and render target), attaches
+ * the buffer to the target's context and answers with an RB2K_D8_BUFFER_DIRECT_REPLY: the
+ * buffer's host resource and the miniport's open frame, which stays where it is for the
+ * driver's life. While frame->target is that render target and frame->words is not NULL, the
+ * display driver may put an inline write for that resource at frame->words + frame->count
+ * (RB2K_D7_INLINE_WRITE_WORDS header words, then the bytes in whole words, see
+ * rb_gpu_buffer_write) and add its words to frame->count, as long as the count stays within
+ * `capacity`. Such a write runs on the host before draws still waiting in the draw queue, so it
+ * is only for bytes no earlier draw reads: a stream arena's next free bytes. Both drivers run
+ * under the display's lock; the miniport changes the frame only inside a request.
+ * ERROR_NOT_SUPPORTED when it is switched off (RippleD3D7DirectUploads=0). */
+#define IOCTL_RB2K_D8_BUFFER_DIRECT RB2K_DD_IOCTL(0x928)
+typedef struct { ULONG buffer, target; } RB2K_D8_BUFFER_DIRECT;
+typedef struct { ULONG target, count; ULONG *words; } RB2K_D7_OPEN_FRAME;   /* target: an image id, 0 for none */
+typedef struct { ULONG resource, capacity; RB2K_D7_OPEN_FRAME *frame; } RB2K_D8_BUFFER_DIRECT_REPLY;
+#define RB2K_D7_INLINE_WRITE_WORDS 12
+#define RB2K_D8_BUFFERS 4096
+#define RB2K_D8_BUFFER_SLOT_BITS 13
+#define RB2K_D8_BUFFER_SLOT(id) (((id) & ((1UL << RB2K_D8_BUFFER_SLOT_BITS) - 1)) - 1)
+typedef char rb2k_d8_buffer_slots_fit[RB2K_D8_BUFFERS < (1UL << RB2K_D8_BUFFER_SLOT_BITS) ? 1 : -1];
+#define RB2K_D8_BUFFER_BYTES (64UL << 20)   /* the largest buffer */
+enum { RB2K_D8_BUFFER_VERTEX, RB2K_D8_BUFFER_INDEX, RB2K_D8_BUFFER_KINDS };
+typedef struct { ULONG bytes, kind; } RB2K_D8_BUFFER_CREATE;
+/* With the kind: a stream arena, whose bytes are all written before they are read. The miniport
+ * may hand out the host buffer of a freed one again instead of making a new one. */
+#define RB2K_D8_BUFFER_STREAM 0x100UL
+#define RB2K_D8_UPLOAD 0x40000000UL
+typedef struct { ULONG target, buffer, offset, bytes; } RB2K_D8_UPLOAD_HEADER;
+#define RB2K_D8_ELEMENTS 16
+/* An element word: the declaration type (0..7: FLOAT1..FLOAT4, D3DCOLOR, UBYTE4, SHORT2, SHORT4),
+ * the stream, and the byte offset in the stream's vertex (RB_VS_ELEMENT in d3d8_ps.h). */
+#define RB2K_D8_ELEMENT_TYPE(e) ((e) & 0xff)
+#define RB2K_D8_ELEMENT_STREAM(e) (((e) >> 8) & 0xff)
+#define RB2K_D8_ELEMENT_OFFSET(e) ((e) >> 16)
+#define RB2K_D8_STREAMS 8
+typedef struct { ULONG elementCount, elements[RB2K_D8_ELEMENTS]; char text[RB2K_D8_PROGRAM_BYTES]; } RB2K_D3D8_VPROGRAM;
+typedef struct {
+    ULONG mode;                 /* Gallium's primitive: 0 points, 1 lines, 3 line strip, 4 triangles, 5 strip, 6 fan */
+    ULONG start, count;         /* the first vertex (0 for an indexed draw), and how many vertices or indices */
+    LONG bias;                  /* indexed: added to each index */
+    ULONG minIndex, maxIndex;   /* indexed: the vertices the indices reach, before the bias */
+    /* indexSize 0: not indexed; else 2 or 4 bytes an index, read from indexOffset bytes into
+     * the index buffer on (the host has no first index apart from that). */
+    ULONG indexBuffer, indexSize, indexOffset;
+    ULONG streams;              /* a bit for each stream given */
+    struct { ULONG buffer, stride, offset; } stream[RB2K_D8_STREAMS];
+} RB2K_D8_BUFFER_DRAW;
+#define RB2K_D8_BUFFER_DRAW_WORDS (sizeof(RB2K_D8_BUFFER_DRAW) / sizeof(ULONG))
 typedef struct { ULONG clears, triangles; } RB2K_D3D7_COMPLETED;
 #define RB2K_D3D7_VERTICES 96
 /* IEEE transformed position, packed Direct3D diffuse and specular colours,

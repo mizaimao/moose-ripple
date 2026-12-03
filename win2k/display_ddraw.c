@@ -119,7 +119,7 @@ static BOOL supported(const DISPLAY *d, const DDSURFACEDESC *desc)
             ((desc->dwFlags & DDSD_HEIGHT) && desc->dwHeight != d->mode.VisScreenHeight))
             return FALSE;
     } else if (!d->gpuSurfaces || storage != DDSCAPS_OFFSCREENPLAIN ||
-               (!d->plainSurfaces && !(caps & DDSCAPS_3DDEVICE)) ||
+               (!d->plainSurfaces && !(caps & DDSCAPS_3DDEVICE) && !rb_d7_runtime8(d)) ||
                /* Textures returned above; render-to-texture is not offered. */
                (caps & ~(DDSCAPS_OFFSCREENPLAIN | DDSCAPS_VIDEOMEMORY | DDSCAPS_LOCALVIDMEM |
                          DDSCAPS_3DDEVICE)) ||
@@ -130,13 +130,22 @@ static BOOL supported(const DISPLAY *d, const DDSURFACEDESC *desc)
     if (d->mode.BitsPerPlane == 8)
         return (fmt->dwFlags & DDPF_PALETTEINDEXED8) &&
                !(fmt->dwFlags & ~(DDPF_PALETTEINDEXED8 | DDPF_RGB));
-    /* A 32-bit render target may keep alpha: the host image stores it. */
-    if (fmt->dwFlags == (DDPF_RGB | DDPF_ALPHAPIXELS) && d->mode.BitsPerPlane == 32 && (caps & DDSCAPS_3DDEVICE) &&
+    /* A 32-bit render target may keep alpha, and so may a Direct3D 8 or 9 plain surface: the
+     * host image stores it. */
+    if (fmt->dwFlags == (DDPF_RGB | DDPF_ALPHAPIXELS) && d->mode.BitsPerPlane == 32 &&
+        ((caps & DDSCAPS_3DDEVICE) || rb_d7_runtime8(d)) &&
         fmt->dwRGBAlphaBitMask == 0xff000000 && fmt->dwRBitMask == d->mode.RedMask &&
         fmt->dwGBitMask == d->mode.GreenMask && fmt->dwBBitMask == d->mode.BlueMask) return TRUE;
     return fmt->dwFlags == DDPF_RGB && fmt->dwRBitMask == d->mode.RedMask &&
            fmt->dwGBitMask == d->mode.GreenMask && fmt->dwBBitMask == d->mode.BlueMask;
 }
+
+/* On a chain without a pixel format of its own (it takes the display mode's): every surface of
+ * the chain has an alpha channel, A8R8G8B8 on an X8R8G8B8 display. A Direct3D 8 or 9 runtime
+ * sets it for a full-screen device whose back buffer format is A8R8G8B8. */
+#ifndef DDSCAPS2_ENABLEALPHACHANNEL
+#define DDSCAPS2_ENABLEALPHACHANNEL 0x20000000L
+#endif
 
 static DWORD APIENTRY can_create(PDD_CANCREATESURFACEDATA data)
 {
@@ -145,10 +154,13 @@ static DWORD APIENTRY can_create(PDD_CANCREATESURFACEDATA data)
     /* Without host-texture surfaces an offscreen surface goes to system
      * memory, where Windows' own blits are faster here. Native Direct3D
      * keeps only its render targets, depth buffers and textures on the
-     * host; plain 2D surfaces stay in system memory unless asked for. */
+     * host; plain 2D surfaces stay in system memory unless asked for. A process with a
+     * Direct3D 8 or 9 device is the exception: its runtime has no such fallback for a plain
+     * surface of the default pool, which it copies with StretchRect and fills with ColorFill. */
     if (!primary_caps(d, caps) && !flip_caps(chain_caps(d, caps)) &&
         (!d->gpuSurfaces ||
-         (!d->plainSurfaces && !(caps & (DDSCAPS_3DDEVICE | DDSCAPS_TEXTURE | DDSCAPS_ZBUFFER)))))
+         (!d->plainSurfaces && !(caps & (DDSCAPS_3DDEVICE | DDSCAPS_TEXTURE | DDSCAPS_ZBUFFER)) &&
+          !rb_d7_runtime8(d))))
         data->ddRVal = DDERR_OUTOFVIDEOMEMORY;
     else
         data->ddRVal = supported(d, data->lpDDSurfaceDesc) ? DD_OK : DDERR_INVALIDCAPS;
@@ -304,7 +316,11 @@ static DWORD APIENTRY create_surface(PDD_CREATESURFACEDATA data)
                 slot->width = g->wWidth;
                 slot->height = g->wHeight;
                 slot->chain = TRUE;
-                slot->alpha = (desc->dwFlags & DDSD_PIXELFORMAT) && (desc->ddpfPixelFormat.dwFlags & DDPF_ALPHAPIXELS);
+                /* The chain keeps alpha when it is made with a format that has it, or told so:
+                 * then the destination alpha of blending is its own, not one. */
+                slot->alpha = ((desc->dwFlags & DDSD_PIXELFORMAT) && (desc->ddpfPixelFormat.dwFlags & DDPF_ALPHAPIXELS)) ||
+                              (data->lplpSList[0]->lpSurfMore &&
+                               (data->lplpSList[0]->lpSurfMore->ddsCapsEx.dwCaps2 & DDSCAPS2_ENABLEALPHACHANNEL));
             }
             g->lPitch = desc->lPitch = d->mode.ScreenStride;
             desc->dwFlags |= DDSD_PITCH;
@@ -557,6 +573,7 @@ static HRESULT fill_page(DISPLAY *d, ULONG page, const RECTL *r, ULONG color)
     BYTE *row;
     if (d->lockedPages & (1UL << page)) return DDERR_SURFACEBUSY;
     if (!rect_inside(r, d->mode.VisScreenWidth, d->mode.VisScreenHeight)) return DDERR_INVALIDRECT;
+    if (!d->memoryPrimary) rb_memory_primary_read(d, page);    /* a held present comes before this fill */
     row = (BYTE *)d->mapping + page * d->pageBytes + r->top * d->mode.ScreenStride +
           r->left * (d->mode.BitsPerPlane / 8);
     width = r->right - r->left;
@@ -731,6 +748,8 @@ static DWORD APIENTRY lock_surface(PDD_LOCKDATA data)
         else {
             if (data->bHasRect)
                 offset = data->rArea.top * g->lPitch + data->rArea.left * (d->mode.BitsPerPlane / 8);
+            /* With the desktop in guest memory, presents may have left the page stale. */
+            rb_memory_primary_read(d, page);    /* also shows a held present of a live chain */
             /* NT supplies the user-mode view created by our DdMapMemory. */
             data->lpSurfData = (BYTE *)data->fpProcess + page * d->pageBytes + offset;
             d->lockedPages |= 1UL << page;
@@ -995,6 +1014,10 @@ BOOL APIENTRY DrvGetDirectDrawInfo(DHPDEV pdev, DD_HALINFO *info, DWORD *heapCou
     }
     d->vertexShaders = d->d3d8 && (caps.gpuSurfaces & RB2K_DD_VERTEX_SHADERS) != 0;
     d->d3d9Ddi = d->vertexShaders && (caps.gpuSurfaces & RB2K_DD_D3D9_DDI) != 0;
+    d->hostBuffers = d->vertexShaders && (caps.gpuSurfaces & RB2K_DD_HOST_BUFFERS) != 0;
+    d->largeDrawQueue = (caps.gpuSurfaces & RB2K_DD_LARGE_DRAW_QUEUE) != 0;
+    d->drawsAt = (caps.gpuSurfaces & RB2K_DD_DRAWS_AT) != 0;
+    d->tlPacked = (caps.gpuSurfaces & RB2K_DD_TL_PACKED) != 0;
     if (d->mode.BitsPerPlane != 32) caps.gpuSurfaces = 0;
     RtlZeroMemory(info, sizeof(*info));
     info->dwSize = sizeof(*info);
@@ -1036,7 +1059,7 @@ BOOL APIENTRY DrvGetDirectDrawInfo(DHPDEV pdev, DD_HALINFO *info, DWORD *heapCou
     if (d->d3dDescribed) {
         info->ddCaps.ddsCaps.dwCaps |= DDSCAPS_TEXTURE | DDSCAPS_MIPMAP;
         v->dwTextureAlign = 4;
-        rb_d7_caps(info, d->z16Render);
+        rb_d7_caps(info, d->z16Render, d->hostBuffers);
         info->dwFlags |= DDHALINFO_GETDRIVERINFOSET;
         if (d->d3d8) info->dwFlags |= RB_DDHALINFO_GETDRIVERINFO2;
         info->GetDriverInfo = driver_info;

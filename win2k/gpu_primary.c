@@ -146,7 +146,17 @@ static VP_STATUS transfer(RB2K_GPU *gpu, ULONG type, ULONG page, const RB2K_RECT
     /* The resource's backing starts at its page. */
     c.transfer.offset = ((ULONGLONG)r->top * gpu->memoryWidth + r->left) * sizeof(ULONG);
     c.transfer.stride = gpu->memoryWidth * sizeof(ULONG);
-    return send(gpu, &c, sizeof(c.transfer), NULL);
+    {
+        /* Counted as the VGA primary's present is (RB2K_QUEUE_WAIT_STATS): a read back as its
+         * transfer, an upload as its copy into the page. */
+        LONGLONG start = rb_counter_ticks(NULL);
+        VP_STATUS status = send(gpu, &c, sizeof(c.transfer), NULL);
+        if (type == VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D) {
+            gpu->queueWait.transferTicks += rb_counter_ticks(NULL) - start;
+            ++gpu->queueWait.readbacks;
+        } else gpu->queueWait.copyTicks += rb_counter_ticks(NULL) - start;
+        return status;
+    }
 }
 
 static VP_STATUS flush(RB2K_GPU *gpu, ULONG page, const RB2K_RECT *r)
@@ -158,7 +168,20 @@ static VP_STATUS flush(RB2K_GPU *gpu, ULONG page, const RB2K_RECT *r)
     c.flush.r.y = r->top;
     c.flush.r.width = r->right - r->left;
     c.flush.r.height = r->bottom - r->top;
-    return send(gpu, &c, sizeof(c.flush), NULL);
+    {
+        /* Not waited for: the host answers a flush only when its GPU has finished everything
+         * drawn into the resource and its display has taken the picture, about 2 ms a frame
+         * on the Intel host. The queue keeps the order; a flush the host refused shows as a
+         * failure at the next one. Counted as the VGA primary's page selections. */
+        LONGLONG start = rb_counter_ticks(NULL);
+        const void *request = &c;
+        ULONG bytes = sizeof(c.flush);
+        VP_STATUS status = rb_gpu_async_begin(gpu, &request, &bytes, 1);
+        if (!status && gpu->asyncFailed) { gpu->asyncFailed = FALSE; ++gpu->memoryFailures; }
+        gpu->queueWait.flipTicks += rb_counter_ticks(NULL) - start;
+        ++gpu->queueWait.flips;
+        return status;
+    }
 }
 
 /* The page's resource, made (with all of the page sent) if the host has none. A
@@ -211,9 +234,56 @@ VP_STATUS rb_memory_primary_upload(RB2K_GPU *gpu, ULONG page, const RB2K_RECT *r
     return NO_ERROR;
 }
 
+/* GDI's pending changes to the desktop's page, sent now: before anything else reads or
+ * writes the page's resource, so that the order of drawing holds. */
+static void send_pending(RB2K_GPU *gpu)
+{
+    RB2K_RECT r;
+    if (!gpu->memoryPendingSet) return;
+    r = gpu->memoryPending;
+    gpu->memoryPendingSet = FALSE;
+    if (gpu->memoryWidth) rb_memory_primary_upload(gpu, 0, &r);
+}
+
+/* A change GDI made to the desktop's page: recorded, and sent with the others a few
+ * milliseconds later (rb_memory_primary_deferred). Each upload waits for the host,
+ * so a burst of drawing costs one instead of one per call. */
+void rb_memory_primary_defer(RB2K_GPU *gpu, const RB2K_RECT *rect)
+{
+    RB2K_RECT *p = &gpu->memoryPending;
+    if (!gpu->memoryWidth || rect->left >= rect->right || rect->top >= rect->bottom) return;
+    ++gpu->memoryDeferred;
+    if (!gpu->memoryDefer) { rb_memory_primary_upload(gpu, 0, rect); return; }
+    if (!gpu->memoryPendingSet) {
+        *p = *rect;
+        gpu->memoryPendingSet = TRUE;
+    } else {
+        if (rect->left < p->left) p->left = rect->left;
+        if (rect->top < p->top) p->top = rect->top;
+        if (rect->right > p->right) p->right = rect->right;
+        if (rect->bottom > p->bottom) p->bottom = rect->bottom;
+    }
+    if (!gpu->memoryArmed) {
+        gpu->memoryArmed = TRUE;
+        rb_defer_arm(gpu->memoryDefer, 8);
+    }
+}
+
+/* The deferred worker, in a system thread: the transport's lock orders it with requests. */
+void rb_memory_primary_deferred(PVOID context)
+{
+    RB2K_GPU *gpu = context;
+    rb_lock(gpu->lock);
+    gpu->memoryArmed = FALSE;
+    send_pending(gpu);
+    rb_unlock(gpu->lock);
+}
+
 /* A Direct3D present to the desktop in memory: the host copies the frame's rectangle
- * into the page's resource, which shows it, and the same pixels come back into the
- * page for GDI (which reads them for screen copies and window moves) and for locks.
+ * into the page's resource, which shows it. Outside a flip chain the same pixels come
+ * back into the page for GDI (which reads them for screen copies and window moves).
+ * A live chain's pages are only marked stale: read back when the program locks one
+ * (rb_memory_primary_read) and when the chain ends, and the copy is not waited for.
  * No staging, so no limit below the desktop's own size, and no copy or upload in the
  * guest. to: in the pages' rows, the second page below the first. */
 VP_STATUS rb_memory_primary_present(RB2K_GPU *gpu, ULONG image, ULONG srcX, ULONG srcY, const RB2K_RECT *to)
@@ -228,18 +298,111 @@ VP_STATUS rb_memory_primary_present(RB2K_GPU *gpu, ULONG image, ULONG srcX, ULON
     r.bottom -= page * gpu->memoryHeight;
     if (r.left >= r.right || r.top >= r.bottom || r.right > gpu->memoryWidth || r.bottom > gpu->memoryHeight)
         return ERROR_INVALID_PARAMETER;
+    send_pending(gpu);
     status = ensure(gpu, page);
     if (status) return status;
     if (!rb_gpu_copy_image_rect(gpu, &result, image, *page_resource(gpu, page), srcX, srcY, r.left, r.top,
-                                r.right - r.left, r.bottom - r.top)) {
+                                r.right - r.left, r.bottom - r.top, (BOOLEAN)!gpu->memoryChain)) {
         ++gpu->memoryFailures;
         return result.status;
     }
-    status = transfer(gpu, VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D, page, &r);
-    if (!status) status = flush(gpu, page, &r);
+    if (gpu->memoryChain) {
+        gpu->memoryStale |= 1UL << page;
+        if (!page) gpu->memoryGlArea.left = gpu->memoryGlArea.right = 0;   /* all of it is stale */
+        status = NO_ERROR;
+    } else {
+        status = transfer(gpu, VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D, page, &r);
+    }
+    /* A page that is off the screen is flushed by the flip that shows it. */
+    if (!status && page == gpu->memoryVisible) status = flush(gpu, page, &r);
     if (status) { ++gpu->memoryFailures; return status; }
     ++gpu->memoryPresents;
     return NO_ERROR;
+}
+
+/* An OpenGL program's frame onto the desktop (DrvDrawEscape, display_rvd.c): its visible
+ * rectangles are copied on the host from the program's buffer into the desktop's resource,
+ * as a Direct3D present is, and nothing is waited for. The program's own read back, GDI's
+ * copy into the page and that copy's upload all fall away. The page is only marked stale:
+ * the display driver reads it back before GDI next draws or reads (rb_gl_cpu_lock). */
+VP_STATUS rb_memory_primary_gl(RB2K_GPU *gpu, const RB2K_GL_FRAME *f)
+{
+    RB2K_GPU_RESULT result;
+    RB2K_RECT all;
+    ULONG i, resource;
+    VP_STATUS status;
+    if (!gpu->memoryWidth || gpu->memoryChain || gpu->memoryVisible) return ERROR_NOT_SUPPORTED;
+    all = f->rects[0];
+    for (i = 0; i < f->count; ++i) {
+        const RB2K_RECT *r = &f->rects[i];
+        if (r->left >= r->right || r->top >= r->bottom || r->right > gpu->memoryWidth ||
+            r->bottom > gpu->memoryHeight || (__int64)r->left < f->originX || (__int64)r->top < f->originY ||
+            (__int64)r->right - f->originX > f->width || (__int64)r->bottom - f->originY > f->height)
+            return ERROR_INVALID_PARAMETER;
+        if (r->left < all.left) all.left = r->left;
+        if (r->top < all.top) all.top = r->top;
+        if (r->right > all.right) all.right = r->right;
+        if (r->bottom > all.bottom) all.bottom = r->bottom;
+    }
+    send_pending(gpu);
+    resource = *page_resource(gpu, 0);
+    status = ensure(gpu, 0);
+    if (status) return status;
+    if (resource != *page_resource(gpu, 0)) gpu->memoryGlContext = 0;   /* made again: attached to nothing */
+    if (!rb_gpu_copy_frame_rects(gpu, &result, f->context, f->source, *page_resource(gpu, 0), f->rects, f->count,
+                                 f->originX, f->originY, (BOOLEAN)(gpu->memoryGlContext != f->context))) {
+        gpu->memoryGlContext = 0;
+        ++gpu->memoryFailures;
+        return result.status;
+    }
+    gpu->memoryGlContext = f->context;
+    if (!(gpu->memoryStale & 1)) gpu->memoryGlArea = all;
+    else if (gpu->memoryGlArea.left < gpu->memoryGlArea.right) {
+        if (all.left < gpu->memoryGlArea.left) gpu->memoryGlArea.left = all.left;
+        if (all.top < gpu->memoryGlArea.top) gpu->memoryGlArea.top = all.top;
+        if (all.right > gpu->memoryGlArea.right) gpu->memoryGlArea.right = all.right;
+        if (all.bottom > gpu->memoryGlArea.bottom) gpu->memoryGlArea.bottom = all.bottom;
+    }
+    gpu->memoryStale |= 1;
+    status = flush(gpu, 0, &all);
+    if (status) { ++gpu->memoryFailures; return status; }
+    ++gpu->memoryPresents;
+    ++gpu->glStats.frames;
+    gpu->glProfile.rectangles += f->count;
+    return NO_ERROR;
+}
+
+/* A page made current again from its resource, if presents left it stale. */
+VP_STATUS rb_memory_primary_read(RB2K_GPU *gpu, ULONG page)
+{
+    RB2K_RECT all;
+    VP_STATUS status;
+    if (!gpu->memoryWidth || page > 1 || !(gpu->memoryStale & (1UL << page))) return NO_ERROR;
+    if (!page) send_pending(gpu);
+    if (!*page_resource(gpu, page) || !gpu->ready) {
+        gpu->memoryStale &= ~(1UL << page);   /* the resource went with a reset */
+        return NO_ERROR;
+    }
+    all.left = all.top = 0;
+    all.right = gpu->memoryWidth;
+    all.bottom = gpu->memoryHeight;
+    /* Only OpenGL frames since the last read: their area is enough. */
+    if (!page && gpu->memoryGlArea.left < gpu->memoryGlArea.right && gpu->memoryGlArea.right <= all.right &&
+        gpu->memoryGlArea.bottom <= all.bottom) all = gpu->memoryGlArea;
+    status = transfer(gpu, VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D, page, &all);
+    if (status) { ++gpu->memoryFailures; return status; }
+    if (!page) gpu->memoryGlArea.left = gpu->memoryGlArea.right = 0;
+    gpu->memoryStale &= ~(1UL << page);
+    return NO_ERROR;
+}
+
+/* A flip chain starts or ends. At its end the desktop's page is read back: GDI draws
+ * on it again. */
+void rb_memory_primary_chain(RB2K_GPU *gpu, BOOLEAN live)
+{
+    if (!live) rb_memory_primary_read(gpu, 0);
+    gpu->memoryChain = live;
+    if (!live) gpu->memoryStale = 0;
 }
 
 /* A flip: the page's resource on scanout 0. */
@@ -249,6 +412,7 @@ VP_STATUS rb_memory_primary_flip(RB2K_GPU *gpu, ULONG page)
     VP_STATUS status;
     if (!gpu->memoryWidth) return ERROR_NOT_READY;
     if (page > 1) return ERROR_INVALID_PARAMETER;
+    send_pending(gpu);
     status = ensure(gpu, page);
     if (status) return status;
     if (page == gpu->memoryVisible) return NO_ERROR;
@@ -266,6 +430,7 @@ VP_STATUS rb_memory_primary_flip(RB2K_GPU *gpu, ULONG page)
 void rb_memory_primary_clear_back(RB2K_GPU *gpu)
 {
     if (!gpu->memoryWidth || gpu->memoryVisible) return;
+    gpu->memoryStale &= ~2UL;
     VideoPortZeroMemory((PUCHAR)gpu->memoryPixels + page_bytes(gpu), page_bytes(gpu));
     if (gpu->memoryBack && gpu->ready) unref(gpu, gpu->memoryBack);
     gpu->memoryBack = 0;   /* made again, with all of the page, when it is used */
@@ -293,6 +458,8 @@ VP_STATUS rb_memory_primary_show(RB2K_GPU *gpu, ULONG width, ULONG height, BOOLE
     gpu->memoryResource = gpu->memoryBack = 0;
     gpu->memoryVisible = 0;
     gpu->memoryWidth = width;
+    gpu->memoryStale = 0;
+    gpu->memoryPendingSet = FALSE;   /* all of the page goes with the new resource */
     gpu->memoryHeight = height;
     status = rb_memory_primary_upload(gpu, 0, NULL);
     if (gpu->ready && old) unref(gpu, old);
@@ -310,6 +477,7 @@ void rb_memory_primary_hide(RB2K_GPU *gpu)
         else unref(gpu, gpu->memoryResource);
     }
     if (gpu->memoryBack && gpu->ready) unref(gpu, gpu->memoryBack);
+    gpu->memoryPendingSet = FALSE;
     gpu->memoryResource = gpu->memoryBack = 0;
     gpu->memoryVisible = 0;
     gpu->memoryWidth = gpu->memoryHeight = 0;

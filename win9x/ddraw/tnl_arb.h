@@ -31,7 +31,15 @@
                                difference) */
 #define TNL_ENV_TEX     (TNL_ENV_LIGHT + TNL_LIGHTS * TNL_LIGHT_SIZE)  /* 4 a stage: its texture
                                                                           matrix, columns */
-#define TNL_ENV_COUNT   (TNL_ENV_TEX + 4 * TNL_STAGES)
+#define TNL_ENV_POINT   (TNL_ENV_TEX + 4 * TNL_STAGES)  /* 2, for points scaled by distance: the size
+                                                          at distance one in pixels, its minimum and
+                                                          maximum, a tiny number; then the scale's
+                                                          A, B, C and the viewport's height */
+#define TNL_ENV_COUNT   (TNL_ENV_POINT + 2)
+
+/* The generic vertex attribute a point's own size comes in: one that stands for none of the
+   conventional arrays the program reads. */
+#define TNL_ATTR_PSIZE  6
 
 /* light kinds, as Direct3D numbers them (0: no light in that place) */
 #define TNL_POINT       1
@@ -52,6 +60,7 @@
 #define TNL_DEPTH_VIEW  0                   /* the factor from the view-space z */
 #define TNL_DEPTH_RANGE 1                   /* the distance from the eye */
 #define TNL_DEPTH_SCREEN 2                  /* the depth buffer's z (table fog) */
+#define TNL_DEPTH_W     3                   /* the clip-space w (table fog under a perspective projection) */
 
 /* texture coordinate sources: 0 none (0, 0, 0, 1); 1 + n: the vertex's set n */
 #define TNL_TEX_NORMAL     9                /* D3DTSS_TCI_CAMERASPACENORMAL */
@@ -73,6 +82,10 @@ typedef struct {
     unsigned char tex[TNL_STAGES];          /* each output's source, see above */
     unsigned char tex_size[TNL_STAGES];     /* the components of a vertex's set */
     unsigned char xform[TNL_STAGES];        /* D3DTTFF_COUNTn, | TNL_PROJECTED; 0 none */
+    unsigned char point_scale;              /* points: the size scaled by the distance from the eye
+                                               (D3DRS_POINTSCALEENABLE), written by the program */
+    unsigned char point_vertex;             /* points: each vertex brings its size (D3DFVF_PSIZE),
+                                               in the generic attribute TNL_ATTR_PSIZE */
 } TNL_KEY;
 
 #define TNL_TEXT_BYTES 12288

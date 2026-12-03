@@ -44,7 +44,10 @@ static VP_STATUS query(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
             caps->gpuSurfaces |= RB2K_DD_NATIVE_D3D7 | RB2K_DD_Z16_STORAGE | RB2K_DD_Z16_RENDER |
                                  (gpu->d3d8 ? RB2K_DD_D3D8 : 0) | (gpu->d3d8 && gpu->vertexShaders ? RB2K_DD_VERTEX_SHADERS : 0) |
                                  (gpu->d3d8 && gpu->vertexShaders && gpu->d3d9Ddi ? RB2K_DD_D3D9_DDI : 0) |
-                                 RB2K_DD_Z24S8;
+                                 (gpu->d3d8 && gpu->vertexShaders && gpu->hostBuffers ? RB2K_DD_HOST_BUFFERS : 0) |
+                                 RB2K_DD_Z24S8 | RB2K_DD_LARGE_DRAW_QUEUE |
+                                 (gpu->drawsByCopy ? 0 : RB2K_DD_DRAWS_AT) |
+                                 (gpu->tlPacked ? RB2K_DD_TL_PACKED : 0);
     }
     packet->StatusBlock->Information = sizeof(*caps);
     return NO_ERROR;
@@ -120,14 +123,69 @@ static VP_STATUS command_error(RB2K_GPU *gpu, const RB2K_GPU_RESULT *result)
     return result->status;
 }
 
-static VP_STATUS present(RB2K_GPU *gpu, const RB2K_IMAGE *image, const RB2K_DD_PRESENT *p)
+/* Frame pacing (RB2K_PACE_SEGMENT): one present has reached the screen. */
+static void pace(RB2K_GPU *gpu)
 {
+    RB2K_D7_PROFILE *p = &gpu->d7Profile;
+    RB2K_PACE_SEGMENT *s = &p->pace[p->paceSegment];
+    LONGLONG second, now = rb_counter_ticks(&second), dt = now - p->paceLast;
+    ULONG high, bucket = 0, draws = p->paceRecords - p->paceDraws;
+    BOOLEAN light = draws < RB2K_PACE_SCENE_DRAWS;
+    ULONG uploads, shaders;
+    p->paceDraws = p->paceRecords;
+    uploads = p->op[RB2K_D7_UPLOAD].calls - p->paceUploads;
+    shaders = p->shaders - p->paceShaders;
+    p->paceUploads = p->op[RB2K_D7_UPLOAD].calls;
+    p->paceShaders = p->shaders;
+    if (!p->paceLast || dt < 0 || (dt >> RB2K_PACE_GAP_SHIFT)) {
+        /* The first present of a stretch. */
+        if (s->frames && p->paceSegment + 1 < RB2K_PACE_SEGMENTS) s = &p->pace[++p->paceSegment];
+        if (!s->frames) s->start = now;
+    } else if (light || p->paceLight) {
+        ++s->lightFrames;
+        s->lightTotal += dt;
+    } else {
+        for (high = RB2K_PACE_GAP_SHIFT - 1; high >= RB2K_PACE_FIRST_SHIFT && !(dt >> high); --high) {}
+        if (high >= RB2K_PACE_FIRST_SHIFT)
+            bucket = 1 + 2 * (high - RB2K_PACE_FIRST_SHIFT) + (ULONG)((dt >> (high - 1)) & 1);
+        ++s->buckets[bucket < RB2K_PACE_BUCKETS ? bucket : RB2K_PACE_BUCKETS - 1];
+        s->total += dt;
+        if (dt > s->longest) s->longest = dt;
+        if (dt * 10 >= second) {
+            if (uploads) ++s->longUploads;
+            if (shaders) ++s->longShaders;
+            if (!uploads && !shaders) ++s->longOther;
+        }
+    }
+    ++s->frames;
+    p->paceLast = now;
+    p->paceLight = light;
+}
+
+/* A mark for the host on the debug port 0xEA (RippleFrameMarks = 1, tools/pacing): F for a
+ * program's present in a flip chain, U for a frame put on the screen. The host stamps each
+ * byte with its clock. Off unless asked for: the port write leaves the guest. */
+static void frame_mark(RB2K_GPU *gpu, UCHAR mark)
+{
+    if (gpu->frameMarks) __asm__ __volatile__("outb %0, %1" : : "a"(mark), "Nd"((USHORT)0xea));
+}
+
+/* What a present does. Asked: a program's request. Show: the newest frame of a live flip chain
+ * into the page that is off the screen, which then goes on the screen. Page: the newest frame
+ * into the page the program presented it to, for a lock. */
+enum { PresentAsked, PresentShow, PresentPage };
+
+static VP_STATUS present(RB2K_GPU *gpu, const RB2K_IMAGE *image, const RB2K_DD_PRESENT *p, ULONG mode)
+{
+    RB2K_DD_PRESENT moved;
+    ULONG page;
     RB2K_PRIMARY *primary = &gpu->primary;
     RB2K_GPU_RESULT result;
     BOOLEAN solid = !image->defined || image->uniform;
     ULONG span[64], offset, y;
     const ULONG segmentPixels = RB2K_SEGMENT_BYTES / sizeof(ULONG);
     ULONG rows;     /* in the whole mapping: a flip chain's second page lies below the first */
+    LONGLONG copy;
     if (primary->bitsPerPixel != 32 || !primary->pixels || !primary->height || !primary->width ||
         primary->pitchPixels < primary->width ||
         primary->pitchPixels > primary->bytes / sizeof(ULONG) / primary->height)
@@ -138,8 +196,55 @@ static VP_STATUS present(RB2K_GPU *gpu, const RB2K_IMAGE *image, const RB2K_DD_P
         p->width > primary->width || p->height > primary->height ||
         p->dstX > primary->width - p->width || p->dstY > rows - p->height)
         return ERROR_INVALID_PARAMETER;
+    page = p->dstY >= primary->height ? 1 : 0;
+    if (mode == PresentAsked && (gpu->chainLive || gpu->memoryChain)) {
+        /* A whole page of a live chain is paced; anything else is copied where it was asked,
+         * and that page's next flip is a real one. */
+        BOOLEAN whole = !solid && gpu->presentIntervalUs && gpu->presentDefer && !p->srcX && !p->srcY &&
+                        !p->dstX && p->dstY == page * primary->height && p->width == primary->width &&
+                        p->height == primary->height && rows >= 2 * primary->height;
+        frame_mark(gpu, 'F');
+        if (!whole) {
+            gpu->presentHeld = gpu->newestValid = FALSE;
+            gpu->cpuPage[page] = TRUE;
+        } else {
+            LONGLONG hz = 0, now = rb_counter_ticks(&hz), interval, gap;
+            gpu->presentPending = *p;
+            gpu->newestPage = page;
+            gpu->newestValid = TRUE;
+            ++gpu->presentSerial;
+            gpu->cpuPage[page] = FALSE;
+            interval = hz > 0 ? hz * gpu->presentIntervalUs / 1000000 : 0;
+            gap = now - gpu->presentPrev;
+            if (gap > interval) gap = interval;
+            gpu->presentPrev = now;
+            if (interval && gpu->presentDue && now < gpu->presentDue - gap / 2) {
+                /* Not due: of the presents around the due time, the nearest one is shown. The
+                 * newest replaces an older held one; the timer shows it if no other comes. */
+                gpu->presentHeld = TRUE;
+                ++gpu->queueWait.presentsHeld;
+                /* The timer is for a program that stops presenting: it waits a whole interval
+                 * past the due time, so that a program still running shows its next frame first
+                 * (at 93 frames a second an earlier timer put 87 on the screen). */
+                if (!gpu->presentArmed) {
+                    gpu->presentArmed = TRUE;
+                    rb_defer_arm(gpu->presentDefer, (ULONG)((gpu->presentDue + interval - now) * 1000 / hz) + 2);
+                }
+                return NO_ERROR;
+            }
+            mode = PresentShow;
+        }
+    }
+    if (mode == PresentShow) {
+        moved = *p;
+        moved.dstY = (1 - gpu->visiblePage) * primary->height;
+        p = &moved;
+    }
     if (gpu->memoryWidth && !solid) {
-        /* The desktop in guest memory: the host copies the frame (gpu_primary.c). */
+        /* The desktop in guest memory: the host copies the frame into the page's resource
+         * (gpu_primary.c), nothing is read back. A paced chain's frame goes, like on the VGA
+         * primary, into the page that is off the screen, which then goes on the screen: at the
+         * screen's rate and not once for every frame the program draws. */
         RB2K_RECT to;
         VP_STATUS status;
         to.left = p->dstX;
@@ -147,8 +252,22 @@ static VP_STATUS present(RB2K_GPU *gpu, const RB2K_IMAGE *image, const RB2K_DD_P
         to.right = p->dstX + p->width;
         to.bottom = p->dstY + p->height;
         status = rb_memory_primary_present(gpu, image->id, p->srcX, p->srcY, &to);
-        if (!status) ++gpu->presents;
-        return status;
+        if (status) return status;
+        ++gpu->presents;
+        if (mode == PresentShow) {
+            ULONG back = 1 - gpu->visiblePage;
+            LONGLONG hz = 0, now = rb_counter_ticks(&hz), interval = hz > 0 ? hz * gpu->presentIntervalUs / 1000000 : 0;
+            status = rb_memory_primary_flip(gpu, back);
+            if (status) return status;
+            gpu->visiblePage = back;
+            gpu->presentDue = !interval ? 0 : !gpu->presentDue || now - gpu->presentDue > interval ?
+                              now + interval : gpu->presentDue + interval;
+            gpu->pageSerial[back] = gpu->presentSerial;
+            gpu->presentHeld = FALSE;
+            ++gpu->queueWait.presentsShown;
+            frame_mark(gpu, 'U');
+        } else if (mode == PresentPage) gpu->pageSerial[page] = gpu->presentSerial;
+        return NO_ERROR;
     }
     if (solid) {
         ULONG i, color = image->defined ? image->color : 0;
@@ -164,6 +283,7 @@ static VP_STATUS present(RB2K_GPU *gpu, const RB2K_IMAGE *image, const RB2K_DD_P
         ++gpu->presentReadbacks;
         gpu->presentBytes += image->width * image->height * sizeof(ULONG);
     }
+    copy = rb_counter_ticks(NULL);
     for (y = 0; y < p->height; ++y) {
         PULONG dst = primary->pixels + (p->dstY + y) * primary->pitchPixels + p->dstX;
         ULONG remaining = p->width;
@@ -183,7 +303,21 @@ static VP_STATUS present(RB2K_GPU *gpu, const RB2K_IMAGE *image, const RB2K_DD_P
             remaining -= count;
         }
     }
+    if (!solid) gpu->queueWait.copyTicks += rb_counter_ticks(NULL) - copy;
     ++gpu->presents;
+    if (mode == PresentShow) {
+        ULONG back = 1 - gpu->visiblePage;
+        LONGLONG hz = 0, now = rb_counter_ticks(&hz), interval = hz > 0 ? hz * gpu->presentIntervalUs / 1000000 : 0;
+        /* Due times step by the interval, so the screen's rate is the interval's on average
+         * whatever the program's frame time; after a pause they start again from now. */
+        gpu->presentDue = !interval ? 0 : !gpu->presentDue || now - gpu->presentDue > interval ?
+                          now + interval : gpu->presentDue + interval;
+        gpu->pageSerial[back] = gpu->presentSerial;
+        gpu->presentHeld = FALSE;
+        if (gpu->selectPage) gpu->selectPage(gpu->adapter, back);
+        ++gpu->queueWait.presentsShown;
+        frame_mark(gpu, 'U');
+    } else if (mode == PresentPage) gpu->pageSerial[page] = gpu->presentSerial;
     if (gpu->memoryWidth) {
         /* The desktop in guest memory shows what the host has been sent. A flip
          * chain's second page lies below the first. */
@@ -196,6 +330,40 @@ static VP_STATUS present(RB2K_GPU *gpu, const RB2K_IMAGE *image, const RB2K_DD_P
         return rb_memory_primary_upload(gpu, page, &r);
     }
     return NO_ERROR;
+}
+
+/* Show a held present now: before anything reads or changes its image, and by the timer. */
+VP_STATUS rb_gpu_present_catch_up(RB2K_GPU *gpu)
+{
+    VP_STATUS status = NO_ERROR;
+    if (gpu->presentHeld) {
+        RB2K_DD_PRESENT p = gpu->presentPending;
+        RB2K_IMAGE *image = find_image(gpu, p.source);
+        gpu->presentHeld = FALSE;
+        gpu->presentCache = 0;
+        if (image && !image->frameFailed && gpu->ready && (gpu->chainLive || gpu->memoryChain)) {
+            status = present(gpu, image, &p, PresentShow);
+            if (!status) ++gpu->queueWait.presentsLate;
+        }
+    }
+    return status;
+}
+
+/* Before the processor reads or writes a page of a live flip chain (a lock, a colour fill):
+ * the screen gets what is held, and the page gets the frame the program last presented to it
+ * if that is the newest one (shown frames go to whichever page is off the screen, so the
+ * program's own page may not have it). The page's next flip is then a real one. */
+VP_STATUS rb_gpu_present_page(RB2K_GPU *gpu, ULONG page)
+{
+    VP_STATUS status = rb_gpu_present_catch_up(gpu);
+    if ((!gpu->chainLive && !gpu->memoryChain) || page > 1) return status;
+    if (!status && gpu->newestValid && gpu->newestPage == page && gpu->pageSerial[page] != gpu->presentSerial) {
+        RB2K_DD_PRESENT p = gpu->presentPending;
+        RB2K_IMAGE *image = find_image(gpu, p.source);
+        if (image && !image->frameFailed && gpu->ready) status = present(gpu, image, &p, PresentPage);
+    }
+    gpu->cpuPage[page] = TRUE;
+    return status;
 }
 
 /* Record a refused draw for d7draw: the step (RB2K_D7_SITE_*), its status
@@ -292,6 +460,45 @@ static BOOLEAN draw_one(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_IMAGE *imag
         return FALSE;
     }
     gpu->d7Frame.pending.triangles += d->count/3;
+    ++gpu->d7Profile.paceRecords;
+    return TRUE;
+}
+
+/* A draw from host buffers: every element of the vertex program reads a stream that is given,
+ * from a vertex buffer that holds the vertices the draw names; the indices are in an index
+ * buffer. (What the indices hold is the display driver's to check; the host's vertex fetch is
+ * bounded by the buffers.) */
+static BOOLEAN buffer_draw_valid(RB2K_GPU *gpu, const RB2K_D8_BUFFER_DRAW *b, ULONG count, ULONG vertex)
+{
+    static const UCHAR size[8] = { 4, 8, 12, 16, 4, 4, 4, 8 };
+    ULONG k, last;
+    if (!gpu->programs[vertex].elementCount || b->count != count || b->mode > 6 || b->mode == 2 ||
+        b->streams >> RB2K_D8_STREAMS || b->start > 0x7fffffff || count > 0x7fffffff - b->start ||
+        (b->indexSize && b->start)) return FALSE;
+    if (b->indexSize) {
+        RB2K_BUFFER *ib = rb_gpu_buffer(gpu, b->indexBuffer);
+        if ((b->indexSize != 2 && b->indexSize != 4) || !ib || ib->kind != RB2K_D8_BUFFER_INDEX ||
+            b->indexOffset > ib->bytes || b->start + count > (ib->bytes - b->indexOffset) / b->indexSize ||
+            b->minIndex > b->maxIndex || b->maxIndex > 0xffffff || b->bias > 0xffffff || b->bias < -0xffffff ||
+            (b->bias < 0 && b->minIndex < (ULONG)-b->bias)) return FALSE;
+        last = b->maxIndex + b->bias;
+    } else last = b->start + count - 1;
+    for (k = 0; k < RB2K_D8_STREAMS; ++k) {
+        RB2K_BUFFER *vb;
+        if (!(b->streams & (1UL << k))) continue;
+        vb = rb_gpu_buffer(gpu, b->stream[k].buffer);
+        if (!vb || vb->kind != RB2K_D8_BUFFER_VERTEX || b->stream[k].stride > 255 || b->stream[k].offset > vb->bytes) return FALSE;
+    }
+    for (k = 0; k < gpu->programs[vertex].elementCount; ++k) {
+        ULONG e = gpu->programs[vertex].elements[k], s = RB2K_D8_ELEMENT_STREAM(e), end, room;
+        RB2K_BUFFER *vb;
+        if (!(b->streams & (1UL << s))) return FALSE;
+        vb = rb_gpu_buffer(gpu, b->stream[s].buffer);
+        /* The last vertex's element ends inside the buffer. */
+        end = RB2K_D8_ELEMENT_OFFSET(e) + size[RB2K_D8_ELEMENT_TYPE(e)];
+        room = vb->bytes - b->stream[s].offset;
+        if (end > room || (b->stream[s].stride && last > (room - end) / b->stream[s].stride)) return FALSE;
+    }
     return TRUE;
 }
 
@@ -301,36 +508,45 @@ static BOOLEAN draw_one8(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_IMAGE *ima
                          const RB2K_D3D8_DRAW *d, ULONG length, VP_STATUS *status)
 {
     RB2K_IMAGE *depth = NULL;
-    RB2K_TEXTURE *textures[RB2K_D8_STAGES], alias[RB2K_D8_STAGES];
+    RB2K_TEXTURE *textures[RB2K_D8_SAMPLERS], alias[RB2K_D8_SAMPLERS];
     ULONG i, program, vertex = 0, header = FIELD_OFFSET(RB2K_D3D8_DRAW, vertices), words = 0;
     *status = ERROR_INVALID_PARAMETER;
     if (length >= header) {
         /* Vertices as the stream held them after the vertex shader's
          * constants, or the fixed layout of RB2K_D3D8_VERTEX. */
-        if (d->transform == 2)
+        if (d->transform == 3)   /* an RB2K_D8_BUFFER_DRAW after the constants */
+            words = d->vertexConstants <= RB2K_D8_VS_CONSTANTS ? 4 * d->vertexConstants + RB2K_D8_BUFFER_DRAW_WORDS : 0;
+        else if (d->transform == 2)
             words = d->vertexConstants <= RB2K_D8_VS_CONSTANTS && d->vertexWords <= RB2K_D8_VS_VERTEX_WORDS &&
                     d->count <= RB2K_D8_VERTICES ? 4 * d->vertexConstants + d->count * d->vertexWords : 0;
         else words = d->coordSets <= RB2K_D8_STAGES && d->count <= RB2K_D8_VERTICES ?
                      d->count * RB2K_D8_VERTEX_WORDS(d->coordSets) : 0;
     }
-    if (!gpu->d3d8 || length < header || !d->count || d->count > RB2K_D8_VERTICES || !words ||
+    if (!gpu->d3d8 || length < header || !d->count || (d->transform != 3 && d->count > RB2K_D8_VERTICES) || !words ||
         length != header + words * sizeof(ULONG) || d->target != image->id ||
         !rb_gpu_d8_valid(d) || image->depth16 || ((d->depthState || d->stencil) && !d->depth))
         return refuse(gpu, RB2K_D7_SITE_RECORD, *status, 0);
     *status = ERROR_INVALID_HANDLE;
-    for (program = 0; program < RB2K_D8_PROGRAMS && (!d->program || gpu->programs[program].id != d->program); ++program) {}
-    if (program == RB2K_D8_PROGRAMS || gpu->programs[program].text[0] != 'F')
+    program = RB2K_D8_PROGRAM_SLOT(d->program);
+    if (!d->program || program >= RB2K_D8_PROGRAMS || gpu->programs[program].id != d->program ||
+        gpu->programs[program].text[0] != 'F')
         return refuse(gpu, RB2K_D7_SITE_PROGRAM, *status, d->program);
-    if (d->transform == 2) {
-        for (vertex = 0; vertex < RB2K_D8_PROGRAMS && gpu->programs[vertex].id != d->vertexProgram; ++vertex) {}
-        if (vertex == RB2K_D8_PROGRAMS || gpu->programs[vertex].text[0] != 'V')
+    if (d->transform >= 2) {
+        vertex = RB2K_D8_PROGRAM_SLOT(d->vertexProgram);
+        if (!d->vertexProgram || vertex >= RB2K_D8_PROGRAMS || gpu->programs[vertex].id != d->vertexProgram ||
+            gpu->programs[vertex].text[0] != 'V')
             return refuse(gpu, RB2K_D7_SITE_PROGRAM, *status, d->vertexProgram);
     }
+    /* A program that reads attributes draws only from host buffers, and the other kind never. */
+    if (d->transform == 3 ?
+        !buffer_draw_valid(gpu, (const RB2K_D8_BUFFER_DRAW *)(d->vertices + 4 * d->vertexConstants), d->count, vertex) :
+        d->transform == 2 && gpu->programs[vertex].elementCount)
+        return refuse(gpu, RB2K_D7_SITE_PROGRAM, *status, 0x80000000UL | d->vertexProgram);
     if (d->depth) {
         depth = find_image(gpu, d->depth);
         if (!depth || !depth->depth16 || (d->stencil && !depth->stencil8)) return refuse(gpu, RB2K_D7_SITE_DEPTH, *status, 0);
     }
-    for (i = 0; i < RB2K_D8_STAGES; ++i) {
+    for (i = 0; i < RB2K_D8_SAMPLERS; ++i) {
         RB2K_TEXTURE *t;
         textures[i] = NULL;
         if (!(gpu->programs[program].samplers & (1UL << i))) continue;
@@ -350,7 +566,7 @@ static BOOLEAN draw_one8(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_IMAGE *ima
         textures[i] = t;
     }
     *status = ERROR_INVALID_PARAMETER;
-    for (i = 0; d->transform != 2 && i < d->count; ++i) {
+    for (i = 0; d->transform < 2 && i < d->count; ++i) {
         const RB2K_D3D8_VERTEX *v = (const RB2K_D3D8_VERTEX *)(d->vertices + i * RB2K_D8_VERTEX_WORDS(d->coordSets));
         if ((v->x & 0x7fffffff) >= 0x7f800000 || (v->y & 0x7fffffff) >= 0x7f800000 ||
             (v->z & 0x7fffffff) >= 0x7f800000 || !(v->rhw & 0x7fffffff) ||
@@ -361,44 +577,186 @@ static BOOLEAN draw_one8(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_IMAGE *ima
     gpu->d8Step = 0;
     if ((depth && !rb_gpu_depth_target(gpu, result, image, depth)) ||
         !rb_gpu_d8_draw(gpu, result, image, d, gpu->programs[program].text, gpu->programs[program].bytes,
-                        d->transform == 2 ? gpu->programs[vertex].text : NULL,
-                        d->transform == 2 ? gpu->programs[vertex].bytes : 0, textures)) {
+                        d->transform >= 2 ? gpu->programs[vertex].text : NULL,
+                        d->transform >= 2 ? gpu->programs[vertex].bytes : 0, textures)) {
         refuse(gpu, RB2K_D7_SITE_STEP + gpu->d8Step, result->status, result->stage);
         *status = command_error(gpu, result);
         return FALSE;
     }
     gpu->d7Frame.pending.triangles += d->count/3;
+    ++gpu->d7Profile.paceRecords;
     return TRUE;
 }
 
-/* Keep or forget the TGSI text of a pixel shader program. */
+/* An upload record of the draw queue: bytes for a host buffer, written in order with the draws. */
+static BOOLEAN upload_one(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_IMAGE *image,
+                          const RB2K_D8_UPLOAD_HEADER *u, ULONG length, VP_STATUS *status)
+{
+    RB2K_BUFFER *b;
+    *status = ERROR_INVALID_PARAMETER;
+    if (!gpu->d3d8 || length < sizeof(*u) || u->target != image->id || !u->bytes ||
+        length != sizeof(*u) + ((u->bytes + 3) & ~3UL)) return refuse(gpu, RB2K_D7_SITE_RECORD, *status, 1);
+    *status = ERROR_INVALID_HANDLE;
+    b = rb_gpu_buffer(gpu, u->buffer);
+    if (!b || u->offset > b->bytes || u->bytes > b->bytes - u->offset) return refuse(gpu, RB2K_D7_SITE_RECORD, *status, 2);
+    *status = NO_ERROR;
+    if (!rb_gpu_buffer_write(gpu, result, image, b, u->offset, u->bytes, (const UCHAR *)(u + 1))) {
+        refuse(gpu, RB2K_D7_SITE_COMMAND, result->status, result->stage);
+        *status = command_error(gpu, result);
+        return FALSE;
+    }
+    gpu->d7Profile.bufferBytes += u->bytes;
+    ++gpu->d7Profile.bufferUploads;
+    return TRUE;
+}
+
+/* Keep or forget the TGSI text of a vertex or pixel program. */
 static VP_STATUS program_request(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
 {
     const RB2K_D3D8_PROGRAM *in = packet->InputBuffer;
+    const RB2K_D3D8_VPROGRAM *vin = NULL;
+    const char *text;
     ULONG i, bytes, free = RB2K_D8_PROGRAMS;
     if (!gpu->nativeD3D7 || !gpu->ddGpuSurfaces || !gpu->d3d8) return ERROR_NOT_SUPPORTED;
     if (packet->IoControlCode == IOCTL_RB2K_D3D8_PROGRAM_FREE) {
         ULONG id;
         if (packet->InputBufferLength != sizeof(ULONG) || packet->OutputBufferLength) return ERROR_INVALID_PARAMETER;
         id = *(PULONG)packet->InputBuffer;
-        for (i = 0; i < RB2K_D8_PROGRAMS; ++i)
-            if (id && gpu->programs[i].id == id) gpu->programs[i].id = 0;
+        i = RB2K_D8_PROGRAM_SLOT(id);
+        if (id && i < RB2K_D8_PROGRAMS && gpu->programs[i].id == id) {
+            /* A colour context that made a host shader of it destroys that when it draws the
+             * slot's next program (rb_gpu_d8_draw). */
+            rb_pool_free(gpu->programs[i].text);
+            gpu->programs[i].text = NULL;
+            gpu->programs[i].id = 0;
+        }
         return NO_ERROR;
     }
-    if (packet->InputBufferLength <= sizeof(ULONG) || packet->InputBufferLength > sizeof(*in) ||
-        packet->OutputBufferLength < sizeof(ULONG) || in->samplers >> RB2K_D8_STAGES) return ERROR_INVALID_PARAMETER;
-    bytes = packet->InputBufferLength - sizeof(ULONG);
-    for (i = 0; i < bytes && in->text[i]; ++i) {}
+    if (packet->IoControlCode == IOCTL_RB2K_D3D8_VPROGRAM) {
+        /* A vertex program for host buffers: the elements its inputs are fetched from, then the text. */
+        vin = packet->InputBuffer;
+        if (packet->InputBufferLength <= FIELD_OFFSET(RB2K_D3D8_VPROGRAM, text) || packet->InputBufferLength > sizeof(*vin) ||
+            packet->OutputBufferLength < sizeof(ULONG) || !vin->elementCount || vin->elementCount > RB2K_D8_ELEMENTS)
+            return ERROR_INVALID_PARAMETER;
+        for (i = 0; i < vin->elementCount; ++i)
+            if (RB2K_D8_ELEMENT_TYPE(vin->elements[i]) > 7 || RB2K_D8_ELEMENT_STREAM(vin->elements[i]) >= RB2K_D8_STREAMS ||
+                RB2K_D8_ELEMENT_OFFSET(vin->elements[i]) > 252) return ERROR_INVALID_PARAMETER;
+        text = vin->text;
+        bytes = packet->InputBufferLength - FIELD_OFFSET(RB2K_D3D8_VPROGRAM, text);
+        if (text[0] != 'V') return ERROR_INVALID_PARAMETER;
+    } else {
+        if (packet->InputBufferLength <= sizeof(ULONG) || packet->InputBufferLength > sizeof(*in) ||
+            packet->OutputBufferLength < sizeof(ULONG) || in->samplers >> RB2K_D8_SAMPLERS) return ERROR_INVALID_PARAMETER;
+        text = in->text;
+        bytes = packet->InputBufferLength - sizeof(ULONG);
+    }
+    for (i = 0; i < bytes && text[i]; ++i) {}
     if (i == bytes || i < 4) return ERROR_INVALID_PARAMETER;
     bytes = i + 1;
-    for (i = 0; i < RB2K_D8_PROGRAMS && free == RB2K_D8_PROGRAMS; ++i) if (!gpu->programs[i].id) free = i;
+    /* The first free slot at or after the last one given: a short search while slots remain. */
+    for (i = 0; i < RB2K_D8_PROGRAMS && free == RB2K_D8_PROGRAMS; ++i) {
+        ULONG slot = (gpu->programNext + i) % RB2K_D8_PROGRAMS;
+        if (!gpu->programs[slot].id) free = slot;
+    }
     if (free == RB2K_D8_PROGRAMS) return ERROR_NOT_ENOUGH_MEMORY;
-    if (!(++gpu->programSerial & 0xffffff)) ++gpu->programSerial;
-    gpu->programs[free].id = (gpu->programSerial << 8) | (free + 1);
-    gpu->programs[free].samplers = in->samplers;
+    gpu->programs[free].text = rb_pool_alloc(bytes);
+    if (!gpu->programs[free].text) return ERROR_NOT_ENOUGH_MEMORY;
+    gpu->programNext = (free + 1) % RB2K_D8_PROGRAMS;
+    if (!(++gpu->programSerial & (0xffffffffUL >> RB2K_D8_PROGRAM_SLOT_BITS))) ++gpu->programSerial;
+    gpu->programs[free].id = (gpu->programSerial << RB2K_D8_PROGRAM_SLOT_BITS) | (free + 1);
+    gpu->programs[free].samplers = vin ? 0 : in->samplers;
     gpu->programs[free].bytes = bytes;
-    VideoPortMoveMemory(gpu->programs[free].text, (PVOID)in->text, bytes);
+    gpu->programs[free].elementCount = vin ? vin->elementCount : 0;
+    if (vin) VideoPortMoveMemory(gpu->programs[free].elements, (PVOID)vin->elements, sizeof(vin->elements));
+    VideoPortMoveMemory(gpu->programs[free].text, (PVOID)text, bytes);
     *(PULONG)packet->OutputBuffer = gpu->programs[free].id;
+    packet->StatusBlock->Information = sizeof(ULONG);
+    return NO_ERROR;
+}
+
+/* Make or free a host vertex or index buffer (IOCTL_RB2K_D8_BUFFER_CREATE, _FREE), or let the
+ * display driver write one where the host reads (IOCTL_RB2K_D8_BUFFER_DIRECT). */
+static VP_STATUS buffer_request(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
+{
+    RB2K_GPU_RESULT result;
+    const RB2K_D8_BUFFER_CREATE *in = packet->InputBuffer;
+    RB2K_BUFFER *b;
+    ULONG i, free = RB2K_D8_BUFFERS;
+    if (!gpu->nativeD3D7 || !gpu->ddGpuSurfaces || !gpu->d3d8) return ERROR_NOT_SUPPORTED;
+    if (packet->IoControlCode == IOCTL_RB2K_D8_BUFFER_FREE) {
+        if (packet->InputBufferLength != sizeof(ULONG) || packet->OutputBufferLength) return ERROR_INVALID_PARAMETER;
+        b = rb_gpu_buffer(gpu, *(PULONG)packet->InputBuffer);
+        /* A transport reset has already released it. */
+        if (!b) return NO_ERROR;
+        ++gpu->d7Profile.buffersFreed;
+        /* A stream arena's host buffer is kept for the next arena: no request to the host, and
+         * the open frame, which may draw from it, is not ended for it. */
+        for (i = 0; b->stream && !gpu->noKeptBuffers && i < RB2K_D8_KEPT; ++i) {
+            if (gpu->kept[i].buffer.id) continue;
+            gpu->kept[i].buffer = *b;
+            gpu->kept[i].buffer.handle = 0;
+            gpu->kept[i].after = gpu->fence + 2;
+            VideoPortZeroMemory(b, sizeof(*b));
+            return NO_ERROR;
+        }
+        return rb_gpu_buffer_free(gpu, &result, b, TRUE) ? NO_ERROR : command_error(gpu, &result);
+    }
+    if (packet->IoControlCode == IOCTL_RB2K_D8_BUFFER_DIRECT) {
+        const RB2K_D8_BUFFER_DIRECT *direct = packet->InputBuffer;
+        RB2K_D8_BUFFER_DIRECT_REPLY *reply = packet->OutputBuffer;
+        RB2K_IMAGE *image;
+        if (packet->InputBufferLength != sizeof(*direct) || packet->OutputBufferLength != sizeof(*reply))
+            return ERROR_INVALID_PARAMETER;
+        if (gpu->noDirectUploads) return ERROR_NOT_SUPPORTED;
+        b = rb_gpu_buffer(gpu, direct->buffer);
+        image = find_image(gpu, direct->target);
+        if (!b || !image || image->frameFailed) return ERROR_INVALID_HANDLE;
+        if (!rb_gpu_buffer_attach(gpu, &result, b, image)) return command_error(gpu, &result);
+        reply->resource = b->id;
+        reply->capacity = RB2K_D7_FRAME_WORDS;
+        reply->frame = &gpu->d7Frame.open;
+        packet->StatusBlock->Information = sizeof(*reply);
+        return NO_ERROR;
+    }
+    if (packet->InputBufferLength != sizeof(*in) || packet->OutputBufferLength < sizeof(ULONG) ||
+        !in->bytes || in->bytes > RB2K_D8_BUFFER_BYTES ||
+        (in->kind & ~RB2K_D8_BUFFER_STREAM) >= RB2K_D8_BUFFER_KINDS) return ERROR_INVALID_PARAMETER;
+    if (!gpu->ready) return ERROR_NOT_READY;
+    if (gpu->nextId == 0xffffffffUL) return ERROR_NO_MORE_ITEMS;
+    for (i = 0; i < RB2K_D8_BUFFERS && free == RB2K_D8_BUFFERS; ++i) {
+        ULONG slot = (gpu->bufferNext + i) % RB2K_D8_BUFFERS;
+        if (!gpu->buffers[slot].handle) free = slot;
+    }
+    if (free == RB2K_D8_BUFFERS) return ERROR_NOT_ENOUGH_MEMORY;
+    b = &gpu->buffers[free];
+    VideoPortZeroMemory(b, sizeof(*b));
+    if (in->kind & RB2K_D8_BUFFER_STREAM) {
+        rb_gpu_poll_scenes(gpu);
+        for (i = 0; i < RB2K_D8_KEPT; ++i) {
+            RB2K_KEPT_BUFFER *k = &gpu->kept[i];
+            if (!k->buffer.id || k->buffer.bytes != in->bytes ||
+                k->buffer.kind != (in->kind & ~RB2K_D8_BUFFER_STREAM) || k->after > gpu->fenceDone) continue;
+            *b = k->buffer;
+            VideoPortZeroMemory(k, sizeof(*k));
+            --gpu->d7Profile.buffersMade;   /* counted below; made counts host buffers */
+            break;
+        }
+    }
+    if (!b->id) {
+        b->id = ++gpu->nextId;
+        b->bytes = in->bytes;
+        b->kind = in->kind & ~RB2K_D8_BUFFER_STREAM;
+        b->stream = (in->kind & RB2K_D8_BUFFER_STREAM) != 0;
+        if (!rb_gpu_buffer_create(gpu, &result, b)) {
+            VideoPortZeroMemory(b, sizeof(*b));
+            return command_error(gpu, &result);
+        }
+    }
+    gpu->bufferNext = (free + 1) % RB2K_D8_BUFFERS;
+    if (!(++gpu->bufferSerial & (0xffffffffUL >> RB2K_D8_BUFFER_SLOT_BITS))) ++gpu->bufferSerial;
+    b->handle = (gpu->bufferSerial << RB2K_D8_BUFFER_SLOT_BITS) | (free + 1);
+    ++gpu->d7Profile.buffersMade;
+    *(PULONG)packet->OutputBuffer = b->handle;
     packet->StatusBlock->Information = sizeof(ULONG);
     return NO_ERROR;
 }
@@ -409,10 +767,31 @@ static VP_STATUS image_request(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
     RB2K_IMAGE *image;
     RB2K_GPU_RESULT result;
     BOOLEAN success;
+    VIDEO_REQUEST_PACKET at;
+    if (packet->IoControlCode == IOCTL_RB2K_D3D7_DRAWS_AT) {
+        /* The draws request with its payload in the display driver's own queue: from here on it
+         * is that request. The address must be a kernel one; the display driver is the only
+         * caller and waits for this to return. */
+        const RB2K_D7_DRAWS_AT *where = packet->InputBuffer;
+        if (packet->InputBufferLength != sizeof(*where) || packet->OutputBufferLength ||
+            (ULONG_PTR)where->queue < 0x80000000UL || where->bytes < sizeof(id)) return ERROR_INVALID_PARAMETER;
+        at = *packet;
+        at.IoControlCode = IOCTL_RB2K_D3D7_DRAWS;
+        at.InputBuffer = (PVOID)where->queue;
+        at.InputBufferLength = where->bytes;
+        packet = &at;
+    }
     if (packet->InputBufferLength < sizeof(id)) return ERROR_INVALID_PARAMETER;
     id = *(PULONG)packet->InputBuffer;
     image = find_image(gpu, id);
     if (!image) return ERROR_INVALID_HANDLE;
+    /* The newest frame of a flip chain is shown, if it is held, before anything else touches
+     * its image; after that the image no longer is that frame. */
+    if (gpu->newestValid && gpu->presentPending.source == id && packet->IoControlCode != IOCTL_RB2K_DD_PRESENT) {
+        VP_STATUS held = rb_gpu_present_catch_up(gpu);
+        gpu->newestValid = FALSE;
+        if (held && packet->IoControlCode != IOCTL_RB2K_DD_DESTROY) return held;
+    }
     /* Depth with stencil is never read or written by the processor. */
     if (image->stencil8 && packet->IoControlCode != IOCTL_RB2K_DD_DESTROY) return ERROR_NOT_SUPPORTED;
     if (image->depth16 && packet->IoControlCode != IOCTL_RB2K_DD_READ &&
@@ -457,15 +836,16 @@ static VP_STATUS image_request(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
             /* After the target id: byte count, record, until the end. */
             const UCHAR *p = (const UCHAR *)packet->InputBuffer + sizeof(ULONG);
             ULONG left = packet->InputBufferLength - sizeof(ULONG);
-            if (packet->InputBufferLength > RB2K_D7_DRAWS_BYTES + sizeof(ULONG) || !left)
+            if (packet->InputBufferLength > RB2K_D7_LARGE_DRAWS_BYTES + sizeof(ULONG) || !left)
                 return ERROR_INVALID_PARAMETER;
             while (left) {
                 ULONG length, kind;
                 if (left < sizeof(ULONG)) return ERROR_INVALID_PARAMETER;
-                kind = *(const ULONG *)p & RB2K_D8_RECORD;
-                length = *(const ULONG *)p & ~RB2K_D8_RECORD;
+                kind = *(const ULONG *)p & (RB2K_D8_RECORD | RB2K_D8_UPLOAD);
+                length = *(const ULONG *)p & ~(RB2K_D8_RECORD | RB2K_D8_UPLOAD);
                 if (length > left - sizeof(ULONG) || length & 3) return ERROR_INVALID_PARAMETER;
-                if (kind ? !draw_one8(gpu, &result, image, (const RB2K_D3D8_DRAW *)(p + sizeof(ULONG)), length, &status)
+                if (kind == RB2K_D8_UPLOAD ? !upload_one(gpu, &result, image, (const RB2K_D8_UPLOAD_HEADER *)(p + sizeof(ULONG)), length, &status) :
+                    kind ? !draw_one8(gpu, &result, image, (const RB2K_D3D8_DRAW *)(p + sizeof(ULONG)), length, &status)
                          : !draw_one(gpu, &result, image, (const RB2K_D3D7_DRAW *)(p + sizeof(ULONG)), length, &status))
                     return status;
                 p += sizeof(ULONG) + length;
@@ -610,18 +990,30 @@ static VP_STATUS image_request(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
     case IOCTL_RB2K_DD_PRESENT:
         if (packet->InputBufferLength != sizeof(RB2K_DD_PRESENT) || packet->OutputBufferLength)
             return ERROR_INVALID_PARAMETER;
-        return present(gpu, image, packet->InputBuffer);
+        {
+            VP_STATUS shown = present(gpu, image, packet->InputBuffer, PresentAsked);
+            if (!shown) pace(gpu);
+            return shown;
+        }
     case IOCTL_RB2K_DD_DESTROY:
         if (packet->InputBufferLength != sizeof(id) || packet->OutputBufferLength)
             return ERROR_INVALID_PARAMETER;
-        if (image->depthOwner && !rb_gpu_depth_target(gpu, &result, image->depthOwner, NULL))
-            return command_error(gpu, &result);
+        /* A depth buffer leaves every target that still has it. */
+        while (image->depthOwner)
+            if (!rb_gpu_depth_target(gpu, &result, image->depthOwner, NULL)) return command_error(gpu, &result);
         if (image->depthBuffer && !rb_gpu_depth_target(gpu, &result, image, NULL))
+            return command_error(gpu, &result);
+        /* Another target's open frame may sample this image as a texture: its draws go to the
+         * host before the image does (as in rb_gpu_texture_free). */
+        if (gpu->d7Frame.target && gpu->d7Frame.target != image && !rb_gpu_frame_flush(gpu, &result))
             return command_error(gpu, &result);
         success = rb_gpu_destroy_image(gpu, &result, id);
         if (success) {
             rb_gpu_slot_forget(gpu, image);
             VideoPortZeroMemory(image, sizeof(*image));
+            /* The last image has gone (a program closed its Direct3D device): what is presented next
+             * starts a new stretch of the frame pacing counts. */
+            if (gpu->imageCount == 1) gpu->d7Profile.paceLast = 0;
             if (!--gpu->imageCount && !rb_gpu_held(gpu)) return rb_gpu_stop(gpu);
         }
         break;
@@ -654,7 +1046,7 @@ static VP_STATUS texture_request(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
         t = rb_gpu_texture(gpu, *(PULONG)packet->InputBuffer);
         /* A transport reset has already released it. */
         if (!t) return NO_ERROR;
-        return rb_gpu_texture_free(gpu, &result, t) ? NO_ERROR : command_error(gpu, &result);
+        return rb_gpu_texture_free(gpu, &result, t, TRUE) ? NO_ERROR : command_error(gpu, &result);
     }
     if (packet->InputBufferLength < sizeof(*in) || packet->OutputBufferLength < sizeof(ULONG))
         return ERROR_INVALID_PARAMETER;
@@ -710,7 +1102,7 @@ static VP_STATUS texture_request(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
         if (in->depth > 1) size *= in->depth;
         if (gpu->nextId == 0xffffffffUL) return ERROR_NO_MORE_ITEMS;
         for (i = 0; i < RB2K_D7_TEXTURES && gpu->textures[i].id; ++i) {}
-        if (i == RB2K_D7_TEXTURES || size > RB2K_D7_TEXEL_BUDGET - gpu->textureBytes)
+        if (i == RB2K_D7_TEXTURES || size > gpu->textureBudget - gpu->textureBytes)
             return ERROR_NOT_ENOUGH_MEMORY;
         t = &gpu->textures[i];
         t->id = ++gpu->nextId;
@@ -762,7 +1154,7 @@ static VP_STATUS cube_sync(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
         ULONG i, size = in->side * in->side * 4 * 6;
         if (gpu->nextId == 0xffffffffUL) return ERROR_NO_MORE_ITEMS;
         for (i = 0; i < RB2K_D7_TEXTURES && gpu->textures[i].id; ++i) {}
-        if (i == RB2K_D7_TEXTURES || size > RB2K_D7_TEXEL_BUDGET - gpu->textureBytes) return ERROR_NOT_ENOUGH_MEMORY;
+        if (i == RB2K_D7_TEXTURES || size > gpu->textureBudget - gpu->textureBytes) return ERROR_NOT_ENOUGH_MEMORY;
         t = &gpu->textures[i];
         t->id = ++gpu->nextId;
         t->width = t->height = in->side;
@@ -819,9 +1211,22 @@ VP_STATUS rb_gpu_surface_io(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
         }
     } else if (packet->IoControlCode == IOCTL_RB2K_D3D7_PROFILE) {
         status = ERROR_INVALID_PARAMETER;
-        if (!packet->InputBufferLength && packet->OutputBufferLength == sizeof(gpu->d7Profile)) {
+        if (!packet->InputBufferLength && packet->OutputBufferLength == sizeof(gpu->psConstantStats)) {
+            VideoPortMoveMemory(packet->OutputBuffer, &gpu->psConstantStats, sizeof(gpu->psConstantStats));
+            packet->StatusBlock->Information = sizeof(gpu->psConstantStats);
+            status = NO_ERROR;
+        } else if (!packet->InputBufferLength && packet->OutputBufferLength == sizeof(gpu->queueWait)) {
+            rb_counter_ticks(&gpu->queueWait.frequency);
+            VideoPortMoveMemory(packet->OutputBuffer, &gpu->queueWait, sizeof(gpu->queueWait));
+            packet->StatusBlock->Information = sizeof(gpu->queueWait);
+            status = NO_ERROR;
+        } else if (!packet->InputBufferLength && packet->OutputBufferLength == sizeof(gpu->d7Profile)) {
             rb_counter_ticks(&gpu->d7Profile.frequency);
             gpu->d7Profile.codeAt = (ULONG)(ULONG_PTR)rb_gpu_frame_reserve;
+            gpu->d7Profile.memoryPresents = gpu->memoryPresents;
+            gpu->d7Profile.memoryFailures = gpu->memoryFailures;
+            gpu->d7Profile.memoryStale = gpu->memoryStale;
+            gpu->d7Profile.memoryChain = gpu->memoryChain;
             VideoPortMoveMemory(packet->OutputBuffer, &gpu->d7Profile, sizeof(gpu->d7Profile));
             packet->StatusBlock->Information = sizeof(gpu->d7Profile);
             status = NO_ERROR;
@@ -839,7 +1244,8 @@ VP_STATUS rb_gpu_surface_io(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
         case IOCTL_RB2K_D3D7_CLEAR:
         case IOCTL_RB2K_D3D7_ZCLEAR: op = RB2K_D7_CLEAR; break;
         case IOCTL_RB2K_D3D7_DRAW:
-        case IOCTL_RB2K_D3D7_DRAWS: op = RB2K_D7_DRAW; break;
+        case IOCTL_RB2K_D3D7_DRAWS:
+        case IOCTL_RB2K_D3D7_DRAWS_AT: op = RB2K_D7_DRAW; break;
         case IOCTL_RB2K_DD_READ: op = RB2K_D7_READ; break;
         case IOCTL_RB2K_DD_PRESENT: op = RB2K_D7_PRESENT; break;
         case IOCTL_RB2K_DD_WRITE:
@@ -852,8 +1258,11 @@ VP_STATUS rb_gpu_surface_io(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
         if (packet->IoControlCode == IOCTL_RB2K_D3D7_TEXTURE ||
             packet->IoControlCode == IOCTL_RB2K_D3D7_TEXTURE_FREE) status = texture_request(gpu, packet);
         else if (packet->IoControlCode == IOCTL_RB2K_D7_CUBE_SYNC) status = cube_sync(gpu, packet);
-        else if (packet->IoControlCode == IOCTL_RB2K_D3D8_PROGRAM ||
+        else if (packet->IoControlCode == IOCTL_RB2K_D3D8_PROGRAM || packet->IoControlCode == IOCTL_RB2K_D3D8_VPROGRAM ||
                  packet->IoControlCode == IOCTL_RB2K_D3D8_PROGRAM_FREE) status = program_request(gpu, packet);
+        else if (packet->IoControlCode == IOCTL_RB2K_D8_BUFFER_CREATE ||
+                 packet->IoControlCode == IOCTL_RB2K_D8_BUFFER_FREE ||
+                 packet->IoControlCode == IOCTL_RB2K_D8_BUFFER_DIRECT) status = buffer_request(gpu, packet);
         else status = image_request(gpu, packet);
         if (status && !gpu->d7Profile.requestFailures++) {
             gpu->d7Profile.firstRequest = packet->IoControlCode;
@@ -875,6 +1284,7 @@ VP_STATUS rb_gpu_surface_reset(RB2K_GPU *gpu)
 {
     VP_STATUS status, frameStatus = NO_ERROR;
     if (VideoPortInterlockedExchange(&gpu->busy, 1)) return ERROR_BUSY;
+    gpu->presentHeld = gpu->newestValid = FALSE;
     /* Mode changes lose these DirectDraw surfaces even if the transport
      * survives for an OpenGL client. Finish submitted scenes first. */
     if (gpu->d7Frame.target) {
@@ -902,8 +1312,11 @@ VP_STATUS rb_gpu_surface_reset(RB2K_GPU *gpu)
         }
         gpu->imageCount = 0;
         for (slot = 0; slot < RB2K_D7_TEXTURES; ++slot)
-            if (gpu->ready && gpu->textures[slot].id) rb_gpu_texture_free(gpu, &result, &gpu->textures[slot]);
+            if (gpu->ready && gpu->textures[slot].id) rb_gpu_texture_free(gpu, &result, &gpu->textures[slot], FALSE);
         rb_gpu_texture_forget(gpu);
+        for (slot = 0; slot < RB2K_D8_BUFFERS; ++slot)
+            if (gpu->ready && gpu->buffers[slot].handle) rb_gpu_buffer_free(gpu, &result, &gpu->buffers[slot], FALSE);
+        rb_gpu_buffer_forget(gpu);
         /* Only a transport timeout leaves a reset to do. */
         status = gpu->ready ? NO_ERROR : rb_gpu_stop(gpu);
     } else {

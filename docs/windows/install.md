@@ -48,9 +48,16 @@ example:
 
 ```
 qemu-system-x86_64 -accel kvm -machine q35 -cpu host -smp 4 -m 4G \
-    -vga none -device virtio-vga-gl -display sdl,gl=on \
+    -vga none -device virtio-vga-gl,ioeventfd=on -display sdl,gl=on \
     -drive file=win7.qcow2,if=ide
 ```
+
+`ioeventfd=on` lets a notification from the guest return at once instead of waiting for QEMU;
+the device's default is off. It is in every QEMU line we recommend because it is worth 5 to 7%
+in 3DMark03's CPU tests on Windows XP and about 2% on Windows 98 (KVM). On Vista and 7 its
+gain is not measured with a benchmark: this driver already sends its notifications from a
+thread of its own, and in one batch test on Windows 7 the setting made no difference worth
+naming ([kmd-port-notes.md](kmd-port-notes.md), "chosen by their cost"). It does no harm.
 
 `egl-headless` with a VNC display runs without a window. On Proxmox VE the
 display type is `virtio-gl` (`vga: virtio-gl`). In UTM choose the display

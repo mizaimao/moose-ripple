@@ -17,7 +17,7 @@
 
 enum {
     PixelSurface = 1, CreateWords = 1 + VIRGL_OBJ_SURFACE_SIZE,
-    PipeTexture2D = 2, PipeTexture3D = 3, PipeTextureCube = 4, PipeClearColor0 = 1 << 2
+    PipeBuffer = 0, PipeTexture2D = 2, PipeTexture3D = 3, PipeTextureCube = 4, PipeClearColor0 = 1 << 2
 };
 
 /* Each texture has a private context, so its surface object is always 1. */
@@ -160,24 +160,35 @@ static BOOLEAN fenced(RB2K_GPU *gpu, RB2K_GPU_RESULT *result,
 /* Every packet of a frame is queued without waiting; the host runs them
  * in order. The last one carries the frame's work counts, and with
  * RippleD3D7WaitCurrent set the frame is waited for. */
+static BOOLEAN submit_frame_as(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, BOOLEAN last, BOOLEAN fenced);
+
 static BOOLEAN submit_frame(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, BOOLEAN last)
+{
+    return submit_frame_as(gpu, r, last, last);
+}
+
+/* fenced: the packet's answer waits for the host GPU (a frame's end); otherwise the host
+ * answers when it has read it, which keeps the order and makes nobody wait for the GPU. */
+static BOOLEAN submit_frame_as(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, BOOLEAN last, BOOLEAN fenced)
 {
     static const RB2K_D3D7_COMPLETED none;
     RB2K_IMAGE *target = gpu->d7Frame.target;
     BOOLEAN ok;
-    if (!gpu->d7Frame.count) return TRUE;
+    if (!gpu->d7Frame.open.count) return TRUE;
     r->stage = RB2K_STAGE_TRANSFER;
-    r->status = rb_gpu_submit_scene(gpu, gpu->d7Frame.words, gpu->d7Frame.count,
-                                    last ? &gpu->d7Frame.pending : &none, last);
+    r->status = rb_gpu_submit_scene(gpu, gpu->d7Frame.open.count, last ? &gpu->d7Frame.pending : &none, fenced);
     ok = r->status == NO_ERROR;
-    if (ok && last && gpu->d7WaitCurrent) {
+    /* The next packet's words are in another buffer. */
+    gpu->d7Frame.open.words = ok && !last ? rb_gpu_scene_words(gpu) : NULL;
+    if (ok && last && fenced && gpu->d7WaitCurrent) {
         r->status = rb_gpu_wait_image(gpu, target);
         ok = r->status == NO_ERROR;
     }
-    gpu->d7Frame.count = 0;
+    gpu->d7Frame.open.count = 0;
     if (last || !ok) {
         if (!ok) target->frameFailed = TRUE;
         gpu->d7Frame.target = NULL;
+        gpu->d7Frame.open.target = 0;
         gpu->d7Frame.pending.clears = gpu->d7Frame.pending.triangles = 0;
     }
     return ok;
@@ -192,7 +203,7 @@ BOOLEAN rb_gpu_frame_flush(RB2K_GPU *gpu, RB2K_GPU_RESULT *r)
  * writes all of them before its next frame request. */
 ULONG *rb_gpu_frame_reserve(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image, ULONG count)
 {
-    const ULONG capacity = sizeof(gpu->d7Frame.words)/sizeof(ULONG);
+    const ULONG capacity = RB2K_D7_FRAME_WORDS;
     ULONG *words;
     if (!count || count > capacity || image->frameFailed) {
         r->status = ERROR_INVALID_DATA;
@@ -200,10 +211,34 @@ ULONG *rb_gpu_frame_reserve(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image
         return NULL;
     }
     if (gpu->d7Frame.target != image && !rb_gpu_frame_flush(gpu, r)) return NULL;
-    if (count > capacity-gpu->d7Frame.count && !submit_frame(gpu, r, FALSE)) return NULL;
-    words = gpu->d7Frame.words + gpu->d7Frame.count;
-    gpu->d7Frame.count += count;
+    if (count > capacity-gpu->d7Frame.open.count && !submit_frame(gpu, r, FALSE)) return NULL;
+    /* Send what the frame has so far, so that the host runs it while the guest builds the
+     * rest, but only to a host that has taken every earlier packet: a notification to a busy
+     * QEMU stands still until it is done, and a frame cut into many small packets pays that
+     * each time (CPU Test 2 fell from 33 to 21 fps without this condition). The words asked
+     * for here stay behind for the frame's last, fenced packet. */
+    if (gpu->d7EarlyWords && gpu->d7Frame.open.count >= gpu->d7EarlyWords) {
+        if (gpu->d7Flight.pending) {
+            r->stage = RB2K_STAGE_TRANSFER;
+            r->status = rb_gpu_poll_scenes(gpu);
+            if (r->status) return NULL;
+        }
+        /* The previous frame's fenced end may still be in flight (a frame no longer waits for
+         * it at its start): the host has read that one and waits for the GPU. */
+        if (!gpu->d7Flight.pending || (!gpu->earlyIdleOnly && rb_gpu_scenes_only_fenced(gpu))) {
+            if (!submit_frame(gpu, r, FALSE)) return NULL;
+            ++gpu->queueWait.earlySubmits;
+        }
+    }
+    if (!gpu->d7Frame.open.words && !(gpu->d7Frame.open.words = rb_gpu_scene_words(gpu))) {
+        r->status = ERROR_NOT_ENOUGH_MEMORY;
+        r->stage = RB2K_STAGE_TRANSFER;
+        return NULL;
+    }
+    words = gpu->d7Frame.open.words + gpu->d7Frame.open.count;
+    gpu->d7Frame.open.count += count;
     gpu->d7Frame.target = image;
+    gpu->d7Frame.open.target = image->id;
     return words;
 }
 
@@ -255,6 +290,15 @@ BOOLEAN rb_gpu_order_image(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image)
     return gpu->d7Frame.target != writer || rb_gpu_frame_flush(gpu, r);
 }
 
+/* Queue what the image's open frame has, as that frame's end but without a fence: for the few
+ * commands that follow a frame already ended (a depth buffer leaving the target). The host runs
+ * them in queue order, and making another context current flushes this one's drawing, so
+ * whatever comes next in another context sees it done. */
+static BOOLEAN close_image(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image)
+{
+    return gpu->d7Frame.target != image || submit_frame_as(gpu, r, TRUE, FALSE);
+}
+
 /* One view belongs to one colour context. Rebinding retires the old view
  * before reusing its handle or attaching its resource in a different context.
  * Repeated frames using the same pair add neither a submit nor a wait. */
@@ -282,19 +326,38 @@ BOOLEAN rb_gpu_depth_target(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *color
         r->stage = RB2K_STAGE_ATTACH;
         return FALSE;
     }
-    if (old == depth) return TRUE;
+    if (old == depth) {
+        if (depth) depth->depthOwner = color;   /* the context that draws into it now */
+        return TRUE;
+    }
     if (old) {
+        /* This target takes another depth buffer, or none. The detach is answered in queue
+         * order, after the target's commands, so the frame is only queued, not waited for
+         * (RippleDepthMoveWait = 1 waits for it on the GPU as before). */
         if (!rb_gpu_frame_words(gpu, r, color, release, sizeof(release)/sizeof(*release)) ||
-            !rb_gpu_sync_image(gpu, r, color) ||
+            !(gpu->depthMoveWait ? rb_gpu_sync_image(gpu, r, color) : close_image(gpu, r, color)) ||
             !context_resource(gpu, r, color->id, old->id, FALSE, RB2K_STAGE_CLEANUP)) {
             gpu->ready = FALSE;
             return FALSE;
         }
-        old->depthOwner = NULL;
         color->depthBuffer = NULL;
+        if (old->depthOwner == color) {
+            /* Another target may still have it (below): that one is its writer now. */
+            ULONG slot;
+            old->depthOwner = NULL;
+            for (slot = 0; slot < RB2K_DD_SLOTS; ++slot)
+                if (gpu->images[slot].id && gpu->images[slot].depthBuffer == old) old->depthOwner = &gpu->images[slot];
+        }
     }
     if (!depth) return TRUE;
-    if (depth->depthOwner && !rb_gpu_depth_target(gpu, r, depth->depthOwner, NULL)) return FALSE;
+    /* A depth buffer stays with every colour target that has used it: each context has its own
+     * view of it, and the host draws in queue order, so two targets drawing into it in turn (a
+     * flip chain's back buffers, a texture target in between) need nothing done when the turn
+     * changes. Taking it away from the other target first cost a detach and an attach, both
+     * waited for, which made every frame stand until the host had read the one before, and
+     * before that a wait for the GPU: 2.2 of 5.4 ms a frame in 3DMark03's Battle of Proxycon.
+     * RippleDepthMoveWait = 1 takes it away as before. */
+    if (gpu->depthMoveWait && depth->depthOwner && !rb_gpu_depth_target(gpu, r, depth->depthOwner, NULL)) return FALSE;
     if (!rb_gpu_prepare_target(gpu, r, color) ||
         !context_resource(gpu, r, color->id, depth->id, TRUE, RB2K_STAGE_ATTACH)) return FALSE;
     attach[2] = depth->id;
@@ -443,6 +506,8 @@ static BOOLEAN transfer_rows(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG conte
     ULONG bytes = rowBytes * dataRows;
     ULONG count = (bytes + RB2K_SEGMENT_BYTES - 1) / RB2K_SEGMENT_BYTES;
     ULONG i, used = sizeof(backing.attach) + count * sizeof(backing.entries[0]);
+    BOOLEAN timed = ordered && !upload;     /* a present's readback */
+    LONGLONG mark = 0;
     result->stage = RB2K_STAGE_BACKING;
     result->status = rb_gpu_reserve_staging(gpu, bytes);
     if (result->status) return FALSE;
@@ -463,7 +528,13 @@ static BOOLEAN transfer_rows(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG conte
     }
     if (upload && pitch != rowBytes)
         copy_rows(gpu, upload, pitch, rowBytes, dataRows, FALSE);
+    if (timed) mark = rb_counter_ticks(NULL);
     if (!send_request(gpu, result, &backing, used, RB2K_STAGE_BACKING)) return FALSE;
+    if (timed) {
+        LONGLONG now = rb_counter_ticks(NULL);
+        gpu->queueWait.attachTicks += now - mark;
+        mark = now;
+    }
     begin_request(&request, upload ? VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D :
         VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D, context);
     request.transfer.resource_id = resource;
@@ -477,9 +548,19 @@ static BOOLEAN transfer_rows(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG conte
     request.transfer.stride = rowBytes;
     if (ordered && !upload ? !send_request(gpu, result, &request.hdr, sizeof(request.transfer), RB2K_STAGE_TRANSFER) :
         !fenced(gpu, result, &request.hdr, sizeof(request.transfer), RB2K_STAGE_TRANSFER)) return FALSE;
+    if (timed) {
+        LONGLONG now = rb_counter_ticks(NULL);
+        gpu->queueWait.transferTicks += now - mark;
+        mark = now;
+    }
     begin_request(&request, VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING, 0);
     request.detach.resource_id = resource;
-    return send_request(gpu, result, &request, sizeof(request.detach), RB2K_STAGE_BACKING);
+    if (!send_request(gpu, result, &request, sizeof(request.detach), RB2K_STAGE_BACKING)) return FALSE;
+    if (timed) {
+        gpu->queueWait.detachTicks += rb_counter_ticks(NULL) - mark;
+        ++gpu->queueWait.readbacks;
+    }
+    return TRUE;
 }
 
 static BOOLEAN transfer_box(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG context, ULONG resource,
@@ -736,6 +817,41 @@ BOOLEAN rb_gpu_copy_rects(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG destinat
     return ok;
 }
 
+/* Rectangles of a buffer that lives in another context (an OpenGL program's frame) into a
+ * resource without one (the desktop in guest memory): the copies run in the buffer's
+ * context, after its drawing. attach: the destination is not attached to that context yet
+ * (it then stays attached, until either goes). The host has queued the copies at the return;
+ * its GPU need not have done them. */
+BOOLEAN rb_gpu_copy_frame_rects(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG context, ULONG source,
+                                ULONG destination, const RB2K_RECT *rects, ULONG count,
+                                LONG originX, LONG originY, BOOLEAN attach)
+{
+    COPY_PACKET *p = (COPY_PACKET *)gpu->copyPacket.bytes;
+    ULONG i, bytes;
+    if (!count || count > RB2K_GL_MAX_RECTS) { result->status = ERROR_INVALID_PARAMETER; return FALSE; }
+    bytes = count * sizeof(p->command[0]);
+    VideoPortZeroMemory(p, sizeof(p->submit) + bytes);
+    p->submit.hdr.type = VIRTIO_GPU_CMD_SUBMIT_3D;
+    p->submit.hdr.ctx_id = context;
+    p->submit.size = bytes;
+    for (i = 0; i < count; ++i) {
+        const RB2K_RECT *r = &rects[i];
+        ULONG *w = p->command[i];
+        w[0] = VIRGL_CMD0(VIRGL_CCMD_RESOURCE_COPY_REGION, 0, VIRGL_CMD_RESOURCE_COPY_REGION_SIZE);
+        w[VIRGL_CMD_RCR_DST_RES_HANDLE] = destination;
+        w[VIRGL_CMD_RCR_DST_X] = r->left;
+        w[VIRGL_CMD_RCR_DST_Y] = r->top;
+        w[VIRGL_CMD_RCR_SRC_RES_HANDLE] = source;
+        w[VIRGL_CMD_RCR_SRC_X] = (ULONG)((__int64)r->left - originX);
+        w[VIRGL_CMD_RCR_SRC_Y] = (ULONG)((__int64)r->top - originY);
+        w[VIRGL_CMD_RCR_SRC_W] = r->right - r->left;
+        w[VIRGL_CMD_RCR_SRC_H] = r->bottom - r->top;
+        w[VIRGL_CMD_RCR_SRC_D] = 1;
+    }
+    if (attach && !context_resource(gpu, result, context, destination, TRUE, RB2K_STAGE_ATTACH)) return FALSE;
+    return send_request(gpu, result, p, sizeof(p->submit) + bytes, RB2K_STAGE_TRANSFER);
+}
+
 /* A square colour image into layer (a cube face) of a host texture, in the image's own context, to
  * which the texture is attached. */
 BOOLEAN rb_gpu_copy_layer(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG image, ULONG texture, ULONG layer, ULONG side)
@@ -758,9 +874,11 @@ BOOLEAN rb_gpu_copy_layer(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG image, U
 
 /* A rectangle of an image into another resource (the desktop in guest memory,
  * gpu_primary.c), in the image's own context, to which the destination is
- * attached for the copy. */
+ * attached for the copy. wait: until the host GPU has done it (fenced); otherwise
+ * the host has only queued it, after the image's own drawing. */
 BOOLEAN rb_gpu_copy_image_rect(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG image, ULONG destination,
-                               ULONG srcX, ULONG srcY, ULONG dstX, ULONG dstY, ULONG width, ULONG height)
+                               ULONG srcX, ULONG srcY, ULONG dstX, ULONG dstY, ULONG width, ULONG height,
+                               BOOLEAN wait)
 {
     COPY_PACKET *p = (COPY_PACKET *)gpu->copyPacket.bytes;
     RB2K_GPU_RESULT cleanup;
@@ -780,7 +898,8 @@ BOOLEAN rb_gpu_copy_image_rect(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG ima
     w[VIRGL_CMD_RCR_SRC_H] = height;
     w[VIRGL_CMD_RCR_SRC_D] = 1;
     if (!context_resource(gpu, result, image, destination, TRUE, RB2K_STAGE_ATTACH)) return FALSE;
-    if (!fenced(gpu, result, &p->submit.hdr, sizeof(p->submit) + sizeof(p->command[0]), RB2K_STAGE_TRANSFER)) {
+    if (wait ? !fenced(gpu, result, &p->submit.hdr, sizeof(p->submit) + sizeof(p->command[0]), RB2K_STAGE_TRANSFER) :
+               !send_request(gpu, result, p, sizeof(p->submit) + sizeof(p->command[0]), RB2K_STAGE_TRANSFER)) {
         if (gpu->ready) context_resource(gpu, &cleanup, image, destination, FALSE, RB2K_STAGE_CLEANUP);
         return FALSE;
     }
@@ -847,7 +966,7 @@ BOOLEAN rb_gpu_destroy_image(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG id)
 void rb_gpu_pixel(RB2K_GPU *gpu, RB2K_GPU_RESULT *result)
 {
     static const char name[] = "rb2k-pixel";
-    const RB2K_IMAGE image = {1, 1, 1, FALSE, FALSE, FALSE, 0};
+    static const RB2K_IMAGE image = {1, 1, 1, FALSE, FALSE, FALSE, 0};   /* static: an image is larger than a page of stack */
     result->expected = 0xffff8000UL;
     if (!rb_gpu_create_image(gpu, result, &image, name, sizeof(name) - 1, FALSE)) return;
     result->observed = ~result->expected;
@@ -954,6 +1073,8 @@ void rb_gpu_slot_forget(RB2K_GPU *gpu, const RB2K_IMAGE *image)
     ULONG slot = image_slot(gpu, image), i, bit = ~(1UL << (slot & 31));
     if (slot == RB2K_DD_SLOTS) return;
     for (i = 0; i < RB2K_D7_TEXTURES; ++i) gpu->textures[i].attached[slot / 32] &= bit;
+    for (i = 0; i < RB2K_D8_BUFFERS; ++i) gpu->buffers[i].attached[slot / 32] &= bit;
+    for (i = 0; i < RB2K_D8_KEPT; ++i) gpu->kept[i].buffer.attached[slot / 32] &= bit;
     for (i = 0; i < RB2K_DD_SLOTS; ++i) gpu->images[i].sampledBy[slot / 32] &= bit;
 }
 
@@ -963,7 +1084,7 @@ BOOLEAN rb_gpu_texture_upload(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, const RB2K
 {
     ULONG width = texture->width >> level ? texture->width >> level : 1;
     ULONG rowBytes = width * sizeof(ULONG), bytes = rowBytes * rows;
-    if (gpu->d7Frame.target && gpu->d7Frame.count && !submit_frame(gpu, result, FALSE)) return FALSE;
+    if (gpu->d7Frame.target && gpu->d7Frame.open.count && !submit_frame(gpu, result, FALSE)) return FALSE;
     if (texture->format) {
         /* Rows of 4x4 DXT blocks (eight bytes each for DXT1, sixteen for the
          * others), or rows of signed texels of two or four bytes. */
@@ -989,9 +1110,13 @@ BOOLEAN rb_gpu_texture_upload(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, const RB2K
                         texels, rowBytes, rowBytes, FALSE, level, rows, face);
 }
 
-BOOLEAN rb_gpu_texture_free(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_TEXTURE *texture)
+/* flush: draws of the open frame may sample the texture (its view is made by commands that have
+ * not gone to the host yet): they go first. Unreferencing takes effect at once, and a view made
+ * of a resource that is gone is an error that makes the host drop the rest of that packet. */
+BOOLEAN rb_gpu_texture_free(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_TEXTURE *texture, BOOLEAN flush)
 {
     PIXEL_REQUEST request;
+    if (flush && gpu->d7Frame.target && gpu->d7Frame.open.count && !submit_frame(gpu, result, FALSE)) return FALSE;
     /* Unreferencing detaches the resource from every context. A bound view
      * keeps the host storage alive until that context replaces it. */
     begin_request(&request, VIRTIO_GPU_CMD_RESOURCE_UNREF, 0);
@@ -1008,4 +1133,76 @@ void rb_gpu_texture_forget(RB2K_GPU *gpu)
 {
     VideoPortZeroMemory(gpu->textures, sizeof(gpu->textures));
     gpu->textureCount = gpu->textureBytes = 0;
+}
+
+/* ---- Direct3D vertex and index buffers: host buffers without a context of their own ---- */
+
+RB2K_BUFFER *rb_gpu_buffer(RB2K_GPU *gpu, ULONG handle)
+{
+    ULONG slot = RB2K_D8_BUFFER_SLOT(handle);
+    return handle && slot < RB2K_D8_BUFFERS && gpu->buffers[slot].handle == handle ? &gpu->buffers[slot] : NULL;
+}
+
+/* A buffer resource of buffer->bytes bytes, bound as vertex or as index data (the renderer
+ * chooses its OpenGL target by the one use). */
+BOOLEAN rb_gpu_buffer_create(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_BUFFER *buffer)
+{
+    PIXEL_REQUEST request;
+    begin_request(&request, VIRTIO_GPU_CMD_RESOURCE_CREATE_3D, 0);
+    request.resource.resource_id = buffer->id;
+    request.resource.target = PipeBuffer;
+    request.resource.format = VIRGL_FORMAT_R8_UNORM;
+    request.resource.bind = buffer->kind == RB2K_D8_BUFFER_INDEX ? VIRGL_BIND_INDEX_BUFFER : VIRGL_BIND_VERTEX_BUFFER;
+    request.resource.width = buffer->bytes;
+    request.resource.height = 1;
+    request.resource.depth = 1;
+    request.resource.array_size = 1;
+    return send_request(gpu, result, &request, sizeof(request.resource), RB2K_STAGE_RESOURCE);
+}
+
+/* A buffer is attached to each colour context that draws from it or writes it. */
+BOOLEAN rb_gpu_buffer_attach(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_BUFFER *buffer, const RB2K_IMAGE *image)
+{
+    return attach_once(gpu, result, buffer->attached, buffer->id, image);
+}
+
+/* New bytes for a buffer, in the image's open frame: the host writes them in order with the
+ * draws before and after them, so earlier draws still read what was there. */
+BOOLEAN rb_gpu_buffer_write(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_IMAGE *image, RB2K_BUFFER *buffer,
+                            ULONG offset, ULONG bytes, const UCHAR *data)
+{
+    ULONG count = VIRGL_RESOURCE_IW_DATA_START + (bytes + 3) / 4, *words;
+    if (!rb_gpu_buffer_attach(gpu, result, buffer, image)) return FALSE;
+    words = rb_gpu_frame_reserve(gpu, result, image, count);
+    if (!words) return FALSE;
+    VideoPortZeroMemory(words, VIRGL_RESOURCE_IW_DATA_START * sizeof(*words));
+    words[0] = VIRGL_CMD0(VIRGL_CCMD_RESOURCE_INLINE_WRITE, 0, count - 1);
+    words[VIRGL_RESOURCE_IW_RES_HANDLE] = buffer->id;
+    words[VIRGL_RESOURCE_IW_USAGE] = 2; /* PIPE_MAP_WRITE */
+    words[VIRGL_RESOURCE_IW_X] = offset;
+    words[VIRGL_RESOURCE_IW_W] = bytes;
+    words[VIRGL_RESOURCE_IW_H] = 1;
+    words[VIRGL_RESOURCE_IW_D] = 1;
+    words[count - 1] = 0;
+    VideoPortMoveMemory(words + VIRGL_RESOURCE_IW_DATA_START, (PVOID)data, bytes);
+    return TRUE;
+}
+
+/* Draws of the open frame may name the buffer: they go to the host first, since unreferencing
+ * detaches the resource from every context at once. */
+BOOLEAN rb_gpu_buffer_free(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_BUFFER *buffer, BOOLEAN flush)
+{
+    PIXEL_REQUEST request;
+    BOOLEAN flushed = !flush || rb_gpu_frame_flush(gpu, result);
+    begin_request(&request, VIRTIO_GPU_CMD_RESOURCE_UNREF, 0);
+    request.unref.resource_id = buffer->id;
+    VideoPortZeroMemory(buffer, sizeof(*buffer));
+    return send_request(gpu, result, &request, sizeof(request.unref), RB2K_STAGE_CLEANUP) && flushed;
+}
+
+/* The transport is going away or every context was destroyed. */
+void rb_gpu_buffer_forget(RB2K_GPU *gpu)
+{
+    VideoPortZeroMemory(gpu->buffers, sizeof(gpu->buffers));
+    VideoPortZeroMemory(gpu->kept, sizeof(gpu->kept));
 }

@@ -118,6 +118,19 @@ off. The Intel host (QEMU 9.2, virglrenderer 0.10.4) and QEMU 10.0 with virglren
 behave the same here. Pictures checked: one window, a window moved with the keyboard while it
 draws (nothing left at the old place), two overlapping windows (the lower one shows only its
 visible part), the Start menu over a window and a window partly under the taskbar.
+
+UTM on macOS (its own virglrenderer over ANGLE) does not: it counts the desktop image's rows from
+the top and copies rows in the order it finds them, so its windows came out upside down and 40
+rows too low (#345). The mini-VDD therefore checks once, at the first window frame, by copying one
+row between two 4×2 images of the same kinds and reading the result back (debug port: "window copy
+check ... the host takes rows as they are (UTM)" or "... the host turns rows over"); on a host
+that takes rows as they are the copy is placed from the top and its source given turned over (a
+negative height). Checked with `glband` on UTM 5.0.8 and on nano (QEMU 11.1, virglrenderer 1.3),
+2026-12-02.
+
+In UTM, give the Windows 98 VM a Sound Blaster 16 (System > Sound): the Tomb Raider: The Last
+Revelation demo stops at launch without a sound card (#346, checked by taking the card out and
+putting it back).
 [Captures](img/gl-window-rig.webp)
 
 Intel host, VM 230 alone, one boot each pair, the same driver files; GDI path with
@@ -293,6 +306,38 @@ is one candidate). A second start of the game, 3 minutes of play and quitting ag
 memory 29 MB lower, with the disk cache 29 MB larger: the 14 MB did not grow, and nothing is
 lost from one run to the next.
 
+### Buffers that only wait (2026-11-27)
+
+The memory behind a buffer is locked while the buffer lives, and two kinds of buffer only wait:
+those the unsent commands name (the chunks vertices from user memory are uploaded through, the
+staging buffers of texture uploads; Mesa has let go of them, but they live until the commands
+are sent) and those in the winsys's cache of released buffers. Mesa sends its commands when
+its command buffer is full or a frame ends, so a frame that uploads much held all of it at
+once: 3DMark03's second CPU test, where the runtime hands over every vertex each frame, held
+153 MB locked on a guest of 256 MB, 130 MB of it named by one unsent batch (issue 336).
+
+Two limits since then, both 16 MB and both for Windows 9x only (on Windows 2000 and XP, where
+the same library runs, the memory is not locked this way and nothing changes):
+
+- Patch 0017 lets a winsys say that the unsent commands hold much memory; virgl asks after
+  every draw and after every upload through a staging buffer, and sends the commands then. Our
+  winsys counts the buffers made, or taken from its cache, since the last commands went.
+  Buffers from before do not count (a scene's vertex buffers, used frame after frame), or a
+  scene with many of them would send after every draw. Counting only buffers nothing else
+  holds was tried first and cut the peak to 87 MB only: Mesa's own queue of uploads holds
+  every chunk until the commands go.
+- The cache of released buffers takes no buffer that would bring it over the limit.
+
+Measured with 3DMark03 on Windows 98 SE, guest of 256 MB, host with Intel UHD 630, the peaks
+from the library's log (`RVD_LOG`): 153 MB before, 70 MB with the limits. What is left at that
+peak is 46 MB of the program's own vertex buffers, 16 MB of staging buffers (13 MB of them in
+the cache) and 8 MB of chunks. Timed, the host to itself, frames a second before and with the
+limits: game tests 289.0 and 289.3, 197.9 and 198.8, 176.2 and 176.1, 205.9 and 206.2; CPU
+tests 189.2 and 190.0, 31.7 and 30.3 (the test that held the 130 MB sends its commands more
+often now); 25698 and 25740 3DMarks. Quake III Arena's demo (a timedemo of two
+seconds), the same host: 662 and 670 frames a second with the limits, 641 to 683 in the runs
+before.
+
 ## Things learnt the hard way
 
 - **The virgl driver kept a copy of every shader.** It cloned the shader Mesa hands it, and
@@ -394,3 +439,38 @@ Environment variables, set before the program starts (in a batch file: `set NAME
 | `LIBGL_ALWAYS_SOFTWARE=1` | Mesa's software renderer instead of the host GPU: is the fault in the GPU path? |
 | `RIPPLE_GL_SCANOUT=0` | a full-screen window read back for GDI like any other: is the fault in the GPU display path? |
 | `MESA_EXTENSION_MAX_YEAR=2000` | hide OpenGL extensions newer than that year, for programs that copy the extension list into a small buffer |
+
+## A host on OpenGL ES (UTM on Apple silicon, 2026-12-02, #347)
+
+UTM draws the guest's virgl commands with ANGLE on Metal: OpenGL ES 3.0 (`ANGLE 2.1.22612`,
+read with a small EGL program against UTM 5.0.8's own `EGL.framework`). virglrenderer tells
+the guest so (`VIRGL_CAP_HOST_IS_GLES`). Two things Direct3D needs are missing there, and
+Mesa's virgl driver now does them itself on such a host only; on a desktop OpenGL host
+nothing changes:
+
+- Patch 0018: OpenGL ES has no `glPointSize`; a point is as big as the vertex shader's
+  `gl_PointSize`, and ANGLE drew no point without one. On a GLES host every vertex shader
+  writes the point size (`PIPE_POINT_SIZE_LOWER_ALWAYS`). D3D9 `lines_points`,
+  `rhw_vertex_point` and `up_buffer_end` pass in UTM since.
+- Patch 0019: OpenGL ES has no `glProvokingVertex`; flat shading takes the last vertex.
+  ANGLE has its own `GL_ANGLE_provoking_vertex`, which virglrenderer does not use. A
+  rasterizer state with flat shading from the first vertex (Direct3D's rule) goes to the host
+  as last-vertex shading, and each draw goes through `u_primconvert` with the first vertex of
+  every primitive put last. tpix `flat` passes in UTM since (18 of 18 on hal and tnl).
+
+- Patch 0020: user clip planes. UTM's virglrenderer looks for `GL_EXT_clip_cull_distance`;
+  ANGLE (OpenGL ES 3.0 only, also when 3.1 or 3.2 is asked for) offers
+  `GL_ANGLE_clip_cull_distance` and `GL_APPLE_clip_distance` only, so the host has no clip
+  distances and draws everything. On a GLES host without them (`has_cull` not set) virgl
+  reports no clip planes: the state tracker computes the plane distances in the vertex shader,
+  virgl sends them as two ordinary varyings (`VARYING_SLOT_VAR20` and 21, each at a driver
+  location of its own) and keeps a fragment shader variant per set of enabled planes that
+  discards what lies outside (`virgl_fs_variant`). The rasterizer state goes to the host with
+  no planes enabled. D3D9 `clip_*` (6) and D3D8 `clip_ff`, `clip_vs` pass in UTM since.
+  Two traps met on the way: `nir_lower_clip_fs` writes an already lowered input load into a
+  shader that still has variables (ntt then reads a constant), and the vertex lowering gives
+  its outputs the shader's `num_outputs` as driver location, which can already be taken.
+
+Still missing in UTM: point sprite texture coordinates come out upside down (D3D9 `points`;
+virglrenderer on GLES ignores `sprite_coord_mode`), and the texture LOD bias (GLES has no
+`GL_TEXTURE_LOD_BIAS`; d3dtest's two bias +1 checks).

@@ -72,14 +72,18 @@ NAMES="-Dgallium-wgl-dll-name=ripplegl -Dshared-glapi=disabled"
 # Mesa and the compatibility objects target Pentium II.
 CPU_FLAGS="'-march=pentium2', '-mtune=generic', '-femulated-tls'"
 # This is llvm-mingw 20261104's exact mingw-w64 revision. Its precompiled
-# printf, roundf and lroundf use XMM registers that Windows 95 cannot use.
+# printf, number parsing and maths use XMM registers that Windows 95 cannot
+# use (an XMM instruction there is an invalid-opcode fault, which shows as a
+# frozen system while the runtime holds the Win16 lock): rebuilt here.
 MINGW_REV=ee9bd87644156c41072a11ad957d1e11831a72df
 MINGW_SHA256=6a346a2e3eafa0e5ec8e30df89b16a05add8b50cb4cece8c47593799ca19e43b
 MINGW_ARCHIVE=$T/src/mesa-dl/mingw-w64-$MINGW_REV.tar.gz
-MATH_ROUTINES="roundf lroundf"
-# Key the cache by the math files we extract as well as the upstream revision.
-math_key=$(printf '%s' "$MATH_ROUTINES" | tr ' ' '-')
-CRT=$T/mesa/mingw-crt-$MINGW_REV-$math_key
+# From math/ and math/x86/ (pow, exp, log, sin, cos, sinf, cosf, ldexp), and
+# from misc/ the matherr hook they all call and the wide-string number parsers.
+MATH_ROUTINES="roundf lroundf round lround llround fma fmaf frexp powf powi pow exp log sin cos ldexp \
+    expf logf sinf cosf fmin fminf fmax fmaxf __mingw_raise_matherr_ret mingw_wcstod mingw_wcstof"
+# Key the cache by the folders we extract as well as the upstream revision.
+CRT=$T/mesa/mingw-crt-$MINGW_REV-math3
 if [ ! -d "$CRT" ]; then
     temp=$(mktemp -d "$T/mesa/mingw-crt.XXXXXX")
     trap 'rm -rf "$temp"' 0
@@ -93,10 +97,9 @@ if [ ! -d "$CRT" ]; then
     mkdir "$temp/crt"
     prefix=mingw-w64-$MINGW_REV/mingw-w64-crt
     {
-        printf '%s\n' "$prefix/stdio" "$prefix/gdtoa"
-        for routine in $MATH_ROUTINES; do
-            printf '%s/math/%s.c\n' "$prefix" "$routine"
-        done
+        printf '%s\n' "$prefix/stdio" "$prefix/gdtoa" "$prefix/math" "$prefix/complex" \
+            "$prefix/misc/__mingw_raise_matherr_ret.c" "$prefix/misc/mingw_wcstod.c" \
+            "$prefix/misc/mingw_wcstof.c"
     } | tar xzf "$MINGW_ARCHIVE" -C "$temp/crt" --strip-components=2 -T -
     mv -T "$temp/crt" "$CRT"
     rmdir "$temp"
@@ -104,16 +107,20 @@ if [ ! -d "$CRT" ]; then
 fi
 # Make's dependency files contain absolute paths into the selected source cache.
 COMPAT=$BUILD.runtime/${CRT##*/}
-CRT_ROUTINES="$MATH_ROUTINES mingw_pformat gdtoa dmisc misc gmisc"
+CRT_ROUTINES="$MATH_ROUTINES mingw_pformat mingw_wpformat mingw_sformat gdtoa dmisc misc gmisc strtodg strtodnrp smisc ulp sum g__fmt gethex hexnan"
+# gdtoa's strtof.c (__strtof, which Mesa's number parsing reaches): the stdio folder has a file of
+# that name too, so it is built as gd-strtof.o
+GD_ROUTINES="strtof"
 mkdir -p "$COMPAT"
-make -C "$COMPAT" -f "$here/runtime.mk" CC="$LLVM_MINGW/bin/$TRIPLE-clang" CRT="$CRT" CRT_ROUTINES="$CRT_ROUTINES"
+make -C "$COMPAT" -f "$here/runtime.mk" CC="$LLVM_MINGW/bin/$TRIPLE-clang" CRT="$CRT" CRT_ROUTINES="$CRT_ROUTINES" \
+    GD_ROUTINES="$GD_ROUTINES"
 # Meson links these external objects explicitly. Refresh previously linked DLLs
 # when the objects change, including after an interrupted build.
 if [ -d "$BUILD" ]; then
     find "$BUILD" -name '*.dll' ! -newer "$COMPAT/runtime.stamp" -delete
 fi
 LINK_FLAGS="'-static', '-Wl,--major-os-version=4,--minor-os-version=0', '-Wl,--major-subsystem-version=4,--minor-subsystem-version=0'"
-for object in k32shim $CRT_ROUTINES; do
+for object in k32shim $CRT_ROUTINES $(printf 'gd-%s ' $GD_ROUTINES); do
     LINK_FLAGS="$LINK_FLAGS, '$COMPAT/$object.o'"
 done
 

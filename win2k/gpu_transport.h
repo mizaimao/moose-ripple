@@ -27,9 +27,19 @@ typedef struct {
     ULONG boundSampler[2], boundSamplers, boundViews, boundView0;
     RB2K_D7_CACHE dsa, blend, sampler, sampler1, shader;   /* sampler1: texture stage one */
     /* Pixel shader draws: the texture in each stage's view, and their samplers. */
-    ULONG psViews[RB2K_D8_STAGES];
+    ULONG psViews[RB2K_D8_SAMPLERS];
     RB2K_D7_CACHE psSampler;
-    RB2K_D7_CACHE vsProgram;            /* vertex programs by id */
+    /* Vertex and pixel programs: the id of the program whose host shader this colour context
+     * holds at ProgramBase plus the program's slot (0: none), and the pixel program bound
+     * (its slot plus one; 0 after a fixed-function fragment shader). */
+    ULONG programMade[RB2K_D8_PROGRAMS];
+    ULONG boundProgram;
+    ULONG psConstantProgram, psConstantCount, psFog, psFogColor, psFogStart, psFogEnd, psFogDensity;
+    ULONG psConstants[32][4];
+    /* Draws from host buffers: a vertex program's elements are an object of their own at
+     * ElementsBase plus its slot (elementsMade, a bit a slot); boundElements is the slot plus
+     * one of the object bound, 0 for the empty one of the draws that carry their vertices. */
+    ULONG elementsMade[RB2K_D8_PROGRAMS / 32], boundElements;
     ULONG stencilRef;                   /* the reference value sent, plus 0x100 once sent */
 } RB2K_D7_STATE;
 
@@ -52,13 +62,30 @@ typedef struct RB2K_IMAGE {
 /* A Direct3D texture is a host resource without a context of its own. It
  * is attached to each colour context that samples it. */
 typedef struct {
-    ULONG id, width, height, levels, bytes;   /* bytes: counted against RB2K_D7_TEXEL_BUDGET */
+    ULONG id, width, height, levels, bytes;   /* bytes: counted against the texture budget */
     ULONG format;                               /* host format; 0 for B8G8R8A8 */
     ULONG faces;                                /* 1, or 6 for a cube map */
     ULONG depth;                                /* a volume's slices; 1 otherwise */
     ULONG attached[RB2K_SLOT_WORDS];    /* the colour contexts it is attached to, a bit per image slot */
 } RB2K_TEXTURE;
-#define RB2K_D7_TEXEL_BUDGET (64UL << 20)
+/* A vertex or index buffer of a Direct3D 8 or 9 program: a host buffer resource, attached like
+ * a texture to each colour context that draws from it. handle is what the display driver
+ * names it by (RB2K_D8_BUFFER_SLOT), id the host resource. */
+typedef struct {
+    ULONG handle, id, bytes, kind;
+    ULONG attached[RB2K_SLOT_WORDS];
+    BOOLEAN stream;     /* made with RB2K_D8_BUFFER_STREAM */
+} RB2K_BUFFER;
+/* A freed stream arena's host buffer, kept for the next arena of its size and kind. It is
+ * handed out again once the fenced packet `after` has been answered: the frame that was open
+ * when it was freed, and the one after it, have then been drawn. */
+enum { RB2K_D8_KEPT = 12 };
+typedef struct { RB2K_BUFFER buffer; ULONG after; } RB2K_KEPT_BUFFER;
+/* The host memory textures may take together (gpu->textureBudget): megabytes from the registry
+ * value RippleTextureMB, within these limits, RB2K_D7_TEXTURE_MB when it is not set. */
+#define RB2K_D7_TEXTURE_MB 256
+#define RB2K_D7_TEXTURE_MB_LEAST 16
+#define RB2K_D7_TEXTURE_MB_MOST 1024
 typedef struct {
     RB2K_IMAGE image;
     RB2K_RECT gpuPixels, gdiWrites[3];
@@ -89,6 +116,7 @@ typedef struct {
     RB2K_IMAGE *image;
     RB2K_D3D7_COMPLETED work;
     ULONG fence;   /* zero: an unfenced packet, done once the host has read it */
+    ULONG buffer;  /* the packet buffer it lies in while in flight, a free one otherwise */
 } RB2K_D7_SUBMISSION;
 
 /* Device-readable data chained after a request (at most RB2K_GPU_MAX_EXTENTS). */
@@ -106,6 +134,8 @@ typedef struct {
 /* A scene packet: 256 KB, as large as Mesa's own virgl command buffers. Each
  * submit costs a fence, a host batch and a round trip; with draws carrying their
  * vertices as constants, 64 KB held only about ten draws. */
+#define RB2K_PRESENT_INTERVAL_US 16667   /* a 60 Hz screen's frame */
+#define RB2K_D7_EARLY_WORDS 2048     /* 8 KB: the measured setting (3DMark03 on the rig, 1 Dec 2026) */
 #define RB2K_D7_FRAME_WORDS ((256UL * 1024 - 128) / sizeof(ULONG))
 
 typedef struct {
@@ -126,24 +156,60 @@ typedef struct {
     LONG busy, barrier;
     BOOLEAN owned, ready, enabledMaster, tested;
     ULONG nextId, fence, imageCount, hostFills, readbacks, uploads, hostCopies;
-    BOOLEAN ddGpuSurfaces, nativeD3D7, plainSurfaces, d3d8, vertexShaders, d3d9Ddi;
+    BOOLEAN ddGpuSurfaces, nativeD3D7, plainSurfaces, d3d8, vertexShaders, d3d9Ddi, hostBuffers;
     /* DXT blocks as they are (RippleHostDxt), and the formats the host samples:
      * bit n for upload format n (RB2K_D7_BLOCKS_DXT*, RB2K_D7_TEXELS_*), known after the first ask. */
     BOOLEAN hostDxt, hostBlocksKnown;
     ULONG hostBlocks;
     struct {
         RB2K_IMAGE *target;
-        ULONG count;
         RB2K_D3D7_COMPLETED pending;
-        ULONG words[RB2K_D7_FRAME_WORDS];
+        /* The words so far and where they lie: in the packet buffer d7Fill, behind the room for
+         * the request header. The display driver appends buffer bytes there itself
+         * (IOCTL_RB2K_D8_BUFFER_DIRECT); open.target is target's id. */
+        RB2K_D7_OPEN_FRAME open;
     } d7Frame;
     RB2K_D3D7_COMPLETED d7Completed;
     RB2K_D7_SUBMISSION d7Submitted[RB2K_D7_FLIGHT_SLOTS];
-    RB2K_DMA_SEGMENT d7Packets[RB2K_D7_FLIGHT_SLOTS];   /* one buffer per packet slot */
+    /* One buffer per packet in flight and one more, d7Fill, that the open frame is built in: a
+     * frame's words are written once, where the host reads them. */
+    RB2K_DMA_SEGMENT d7Packets[RB2K_D7_FLIGHT_SLOTS + 1];
+    ULONG d7Fill;
+    /* Requests sent together and not waited for (rb_gpu_async_begin): how many are still
+     * unanswered, whether one was refused, and their buffer. */
+    ULONG asyncPending;
+    BOOLEAN asyncFailed;
+    RB2K_DMA_SEGMENT asyncDma;
     RB2K_D7_FLIGHT d7Flight;
     ULONG d7Next;
     BOOLEAN d7WaitCurrent;
     RB2K_D7_PROFILE d7Profile;
+    RB2K_PS_CONSTANT_STATS psConstantStats;
+    RB2K_QUEUE_WAIT_STATS queueWait;
+    /* A live flip chain on the VGA primary puts a frame on the screen once per
+     * presentIntervalUs (gpu_surface.c): of a program's presents the one nearest each due time
+     * is shown, into the page that is off the screen, and the others are held and replaced.
+     * The page Windows was told is visible (logicalPage) and the one the display start
+     * selects (visiblePage) are therefore two things. */
+    ULONG presentIntervalUs;         /* from RipplePresentIntervalMs; 0: every present, as asked */
+    PVOID presentDefer;
+    BOOLEAN presentArmed, chainLive, presentHeld;
+    BOOLEAN newestValid;             /* presentPending's image still holds that frame */
+    BOOLEAN cpuPage[2];              /* written by the processor or a part present: its flip is real */
+    BOOLEAN frameMarks;              /* RippleFrameMarks: F and U bytes on port 0xEA */
+    ULONG newestPage, presentSerial, pageSerial[2];
+    ULONG visiblePage, logicalPage;
+    RB2K_DD_PRESENT presentPending;  /* the chain's newest whole-page present */
+    LONGLONG presentDue, presentPrev;   /* the next due time; the last present's time (counter ticks) */
+    void (*selectPage)(PVOID adapter, ULONG page);
+    PVOID adapter;
+    BOOLEAN tlPacked;        /* RippleTlPacked: passed on to the display driver (RB2K_DD_TL_PACKED) */
+    BOOLEAN noDirectUploads; /* RippleD3D7DirectUploads=0: IOCTL_RB2K_D8_BUFFER_DIRECT is refused */
+    BOOLEAN earlyIdleOnly;   /* RippleD3D7EarlyIdleOnly: no early packet while a frame's end is in flight */
+    BOOLEAN depthMoveWait;   /* RippleDepthMoveWait: a depth buffer leaving a target waits for that target's frame */
+    BOOLEAN drawsByCopy;     /* RippleDrawsByCopy: do not offer IOCTL_RB2K_D3D7_DRAWS_AT */
+    BOOLEAN stallWait;       /* RippleStallWait: wait with VideoPortStallExecution as before (gpu_transport.c) */
+    ULONG d7EarlyWords;      /* send an open frame's words ahead from this many on; 0 never */
     RB2K_D7_TIME *d7Measure; /* set only during a serialized native operation */
     BOOLEAN glEnabled;
     ULONG presents, presentReadbacks, presentBytes;
@@ -157,7 +223,7 @@ typedef struct {
     union { ULONGLONG aligned; UCHAR bytes[RB2K_INLINE_PACKET_BYTES]; } copyPacket;
     RB2K_IMAGE images[RB2K_DD_SLOTS];
     RB2K_TEXTURE textures[RB2K_D7_TEXTURES];
-    ULONG textureCount, textureBytes;
+    ULONG textureCount, textureBytes, textureBudget;
     RB2K_DMA_SEGMENT staging[RB2K_MAX_SEGMENTS];
     /* The image whose whole readback staging holds for further presents;
      * zero once staging or any image may have changed. */
@@ -165,10 +231,21 @@ typedef struct {
     ULONG imageSamples;                 /* draws that sampled a render target texture */
     RB2K_DMA_SEGMENT rvdStaging[RB2K_RVD_SEGMENTS];
     ULONG rvdContexts;
-    /* Direct3D 8 pixel shader programs as TGSI text; an id is a serial
-     * number and the slot, so a freed id is never reused. */
-    struct { ULONG id, samplers, bytes; char text[RB2K_D8_PROGRAM_BYTES]; } programs[RB2K_D8_PROGRAMS];
-    ULONG programSerial;
+    /* Direct3D 8 and 9 vertex and pixel programs as TGSI text, each in pool memory of its own
+     * size; an id is a serial number and the slot (RB2K_D8_PROGRAM_SLOT), so a freed id is
+     * never reused. programNext: where the search for a free slot starts. */
+    struct {
+        ULONG id, samplers, bytes;
+        char *text;
+        ULONG elementCount, elements[RB2K_D8_ELEMENTS];   /* a vertex program for host buffers (VPROGRAM) */
+    } programs[RB2K_D8_PROGRAMS];
+    /* Host vertex and index buffers, and counts for d7draw: made, bytes uploaded, draws. */
+    RB2K_BUFFER buffers[RB2K_D8_BUFFERS];
+    RB2K_KEPT_BUFFER kept[RB2K_D8_KEPT];
+    ULONG fenceDone;        /* the newest fenced packet answered */
+    BOOLEAN noKeptBuffers;  /* RippleD3D8KeepArenas=0: every freed arena's host buffer goes */
+    ULONG bufferSerial, bufferNext;
+    ULONG programSerial, programNext;
     ULONG d8Step;       /* the step of a pixel shader draw being queued, for failures */
     /* The 32-bit desktop in guest memory (RipplePrimaryInMemory, gpu_primary.c): pages
      * made once and kept, and the host resource that scanout 0 shows (0 when none).
@@ -178,6 +255,17 @@ typedef struct {
     PULONG memoryPixels, vgaPixels;
     ULONG memoryBytes, vgaBytes, memoryResource, memoryWidth, memoryHeight;
     ULONG memoryBack, memoryVisible;   /* a flip chain's second page's resource; the page on scanout 0 */
+    BOOLEAN memoryChain;   /* a flip chain is live: its presents are not read back into the pages */
+    ULONG memoryStale;     /* pages (bit 0, bit 1) older than their resources until read back */
+    ULONG memoryGlContext; /* the OpenGL context the desktop's resource is attached to (rb_memory_primary_gl) */
+    RB2K_RECT memoryGlArea; /* what OpenGL frames left stale in page 0, when that is all that is stale */
+    /* GDI's changes to the desktop's page, sent by a deferred worker (rb_memory_primary_defer)
+     * a few milliseconds later as one rectangle; lock orders the transport between that
+     * worker and the miniport's requests. */
+    PVOID lock, memoryDefer;
+    RB2K_RECT memoryPending;
+    BOOLEAN memoryPendingSet, memoryArmed;
+    ULONG memoryDeferred;  /* changes recorded, against memoryUploads sent */
     ULONG memoryUploads, memoryPixelsSent, memoryFailures, memoryPresents;
 } RB2K_GPU;
 
@@ -191,6 +279,11 @@ VP_STATUS rb_memory_primary_show(RB2K_GPU *gpu, ULONG width, ULONG height, BOOLE
 VP_STATUS rb_memory_primary_upload(RB2K_GPU *gpu, ULONG page, const RB2K_RECT *rect);
 VP_STATUS rb_memory_primary_flip(RB2K_GPU *gpu, ULONG page);
 void rb_memory_primary_clear_back(RB2K_GPU *gpu);
+VP_STATUS rb_memory_primary_read(RB2K_GPU *gpu, ULONG page);
+void rb_memory_primary_defer(RB2K_GPU *gpu, const RB2K_RECT *rect);
+void rb_memory_primary_deferred(PVOID gpu);
+void rb_memory_primary_chain(RB2K_GPU *gpu, BOOLEAN live);
+VP_STATUS rb_memory_primary_gl(RB2K_GPU *gpu, const RB2K_GL_FRAME *frame);
 VP_STATUS rb_memory_primary_present(RB2K_GPU *gpu, ULONG image, ULONG srcX, ULONG srcY, const RB2K_RECT *to);
 void rb_memory_primary_hide(RB2K_GPU *gpu);
 
@@ -203,9 +296,14 @@ VP_STATUS rb_gpu_submit(RB2K_GPU *gpu, const void *request, ULONG bytes,
 VP_STATUS rb_gpu_submit_extents(RB2K_GPU *gpu, const void *request, ULONG bytes,
                                 const RB2K_GPU_EXTENT *extents, ULONG count,
                                 void *reply, ULONG capacity, PULONG received);
-VP_STATUS rb_gpu_submit_scene(RB2K_GPU *gpu, const ULONG *words, ULONG count, const RB2K_D3D7_COMPLETED *work,
+ULONG *rb_gpu_scene_words(RB2K_GPU *gpu);
+VP_STATUS rb_gpu_async_begin(RB2K_GPU *gpu, const void *const *requests, const ULONG *bytes, ULONG count);
+BOOLEAN rb_gpu_async_pending(RB2K_GPU *gpu);
+VP_STATUS rb_gpu_async_wait(RB2K_GPU *gpu);
+VP_STATUS rb_gpu_submit_scene(RB2K_GPU *gpu, ULONG count, const RB2K_D3D7_COMPLETED *work,
                               BOOLEAN fenced);
 VP_STATUS rb_gpu_poll_scenes(RB2K_GPU *gpu);
+BOOLEAN rb_gpu_scenes_only_fenced(const RB2K_GPU *gpu);
 VP_STATUS rb_gpu_wait_image(RB2K_GPU *gpu, const RB2K_IMAGE *image);
 VP_STATUS rb_gpu_reserve_staging(RB2K_GPU *gpu, ULONG bytes);
 VP_STATUS rb_gpu_start(RB2K_GPU *gpu, RB2K_GPU_RESULT *result);
@@ -284,28 +382,43 @@ ULONG rb_gpu_host_blocks(RB2K_GPU *gpu);
 BOOLEAN rb_gpu_texture_create(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_TEXTURE *texture);
 BOOLEAN rb_gpu_copy_layer(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG image, ULONG texture, ULONG layer, ULONG side);
 BOOLEAN rb_gpu_copy_image_rect(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG image, ULONG destination,
-                               ULONG srcX, ULONG srcY, ULONG dstX, ULONG dstY, ULONG width, ULONG height);
+                               ULONG srcX, ULONG srcY, ULONG dstX, ULONG dstY, ULONG width, ULONG height,
+                               BOOLEAN wait);
 BOOLEAN rb_gpu_texture_attach(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_TEXTURE *texture,
                               const RB2K_IMAGE *image);
 BOOLEAN rb_gpu_image_attach(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_IMAGE *source, const RB2K_IMAGE *target);
 BOOLEAN rb_gpu_texture_upload(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, const RB2K_TEXTURE *texture,
                               const RB2K_IMAGE *image, ULONG level, ULONG face, ULONG y, ULONG rows, PVOID texels);
-BOOLEAN rb_gpu_texture_free(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_TEXTURE *texture);
+BOOLEAN rb_gpu_texture_free(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_TEXTURE *texture, BOOLEAN flush);
 void rb_gpu_texture_forget(RB2K_GPU *gpu);
 void rb_gpu_slot_forget(RB2K_GPU *gpu, const RB2K_IMAGE *image);
+RB2K_BUFFER *rb_gpu_buffer(RB2K_GPU *gpu, ULONG handle);
+BOOLEAN rb_gpu_buffer_create(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_BUFFER *buffer);
+BOOLEAN rb_gpu_buffer_attach(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_BUFFER *buffer, const RB2K_IMAGE *image);
+BOOLEAN rb_gpu_buffer_free(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_BUFFER *buffer, BOOLEAN flush);
+void rb_gpu_buffer_forget(RB2K_GPU *gpu);
+BOOLEAN rb_gpu_buffer_write(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_IMAGE *image, RB2K_BUFFER *buffer,
+                            ULONG offset, ULONG bytes, const UCHAR *data);
 BOOLEAN rb_gpu_prepare_target(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_IMAGE *image);
 BOOLEAN rb_gpu_depth_target(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_IMAGE *color, RB2K_IMAGE *depth);
 BOOLEAN rb_gpu_clear_buffers(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_IMAGE *image,
                              ULONG flags, ULONG color, ULONG depthBits, ULONG stencil);
 BOOLEAN rb_gpu_sync_image(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_IMAGE *image);
 BOOLEAN rb_gpu_order_image(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_IMAGE *image);
-enum { RB2K_D7_COLOR_VIEW = 1, RB2K_D7_DEPTH_VIEW = 8 };
+/* The surface objects of a colour context: its image and the depth buffer attached to it. The
+ * host keeps every kind of object of a context under one set of numbers (a second object made
+ * with a number replaces the first, and destroying a number destroys whatever has it), so
+ * these two share the numbering of the shaders and state objects in gpu_triangle.c. */
+enum { RB2K_D7_COLOR_VIEW = 1, RB2K_D7_DEPTH_VIEW = 2 };
 BOOLEAN rb_gpu_draw_image(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG id,
                           ULONG color, BOOLEAN createSurface, RB2K_IMAGE *frameTarget, ULONG depthView);
 BOOLEAN rb_gpu_transfer_image(RB2K_GPU *gpu, RB2K_GPU_RESULT *result,
                               const RB2K_IMAGE *image, PVOID pixels, BOOLEAN readback);
 BOOLEAN rb_gpu_transfer_box(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG resource,
                             ULONG x, ULONG y, ULONG width, ULONG height, PVOID upload);
+BOOLEAN rb_gpu_copy_frame_rects(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG context, ULONG source,
+                                ULONG destination, const RB2K_RECT *rects, ULONG count,
+                                LONG originX, LONG originY, BOOLEAN attach);
 BOOLEAN rb_gpu_copy_rects(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG destination,
                           ULONG source, const RB2K_RECT *rects, ULONG count,
                           LONG originX, LONG originY, RB2K_GL_PROFILE *profile);
@@ -318,6 +431,7 @@ BOOLEAN rb_gpu_show_image(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG resource
                           BOOLEAN select);
 BOOLEAN rb_gpu_show_desktop(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, BOOLEAN select);
 VP_STATUS rb_gl_present(RB2K_GPU *gpu, const RB2K_GL_FRAME *frame);
+void rb_gl_record_reader(RB2K_GPU *gpu, ULONG tag, const RB2K_RECT *rect);
 VP_STATUS rb_gl_access(RB2K_GPU *gpu, const RB2K_RECT *rect, ULONG access, ULONG tag);
 VP_STATUS rb_gl_flush(RB2K_GPU *gpu);
 VP_STATUS rb_gl_scanout(RB2K_GPU *gpu, ULONG resource, ULONG width, ULONG height);
@@ -326,6 +440,8 @@ VP_STATUS rb_gl_finish(RB2K_GPU *gpu);
 BOOLEAN rb_gpu_destroy_image(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG id);
 VP_STATUS rb_gpu_surface_io(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet);
 VP_STATUS rb_gpu_surface_reset(RB2K_GPU *gpu);
+VP_STATUS rb_gpu_present_catch_up(RB2K_GPU *gpu);
+VP_STATUS rb_gpu_present_page(RB2K_GPU *gpu, ULONG page);
 VP_STATUS rb_gpu_rvd_io(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet);
 void rb_gpu_rvd_sweep(RB2K_GPU *gpu);
 #endif

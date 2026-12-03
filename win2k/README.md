@@ -56,10 +56,13 @@ an NVIDIA GPU (QEMU 8.2.2 with KVM, virgl on Mesa's Direct3D 12 driver,
 adapter needs host 3D (virgl) and no 64-bit host-memory window, which
 32-bit Windows 2000 cannot place:
 
-    -device virtio-vga-gl,hostmem=0,blob=off,venus=off
+    -device virtio-vga-gl,hostmem=0,blob=off,venus=off,ioeventfd=on
 
 with a display that has OpenGL turned on (for example `-display sdl,gl=on`
-or SPICE with `gl=on`). The UTM test VM had the display card
+or SPICE with `gl=on`). `ioeventfd=on` lets the driver's notifications
+return at once instead of waiting for QEMU (off by default for this
+device); under XP with KVM it is worth 7% in 3DMark03's CPU Test 2 and 5%
+in CPU Test 1 (see [docs/win2k/install.md](../docs/win2k/install.md)). The UTM test VM had the display card
 `virtio-vga-gl,id=nt5-gl` and the QEMU arguments
 `-set device.nt5-gl.hostmem=0 -set device.nt5-gl.blob=off`
 `-set device.nt5-gl.venus=off -set device.nt5-gl.neptune=off`.
@@ -194,6 +197,10 @@ Direct3D 8 test program uses the DirectX headers of the Windows 7 WDK. Set
   and two of blending after shaders.
   `d7draw.exe` also reports the Direct3D 8 interface requests and the
   first DirectX 8 commands.
+- In a source build, `d9full.exe buffers` checks fullscreen vertex and index
+  buffer locks across a flip. `d9full.exe readback` checks whole changing frames
+  and interleaves an offscreen read. The test takes the foreground and restores
+  the pointer when it finishes. [Buffer handling and diagnostic counters](../docs/win2k/development.md#tracking-static-writes-and-reusing-index-ranges)
 
 ## Known limits
 

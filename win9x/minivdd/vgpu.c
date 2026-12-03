@@ -53,6 +53,31 @@ static void dbg_putc(char c)
     }
 }
 
+/* Frame marks for pacing measurements (issue 353): one byte per event on port 0EAh, which the
+   host timestamps. They exist only when the host has a second debug console there (QEMU:
+   -device isa-debugcon,iobase=0xea,chardev=...; it reads back as 0E9h), so an ordinary guest
+   pays nothing. 'F': a program's flip or present arrived. 'U': a display update is sent to
+   the host (RESOURCE_FLUSH). 'D': the host answered it. */
+#define MARK_PORT 0EAh
+static int marks = -1;
+
+static void mark(char c)
+{
+    if (marks < 0) {
+        u8 v;
+        __asm {
+            in al, MARK_PORT
+            mov v, al
+        }
+        marks = v == 0xE9;
+    }
+    if (marks)
+        __asm {
+            mov al, c
+            out MARK_PORT, al
+        }
+}
+
 static void dbg(const char *s)
 {
     while (*s)
@@ -277,6 +302,7 @@ struct gpu_capset_info { struct gpu_ctrl_hdr hdr; u32 id, max_version, max_size,
 /* Head 0 always belongs to the regular request. Additional pairs carry independent
    fenced submissions and at most one desktop upload. */
 #define FENCE_SLOTS (QUEUE_SIZE / 2 - 1)
+#define SUBMIT_HEAD (QUEUE_SIZE - 2)            /* the last pair: RVD_SUBMIT's own (the fences' slot there stays unused) */
 union fence_request_data {
     struct gpu_ctrl_hdr hdr;
     struct gpu_submit submit;
@@ -285,7 +311,12 @@ union fence_request_data {
 struct fence_slot { union fence_request_data cmd; struct gpu_ctrl_hdr reply; };
 static struct fence_slot *fences;
 static u32 fences_phys, fences_busy, async_failed;
-static u32 regular_done, regular_bytes;
+static u32 regular_done, regular_bytes, last_isr_read;
+/* Requests that go out together (late_work): each in a fence slot's descriptor pair that is
+   free, with memory of its own, told to the host by one notification and waited for once. */
+#define TRAIN_BYTES 8192UL                      /* (a request that names 500 pieces of a buffer's memory) */
+static u8  *train_buf;
+static u32  train_phys, train_mask, train_on, train_failed;
 /* Active until retirement, even after the used head was consumed by another command. */
 static struct {
     u32 head, fence, slot, serial, generation, owner, start;
@@ -306,6 +337,14 @@ static struct vq ctrlq = { 0 }, cursorq = { 0 };
 #define RESP_BYTES  (RESP_PAGES * 4096UL)
 static u8  *req_buf = 0, *resp_buf = 0;
 static u32  req_phys = 0, resp_phys = 0;
+/* RVD_SUBMIT's commands go out from a buffer and a descriptor pair of their own and the caller
+   is not kept until the host has done them: the program builds its next commands while the host
+   draws these. One submission is out at a time. Everything else that goes to the device waits
+   for it first (command(), the next RVD_SUBMIT), so the order of requests is what it was. The
+   reply's header lies in the page after the commands. */
+static u8  *sub_buf = 0;
+static u32  sub_phys = 0, submit_flying = 0, submit_failed = 0;
+#define SUB_REPLY   REQ_BYTES
 static u32  features = 0;
 /* A request that got no answer in time is still the device's: its late answer must not be taken
    for the next request's, and the request buffer must not be written until it comes. Until
@@ -332,8 +371,13 @@ static struct rvd_info info = { 0 };
 struct buffer {
     u32 context, mem_handle, pages; u8 *mem;    /* context: 0 free, or ZOMBIE */
     u32 width, height, scanout;
+    u32 dying;                                  /* released while a submission was out (late_work) */
+    u32 unborn;                                 /* made while one was out: the host has not heard of it */
+    struct rvd_buffer_create make;              /* ...and what to tell it */
 };
 static u32 ctx_owner[MAX_CONTEXTS] = { 0 };
+static u32 fence_done[MAX_CONTEXTS];            /* newest renderer fence the host answered, by context */
+static u32 last_fence;                          /* the one render_fence made last */
 static u32 win_attached[MAX_CONTEXTS];       /* the desktop image a context may copy into (RVD_PRESENT_WINDOW) */
 static struct buffer *buffers = 0;
 static u32 *page_table = 0;                     /* scratch: one entry per page of a new buffer */
@@ -343,9 +387,22 @@ static u32 gpu_page = 0;                        /* currently requested applicati
 static u32 presenter = 0;                       /* process whose final handle returns the display to GDI */
 static u32 pending_gpu = 0;                     /* latest GPU image awaiting a display update */
 static u32 last_gpu_update = 0;
+/* How often a program's image goes to the screen. The update is a request the guest waits
+   for, and what it costs is the host's business: a host that shows the picture in a window
+   answers in about 0.2 ms, one that reads every picture back (QEMU's egl-headless behind a VNC
+   console) took 1 to 6 ms in 3DMark03's game tests and 40 to 100 ms with the GPU behind. Where
+   the answer comes at once the image goes on the program's flip, at most every GPU_FAST_MS:
+   twice in a 60 Hz refresh, so each refresh finds a new picture while the program draws that
+   fast (one update per 17 ms gave 58 a second: on a 59.74 Hz screen the same picture twice,
+   about twice a second). Where it does not, every update takes that time from the program and
+   the period stays DISPLAY_PERIOD_MS. gpu_cost is the answer time's running mean in 1/256 ms.
+   (Queueing the update instead of waiting was tried: the guest then stood blocked inside the
+   host at its next request, with its clock losing a quarter in the game tests.) */
+#define GPU_FAST_MS 8
 static u32 display_serial, gpu_flips, gpu_updates, timer_updates;
 static u32 cpu_owner, last_cpu_sample, cpu_flips, cpu_samples, cpu_uploads;
 #define DISPLAY_PERIOD_MS 17
+static u32 gpu_period = DISPLAY_PERIOD_MS, gpu_cost = 256;
 #define DOS13_PERIOD_MS 14
 static u32 visible = 0;                         /* last SET_SCANOUT acknowledged */
 static u32 takeover = 0;                        /* virtio has taken the display from VGA */
@@ -365,8 +422,20 @@ static int is_vga_mode13(void);
 static u32 dac_return_vm, dac_return_token, dac_return_time;
 static u32 dac_focus_serial;
 static u32 display_w, display_h, display_bpp, vram_bytes, display_offset;
+static int display_heap;                        /* display_offset counts from the DirectDraw heap's
+                                                   start, not the card's memory (RVD_DESKTOP_HEAP) */
 static u32 palette[256];
+/* The gamma ramp the display driver was given (GDI's SetDeviceGammaRamp, DirectDraw's gamma
+   control), 8 bits a value: red, green, blue. gamma_next collects a new one entry by entry
+   (vgpu_display_gamma); gamma is the one in force, gamma_on says it is not the identity, and
+   gamma_serial counts its changes for the OpenGL driver (RVD_GAMMA). QEMU puts no lookup table
+   on a true-colour picture, so the ramp is applied here, where the desktop's pixels are copied
+   (mirror_row), and by the OpenGL driver where it presents a picture from the GPU. */
+static u8 gamma[3][256], gamma_next[3][256];
+static u32 gamma_on, gamma_serial;
 static u8 *vram;
+/* The DirectDraw heap (RVD_HEAP): made at the first call, kept until Windows ends. */
+static struct rvd_heap heap = { 0 };
 
 int vgpu_has_virgl(void)
 {
@@ -434,7 +503,8 @@ static int setup_queue(struct vq *q, u16 index)
     return 1;
 }
 
-static void enqueue_pair(u16 head, u32 req_pa, u32 req_len, u32 resp_pa, u32 resp_len)
+/* Put a request in the queue; the host is told by kick(), which may follow more than one. */
+static void enqueue_quiet(u16 head, u32 req_pa, u32 req_len, u32 resp_pa, u32 resp_len)
 {
     struct vq *q = &ctrlq;
     struct vq_desc *d = &q->desc[head];
@@ -444,7 +514,17 @@ static void enqueue_pair(u16 head, u32 req_pa, u32 req_len, u32 resp_pa, u32 res
     d[1].flags = VQ_DESC_WRITE; d[1].next = 0;
     q->avail->ring[q->avail->idx % q->size] = head;
     q->avail->idx++;
-    wr16(q->notify, 0, q->index);
+}
+
+static void kick(void)
+{
+    wr16(ctrlq.notify, 0, ctrlq.index);
+}
+
+static void enqueue_pair(u16 head, u32 req_pa, u32 req_len, u32 resp_pa, u32 resp_len)
+{
+    enqueue_quiet(head, req_pa, req_len, resp_pa, resp_len);
+    kick();
 }
 
 /* Fenced work may complete after the flush queued behind it. Only the head ID identifies a
@@ -460,9 +540,26 @@ static void drain_control(void)
         if (!id) {
             regular_bytes = e->len;
             regular_done = 1;
+        } else if (id == SUBMIT_HEAD && submit_flying) {
+            const struct gpu_ctrl_hdr *r = (const struct gpu_ctrl_hdr *)(sub_buf + SUB_REPLY);
+            if (e->len != sizeof(*r) || r->type != GPU_RESP_OK_NODATA) {
+                dbg("rvd: a submission was answered "); dbg_hex(r->type); dbg("\r\n");
+                submit_failed = 1;
+            }
+            submit_flying = 0;
         } else if (!(id & 1) && id + 1 < q->size && id < QUEUE_SIZE) {
             u32 slot = id / 2 - 1;
-            if (fences_busy & (1UL << slot)) {
+            if (train_mask & (1UL << slot)) {
+                const struct gpu_ctrl_hdr *r = (const struct gpu_ctrl_hdr *)
+                    (train_buf + (slot + 1) * TRAIN_BYTES - sizeof(*r));
+                if (e->len != sizeof(*r) || r->type != GPU_RESP_OK_NODATA) {
+                    dbg("rvd: request "); dbg_hex(*(u32 *)(train_buf + slot * TRAIN_BYTES));
+                    dbg(" answered "); dbg_hex(r->type); dbg("\r\n");
+                    train_failed = 1;
+                }
+                train_mask &= ~(1UL << slot);
+                fences_busy &= ~(1UL << slot);
+            } else if (fences_busy & (1UL << slot)) {
                 struct fence_slot *s = &fences[slot];
                 int ok = e->len == sizeof(s->reply) && s->reply.type == GPU_RESP_OK_NODATA &&
                          (s->reply.flags & 1) && s->reply.fence_lo == s->cmd.hdr.fence_lo &&
@@ -475,12 +572,95 @@ static void drain_control(void)
                         dbg("rvd: queued render fence failed, switching to waited fences\r\n");
                     async_failed = 1;
                 }
+                /* Answered, well or badly: nobody may wait for it any longer. */
+                if (s->cmd.hdr.type == GPU_CMD_SUBMIT_3D && s->cmd.hdr.ctx_id < MAX_CONTEXTS &&
+                    (long)(s->cmd.hdr.fence_lo - fence_done[s->cmd.hdr.ctx_id]) > 0)
+                    fence_done[s->cmd.hdr.ctx_id] = s->cmd.hdr.fence_lo;
                 fences_busy &= ~(1UL << slot);
             }
         }
         q->last_used++;
     }
-    (void)rd8(isr, 0);
+    /* The card's interrupt state is read to take back whatever it has latched; its line is
+       switched off (quiet_interrupt), so nothing waits for that, and every read is a trip out
+       of the guest that stands until QEMU's main thread is free: after each answer it was a
+       quarter of the samples in 3DMark03's second CPU test on the reference host. A few times
+       a second is enough. Never while a submission is out (the read would stand until the host
+       has done it, and the caller may only be asking whether a fence is back). */
+    if (!submit_flying) {
+        u32 now = vmm_time_ms();
+        if (now - last_isr_read >= 250) {
+            last_isr_read = now;
+            (void)rd8(isr, 0);
+        }
+    }
+}
+
+/* Before anything else goes to the device: the submission that is out has to be answered. */
+static void late_work(void);
+
+static int wait_submit(void)
+{
+    u32 start = vmm_time_ms(), spins = 0;
+    while (submit_flying) {
+        drain_control();
+        if (submit_flying && (++spins & 0xFFF) == 0 && vmm_time_ms() - start > timeout_ms) {
+            dbg("rvd: no answer yet to a submission: nothing goes to the device until it comes\r\n");
+            stalled = 1;
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* The requests of a train that are out: the host is told, then all are waited for. */
+static int train_flush(void)
+{
+    u32 start = vmm_time_ms(), spins = 0;
+    if (!train_mask)
+        return 1;
+    kick();
+    while (train_mask) {
+        drain_control();
+        if (train_mask && (++spins & 0xFFF) == 0 && vmm_time_ms() - start > timeout_ms) {
+            dbg("rvd: no answer yet to buffer requests: nothing goes to the device until it comes\r\n");
+            stalled = 1;
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* While a train is made up (train_on): the request in req_buf goes into a free slot instead
+   of out, and counts as answered "ok"; what the host really said is read when the train comes
+   back (drain_control), and a refusal is only logged. 0 when the request has to go the usual
+   way (no slot even after sending what is out, or too long). */
+static int train_add(u32 req_len)
+{
+    u32 slot, slots = FENCE_SLOTS - 1, pass;      /* (not SUBMIT_HEAD's pair) */
+    struct gpu_ctrl_hdr *r;
+
+    if (!train_buf || ctrlq.size != QUEUE_SIZE || req_len > TRAIN_BYTES - sizeof(*r))
+        return 0;
+    for (pass = 0; pass < 2; pass++) {
+        for (slot = slots; slot-- > 0; )          /* from the top: fences take theirs from below */
+            if (!(fences_busy & (1UL << slot))) {
+                u8 *m = train_buf + slot * TRAIN_BYTES;
+                r = (struct gpu_ctrl_hdr *)(m + TRAIN_BYTES - sizeof(*r));
+                copy(m, req_buf, (req_len + 3) & ~3UL);
+                zero(r, sizeof(*r));
+                fences_busy |= 1UL << slot;
+                train_mask |= 1UL << slot;
+                enqueue_quiet((u16)((slot + 1) * 2), train_phys + slot * TRAIN_BYTES, req_len,
+                              train_phys + (slot + 1) * TRAIN_BYTES - sizeof(*r), sizeof(*r));
+                ((struct gpu_ctrl_hdr *)resp_buf)->type = GPU_RESP_OK_NODATA;
+                return 1;
+            }
+        if (!train_flush())
+            return 0;
+        drain_control();
+    }
+    return 0;
 }
 
 /* The main request remains synchronous. Its dedicated descriptors and pages can be reused
@@ -489,7 +669,11 @@ static u32 command(u32 req_len, u32 resp_len)
 {
     struct vq *q = &ctrlq;
     u32 start, spins = 0;
-    if (stalled)
+    if (stalled || !wait_submit())
+        return 0;
+    if (train_on && resp_len == sizeof(struct gpu_ctrl_hdr) && train_add(req_len))
+        return resp_len;
+    if (train_mask && !train_flush())           /* (one too long for a slot: after the others) */
         return 0;
     regular_done = 0;
     enqueue_pair(0, req_phys, req_len, resp_phys, resp_len);
@@ -602,6 +786,8 @@ static int start_transport(void)
     if (rd8(common, CC_DEVICE_STATUS) != 0)
         return 0;
     fences_busy = regular_done = async_failed = 0;
+    train_mask = train_on = train_failed = 0;
+    submit_flying = submit_failed = 0;
     wr8(common, CC_DEVICE_STATUS, STATUS_ACKNOWLEDGE);
     wr8(common, CC_DEVICE_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
     wr32(common, CC_DEVICE_FEATURE_SELECT, 0);
@@ -628,6 +814,10 @@ static int start_transport(void)
     }
     if (!req_buf)
         req_buf = (u8 *)vmm_alloc_contig(REQ_PAGES, &req_phys);
+    if (!train_buf)                             /* without it each request is waited for, as before */
+        train_buf = (u8 *)vmm_alloc_contig((FENCE_SLOTS * TRAIN_BYTES + 4095) >> 12, &train_phys);
+    if (!sub_buf)                               /* without it submissions are waited for, as before */
+        sub_buf = (u8 *)vmm_alloc_contig(REQ_PAGES + 1, &sub_phys);
     if (!resp_buf)
         resp_buf = (u8 *)vmm_alloc_contig(RESP_PAGES, &resp_phys);
     if (!buffers)
@@ -850,9 +1040,106 @@ static void drop_gpu_page(void)
 
 /* The host forgets the buffer; then its memory is free again. While the device is stalled the
    buffer becomes a zombie instead, its memory kept: the request still out may write into it. */
+/* Making or releasing a buffer while a submission is out would have to wait for it: the host
+   learns of a buffer, and forgets it, by requests of their own, and those go after the
+   submission. Mesa releases the buffers of a batch and asks for new ones right after sending it
+   (3DMark03's second CPU test: five of each a frame; 6.9 and 2.1 of 41 ms standing in those two
+   calls on the host with the slower processor), so the guest stood still for as long as the host
+   worked on the batch. Instead such a buffer is only marked: a new one has its memory and its
+   handle at once (unborn) and the host is told later; a released one (dying) keeps both until
+   the host has been told. late_work() does the telling: at the start of the next call that
+   finds the submission answered, before a request that needs the host to know (a transfer, a
+   present), and in the next RVD_SUBMIT once it has waited for the one before, so the host knows
+   every buffer before commands that name it. Never from inside command(): a request is being
+   put together in the one request buffer by then. A failure to make a buffer on the host is
+   therefore reported late, in the log only. */
+#define LATE_MAX 512
+static u16 late[LATE_MAX];
+static u32 nlate, late_busy;
+
+/* A released buffer's memory is kept for the next buffer of its size. Windows 98 takes long
+   to hand out fixed, zeroed pages and to take them back: Mesa asks for about five new buffers
+   of a megabyte a frame in 3DMark03's second CPU test and releases as many, and a tenth of
+   that frame on the reference host went by inside _PageAllocate and _PageFree (65 of 600
+   stack samples). Up to SPARE_PAGES of memory wait in at most SPARE_MAX pieces, none larger
+   than SPARE_ONE; a piece is zeroed again when it is taken, as new pages are. All of it goes
+   back to Windows when the last context ends. */
+#define SPARE_MAX   24
+#define SPARE_ONE   2048UL                      /* pages: 8 MB */
+#define SPARE_PAGES 4096UL                      /* 16 MB */
+static struct { u32 handle, pages; u8 *mem; } spare[SPARE_MAX];
+static u32 spare_total;
+
+/* *pages: asked for, and what the piece has (a spare piece may be up to twice as large: Mesa's
+   upload buffers are not all of one size). */
+static u8 *pages_get(u32 *pages, u32 *handle)
+{
+    u32 i, best = SPARE_MAX;
+    for (i = 0; i < SPARE_MAX; i++)
+        if (spare[i].mem && spare[i].pages >= *pages && spare[i].pages <= *pages * 2 &&
+            (best == SPARE_MAX || spare[i].pages < spare[best].pages))
+            best = i;
+    if (best < SPARE_MAX) {
+        u8 *mem = spare[best].mem;
+        u32 *w = (u32 *)mem, n = spare[best].pages << 10;
+        *handle = spare[best].handle;
+        *pages = spare[best].pages;
+        spare[best].mem = 0;
+        spare_total -= spare[best].pages;
+        while (n--)
+            *w++ = 0;
+        return mem;
+    }
+    return (u8 *)vmm_alloc_pages(*pages, handle);
+}
+
+static void pages_put(u32 handle, u8 *mem, u32 pages)
+{
+    u32 i;
+    if (mem && pages <= SPARE_ONE && spare_total + pages <= SPARE_PAGES)
+        for (i = 0; i < SPARE_MAX; i++)
+            if (!spare[i].mem) {
+                spare[i].handle = handle;
+                spare[i].pages = pages;
+                spare[i].mem = mem;
+                spare_total += pages;
+                return;
+            }
+    vmm_free_pages(handle);
+}
+
+static void pages_drop(void)
+{
+    u32 i;
+    for (i = 0; i < SPARE_MAX; i++)
+        if (spare[i].mem) {
+            vmm_free_pages(spare[i].handle);
+            spare[i].mem = 0;
+        }
+    spare_total = 0;
+}
+
+/* Every new and every released buffer waits for late_work, also when no submission is out:
+   the requests then go as one train with the others of its stretch (three round trips to the
+   host for a new buffer and two for a released one otherwise). Not without the train's
+   memory, and not when requests are not waited for at all (a test's setting). */
+static int late_always(void)
+{
+    return submit_flying || (train_buf && ctrlq.size == QUEUE_SIZE && timeout_ms != RVD_TIMEOUT_AT_ONCE);
+}
+
 static void buffer_destroy(struct buffer *b, int detach)
 {
     u32 id = (u32)(b - buffers) + 1;
+
+    b->dying = 0;                               /* (late_work must not take it a second time) */
+    if (b->unborn) {                            /* the host never heard of it */
+        b->unborn = 0;
+        pages_put(b->mem_handle, b->mem, b->pages);
+        b->context = 0;
+        b->mem = 0;
+        return;
+    }
 
     if (id == gpu_page || id == visible) {
         drop_gpu_page();
@@ -871,16 +1158,91 @@ static void buffer_destroy(struct buffer *b, int detach)
         b->context = ZOMBIE;
         return;
     }
-    vmm_free_pages(b->mem_handle);
+    /* (not taken again before the host has let go of it: a new buffer is made by a later call,
+       and late_work waits for its requests before it returns) */
+    pages_put(b->mem_handle, b->mem, b->pages);
     b->context = 0;
     b->mem = 0;
 }
 
-static u32 buffer_create(const struct rvd_buffer_create *c, struct rvd_buffer *out)
+static int attach_backing(u32 id, u8 *mem, u32 pages);
+
+/* Tell the host of a buffer that has its memory. 0, or the error; the buffer is gone or a
+   zombie then. */
+static u32 host_make(struct buffer *b, const struct rvd_buffer_create *c)
 {
     struct gpu_resource_create_3d *rc;
+    u32 id = (u32)(b - buffers) + 1;
+
+    rc = (struct gpu_resource_create_3d *)request(GPU_CMD_RESOURCE_CREATE_3D, c->context, sizeof(*rc));
+    rc->id = id;
+    rc->target = c->target;         rc->format = c->format;         rc->bind = c->bind;
+    rc->width = c->width;           rc->height = c->height;         rc->depth = c->depth;
+    rc->array_size = c->array_size; rc->last_level = c->last_level; rc->nr_samples = c->nr_samples;
+    rc->flags = c->flags;
+    if (!simple(sizeof(*rc))) {
+        if (stalled) {                          /* the host may make it yet */
+            b->context = ZOMBIE;
+            return ERROR_TIMEOUT;
+        }
+        vmm_free_pages(b->mem_handle);
+        b->mem = 0;
+        b->context = 0;
+        return ERROR_GEN_FAILURE;
+    }
+    if (!attach_backing(id, b->mem, b->pages) ||
+        !one_id(GPU_CMD_CTX_ATTACH_RESOURCE, c->context, id)) {
+        b->context = c->context;
+        buffer_destroy(b, 0);
+        return failure();
+    }
+    return 0;
+}
+
+static void late_work(void)
+{
+    u32 i, n = nlate;
+
+    if (!n || late_busy || stalled)
+        return;
+    late_busy = 1;                              /* the requests below come back through command() */
+    nlate = 0;
+    /* They go out as one train: three requests for a new buffer and two for a released one,
+       each waited for alone, were 25 trips to the host and back in a frame of 3DMark03's second
+       CPU test, a quarter of that frame on the reference host (stack samples: the guest in the
+       notification write and in the register read after each answer). */
+    train_on = timeout_ms != RVD_TIMEOUT_AT_ONCE;
+    for (i = 0; i < n && !stalled; i++) {
+        struct buffer *b = &buffers[late[i] - 1];
+        if (!b->context || b->context == ZOMBIE)
+            continue;
+        if (b->unborn) {
+            if (b->dying) {                     /* made and released in the same stretch */
+                buffer_destroy(b, 0);
+                continue;
+            }
+            b->unborn = 0;
+            if (host_make(b, &b->make)) {
+                dbg("rvd: the host did not make buffer "); dbg_hex(late[i]); dbg("\r\n");
+                continue;
+            }
+        }
+        if (b->dying)
+            buffer_destroy(b, 1);
+    }
+    train_on = 0;
+    train_flush();
+    if (train_failed) {
+        dbg("rvd: the host refused a request about a buffer (above)\r\n");
+        train_failed = 0;
+    }
+    late_busy = 0;
+}
+
+static u32 buffer_create(const struct rvd_buffer_create *c, struct rvd_buffer *out)
+{
     struct buffer *b;
-    u32 i, id, pages;
+    u32 i, id, pages, err;
 
     if (!valid_context(c->context))
         return ERROR_INVALID_PARAMETER;
@@ -898,32 +1260,22 @@ static u32 buffer_create(const struct rvd_buffer_create *c, struct rvd_buffer *o
         return ERROR_NO_MORE_ITEMS;
     id = (u32)(b - buffers) + 1;
 
-    b->mem = (u8 *)vmm_alloc_pages(pages, &b->mem_handle);
+    b->mem = pages_get(&pages, &b->mem_handle);
     if (!b->mem)
         return ERROR_NOT_ENOUGH_MEMORY;
     b->pages = pages;                           /* counted by RVD_GET_STATS, zombie or not */
-
-    rc = (struct gpu_resource_create_3d *)request(GPU_CMD_RESOURCE_CREATE_3D, c->context, sizeof(*rc));
-    rc->id = id;
-    rc->target = c->target;         rc->format = c->format;         rc->bind = c->bind;
-    rc->width = c->width;           rc->height = c->height;         rc->depth = c->depth;
-    rc->array_size = c->array_size; rc->last_level = c->last_level; rc->nr_samples = c->nr_samples;
-    rc->flags = c->flags;
-    if (!simple(sizeof(*rc))) {
-        if (stalled) {                          /* the host may make it yet */
-            b->context = ZOMBIE;
-            return ERROR_TIMEOUT;
-        }
-        vmm_free_pages(b->mem_handle);
-        b->mem = 0;
-        return ERROR_GEN_FAILURE;
-    }
-
-    if (!attach_backing(id, b->mem, pages) ||
-        !one_id(GPU_CMD_CTX_ATTACH_RESOURCE, c->context, id)) {
-        b->context = c->context;
-        buffer_destroy(b, 0);
-        return failure();
+    b->dying = b->unborn = 0;
+    if (submit_flying)
+        drain_control();
+    if (late_always() && !stalled && !late_busy && nlate < LATE_MAX) {
+        b->unborn = 1;                          /* the host is told later (late_work) */
+        b->make = *c;
+        late[nlate++] = (u16)id;
+    } else {
+        b->context = c->context;                /* (host_make clears it again on failure) */
+        err = host_make(b, c);
+        if (err)
+            return err;
     }
     b->context = c->context;
     b->width = c->width;
@@ -954,6 +1306,11 @@ static void context_destroy(u32 ctx)
     }
     win_attached[ctx] = 0;
     ctx_owner[ctx] = stalled ? ZOMBIE : 0;
+    for (i = 1; i < MAX_CONTEXTS; i++)
+        if (ctx_owner[i] && ctx_owner[i] != ZOMBIE)
+            break;
+    if (i == MAX_CONTEXTS)
+        pages_drop();                           /* the last context: the spare memory goes back */
 }
 
 /* Have the host forget the zombies, now that it answers again; stops if it stalls again. */
@@ -996,7 +1353,7 @@ static int device_ready(void)
     if (timeout_ms == RVD_TIMEOUT_AT_ONCE)
         return 0;
     drain_control();
-    if (!regular_done)
+    if (!regular_done || submit_flying)
         return 0;
     if (unref_pending)
         finish_late_unref();
@@ -1042,6 +1399,8 @@ static struct fence_slot *new_fence(void)
 {
     u32 i, slots = ctrlq.size / 2 - 1;
     drain_control();
+    if (ctrlq.size == QUEUE_SIZE)
+        slots--;                                 /* SUBMIT_HEAD's pair */
     if (slots && !async_failed && timeout_ms != RVD_TIMEOUT_AT_ONCE) {
         if (!fences)
             fences = (struct fence_slot *)vmm_alloc_contig(
@@ -1059,27 +1418,50 @@ static struct fence_slot *new_fence(void)
     return 0;
 }
 
+/* A request that is sent while QEMU still works on the one before does not come back from its
+   notification until QEMU is done: the guest's processor stands still inside the host, and
+   Windows 98 loses the timer ticks of that time (seen in a KVM trace: up to 92 ms per display
+   update in a GPU-bound scene, the guest clock at 0.53 to 0.70 of real time). Waiting inside
+   the guest for an answer costs the same time and no ticks. So a fence that another request
+   follows at once goes into the queue quietly (fence_quiet) and the follower's notification
+   tells the host of both; the follower's answer then covers the fence's work too. */
+static int fence_quiet;
+
 static void send_fence(struct fence_slot *s, u32 bytes)
 {
     u32 i = (u32)(s - fences), pa = fences_phys + i * sizeof(*s);
-    enqueue_pair((u16)((i + 1) * 2), pa, bytes, pa + sizeof(s->cmd), sizeof(s->reply));
+    enqueue_quiet((u16)((i + 1) * 2), pa, bytes, pa + sizeof(s->cmd), sizeof(s->reply));
+    if (!fence_quiet)
+        kick();
 }
 
 /* The renderer fence pushes out the preceding GL work before the display command. */
+static int render_fence_queued(u32 ctx)
+{
+    struct fence_slot *s = new_fence();
+    if (!s)
+        return 0;
+    s->cmd.hdr.type = GPU_CMD_SUBMIT_3D;
+    s->cmd.hdr.ctx_id = ctx;
+    last_fence = s->cmd.hdr.fence_lo;
+    send_fence(s, sizeof(s->cmd.submit));
+    return 1;
+}
+
 static int render_fence(u32 ctx)
 {
     struct gpu_submit *submit;
-    struct fence_slot *s = new_fence();
-    if (s) {
-        s->cmd.hdr.type = GPU_CMD_SUBMIT_3D;
-        s->cmd.hdr.ctx_id = ctx;
-        send_fence(s, sizeof(s->cmd.submit));
+    if (render_fence_queued(ctx))
         return 1;
-    }
     /* Back-pressure: the normal pair always fits, even with all async descriptors in use. */
     submit = (struct gpu_submit *)request(GPU_CMD_SUBMIT_3D, ctx, sizeof(*submit));
     fence_request(&submit->hdr);
-    return simple(sizeof(*submit));
+    last_fence = submit->hdr.fence_lo;
+    if (!simple(sizeof(*submit)))
+        return 0;
+    if (ctx < MAX_CONTEXTS)
+        fence_done[ctx] = last_fence;
+    return 1;
 }
 
 static int set_scanout(u32 id, u32 w, u32 h)
@@ -1109,7 +1491,11 @@ static int flush_scanout(u32 id, u32 w, u32 h, const struct gpu_rect *damage)
     f->rect.h = h;
     if (damage)
         f->rect = *damage;
-    return simple(sizeof(*f));
+    mark('U');
+    if (!simple(sizeof(*f)))
+        return 0;
+    mark('D');
+    return 1;
 }
 
 static void release_upload_test(void)
@@ -1286,12 +1672,60 @@ static int valid_page(u32 w, u32 h, u32 bpp, u32 offset)
     return offset <= vram_bytes && offset % row == 0 && h <= (vram_bytes - offset) / row;
 }
 
+/* The page the CPU's side of the display is read from: in the card's memory at the start of a
+   line, or, with in_heap, anywhere in the DirectDraw heap: a flip chain's back buffer the card's
+   8 MB had no room for (two pages of 1280x1024 in 32 bits are 10 MB). The card can't show that
+   one, the mirror can. The heap may be paged out; every reader runs where a page fault may
+   block (a request's thread, or the refresh event, which waits for a passive moment). */
+static int valid_source(u32 w, u32 h, u32 bpp, u32 offset, int in_heap)
+{
+    if (!in_heap)
+        return valid_page(w, h, bpp, offset);
+    return valid_page(w, h, bpp, 0) && heap.address && offset < heap.size &&
+           h <= (heap.size - offset) / (w * (bpp / 8));
+}
+
+static const u8 *page_source(u32 offset, int in_heap)
+{
+    return (in_heap ? (const u8 *)heap.address : vram) + offset;
+}
+
 /* One row of VGA pixels into the shadow, compared as it is copied: 1 if it changed, and the
    changed columns widen *lo..*hi. */
+/* A pixel (00RRGGBB) through the gamma ramp. */
+static u32 ramp_pixel(u32 p)
+{
+    return ((u32)gamma[0][(p >> 16) & 255] << 16) | ((u32)gamma[1][(p >> 8) & 255] << 8) |
+           gamma[2][p & 255];
+}
+
 static int mirror_row(u32 *dst, const u8 *src, u32 w, u32 bpp, u32 *lo, u32 *hi)
 {
     u32 i, pixel, first = w, last = 0;
-    if (bpp == 32) {
+    if (gamma_on) {                     /* each pixel as 00RRGGBB, then through the ramp */
+        const u16 *s16 = (const u16 *)src;
+        const u32 *s32 = (const u32 *)src;
+        for (i = 0; i < w; i++) {
+            if (bpp == 32) {
+                pixel = s32[i];
+            } else if (bpp == 16) {
+                u32 p = s16[i], r = p >> 11, g = (p >> 5) & 63, b = p & 31;
+                pixel = ((r << 3 | r >> 2) << 16) | ((g << 2 | g >> 4) << 8) | (b << 3 | b >> 2);
+            } else if (bpp == 24) {
+                pixel = src[0] | ((u32)src[1] << 8) | ((u32)src[2] << 16);
+                src += 3;
+            } else {
+                pixel = palette[*src++];
+            }
+            pixel = ramp_pixel(pixel);
+            if (dst[i] != pixel) {
+                dst[i] = pixel;
+                if (first == w)
+                    first = i;
+                last = i;
+            }
+        }
+    } else if (bpp == 32) {
         const u32 *s = (const u32 *)src;
         for (i = 0; i < w; i++)
             if (dst[i] != s[i]) {
@@ -1344,12 +1778,11 @@ static int mirror_row(u32 *dst, const u8 *src, u32 w, u32 bpp, u32 *lo, u32 *hi)
 /* The DIB engine, DirectDraw locks and the software cursor all write these same VGA bytes.
    Sample them at a desktop event so writes without any later driver call remain visible.
    Compare the shadow as we copy; *damage gets the changed rectangle. A still desktop generates no
-   device commands. */
-static int mirror_pixels(struct desktop_image *d, u32 bpp, u32 offset, struct gpu_rect *damage,
+   device commands. src: the page (page_source). */
+static int mirror_pixels(struct desktop_image *d, u32 bpp, const u8 *src, struct gpu_rect *damage,
                          int quiet)
 {
     static u32 phase;
-    const u8 *src = vram + offset;
     u32 *dst = (u32 *)d->mem;
     u32 w = d->w, h = d->h, pitch = w * (bpp / 8), y, first = h, last = 0, lo = w, hi = 0;
     if (quiet) {
@@ -1720,7 +2153,7 @@ static int desktop_refresh(int paced)
     u32 w = display_w, h = display_h, bpp = display_bpp, offset = display_offset;
     u32 serial = display_serial, start = vmm_time_ms();
     u32 generation = 0;
-    int text = 0, mode13 = 0, changed;
+    int text = 0, mode13 = 0, changed, in_heap = display_heap;
     struct vga_text v;
     unsigned slot = desktop_slot, previous_mode13_slot, i;
     struct desktop_image *d;
@@ -1765,7 +2198,7 @@ static int desktop_refresh(int paced)
             if (!mode13 || dos_active != vgpu_dac_vm || vmm_rearm_dac(dos_active))
                 dac_focus_serial = 0;
         }
-    } else if (!valid_page(w, h, bpp, offset))
+    } else if (!valid_source(w, h, bpp, offset, in_heap))
         return 0;
     if (!vram) {
         u32 bar = pci_read32(gpu.bdf, 0x10);
@@ -1807,7 +2240,7 @@ static int desktop_refresh(int paced)
     } else {
         /* The host already holds this image's earlier pixels: send only the changed rows. */
         int same = !d->upload && slot == desktop_slot && visible == id;
-        changed = mirror_pixels(d, bpp, offset, &damage, same && !cpu_owner);
+        changed = mirror_pixels(d, bpp, page_source(offset, in_heap), &damage, same && !cpu_owner);
         if (changed && same)
             region = &damage;
     }
@@ -1902,6 +2335,7 @@ void __cdecl vgpu_display_mode(u32 bpp, u32 size, u32 bytes)
     vram_bytes = bytes;
     display_bpp = bpp;
     display_offset = presenter = 0;
+    display_heap = 0;
     drop_gpu_page();
     if (takeover)
         queue_refresh(1);
@@ -1912,8 +2346,36 @@ void __cdecl vgpu_display_colour(u32 index, u32 colour)
     palette[index] = colour & 0xffffff;
 }
 
+/* The display driver's gamma ramp, an entry at a time: index 0 to 255 with the entry's values
+   as 00RRGGBB, then index 256, which puts the collected ramp in force. Only recorded here (the
+   caller holds the Win16 lock): the next refresh finds every pixel of the mirror changed, and
+   the OpenGL driver sees a new serial at its next present. */
+void __cdecl vgpu_display_gamma(u32 index, u32 value)
+{
+    u32 i, on = 0;
+    if (index < 256) {
+        gamma_next[0][index] = (u8)(value >> 16);
+        gamma_next[1][index] = (u8)(value >> 8);
+        gamma_next[2][index] = (u8)value;
+        return;
+    }
+    for (i = 0; i < 256; i++) {
+        gamma[0][i] = gamma_next[0][i];
+        gamma[1][i] = gamma_next[1][i];
+        gamma[2][i] = gamma_next[2][i];
+        if (gamma[0][i] != i || gamma[1][i] != i || gamma[2][i] != i)
+            on = 1;
+    }
+    gamma_on = on;
+    gamma_serial++;
+}
+
 /* SET_SCANOUT takes the console from VGA for this boot. The DOS image uses the same
    transport so the GPU contexts and display resources stay valid across a switch. */
+static void cursor_hide_now(void);
+static void cursor_tick(void);
+static u8 *cursor_reqs;                 /* the cursor queue's requests (the pointer, below) */
+
 u32 __cdecl vgpu_show_dos(u32 vm)
 {
     if (takeover && vram) {
@@ -1925,6 +2387,7 @@ u32 __cdecl vgpu_show_dos(u32 vm)
         dac_resume.window_stream = 0;
         dac_focus_serial = vgpu_dac_vm == vm ? display_serial : 0;
         dos_reported = 0;
+        cursor_hide_now();
         queue_refresh(1);
         return dac_focus_serial;
     }
@@ -1939,6 +2402,7 @@ void __cdecl vgpu_leave_windows(void)
             dac_resume.vm = dos_active;
     }
     end_cpu_flips();
+    cursor_hide_now();
     display_serial++;
     dos_active = 0;
     dac_focus_serial = 0;
@@ -1948,11 +2412,20 @@ void __cdecl vgpu_leave_windows(void)
 
 static int publish_gpu(u32 id, struct buffer *b)
 {
-    u32 serial = display_serial, start = vmm_time_ms();
+    u32 serial = display_serial, start;
     pending_gpu = 0;
+    wait_submit();                               /* not counted as the update's own time */
+    start = vmm_time_ms();
+    fence_quiet = 1;                             /* the flush right behind tells the host of both */
     if (b && b->width == display_w && b->height == display_h && display_bpp &&
         render_fence(b->context) && set_scanout(id, b->width, b->height) &&
         flush_scanout(id, b->width, b->height, 0) && display_serial == serial) {
+        fence_quiet = 0;
+        gpu_cost = gpu_cost - gpu_cost / 8 + (vmm_time_ms() - start) * 32;
+        if (gpu_cost < 96)                       /* under about 0.4 ms */
+            gpu_period = GPU_FAST_MS;
+        else if (gpu_cost > 176)                 /* over about 0.7 ms */
+            gpu_period = DISPLAY_PERIOD_MS;
         end_cpu_flips();
         if (!gpu_page)
             dbg("rvd: presenting GPU image\r\n");
@@ -1962,12 +2435,22 @@ static int publish_gpu(u32 id, struct buffer *b)
         pal_release();
         return 1;
     }
+    if (fence_quiet) {                           /* a fence may sit in the queue untold */
+        fence_quiet = 0;
+        kick();
+    }
     drop_gpu_page();
     if (!stalled && display_bpp)
         desktop_refresh(0);
     if (display_bpp)
         queue_refresh(1);
     return 0;
+}
+
+/* May a pending image go now? */
+static int gpu_update_due(void)
+{
+    return vmm_time_ms() - last_gpu_update >= gpu_period;
 }
 
 static struct gpu_rect win_damage;       /* RVD_PRESENT_WINDOW: copied, not yet flushed */
@@ -1977,6 +2460,13 @@ void __cdecl vgpu_desktop_tick(void)
 {
     u32 age, start = vmm_time_ms();
     refresh_pending = 0;
+    /* Before the desktop is ours (VGA shows the card's memory) only the pointer is. */
+    if (!takeover && cursor_reqs && lock && !vmm_mutex_owner(lock)) {
+        vmm_mutex_enter(lock);
+        if (device_ready())
+            cursor_tick();
+        vmm_mutex_leave(lock);
+    }
     if (!takeover || (!upload.head && ((!display_bpp && !dos_active) || (gpu_page && !pending_gpu))))
         return;
     if (lock && !vmm_mutex_owner(lock)) {
@@ -1984,12 +2474,13 @@ void __cdecl vgpu_desktop_tick(void)
         if (upload.head && device_ready())
             retire_upload(1);
         if (takeover && (display_bpp || dos_active) && device_ready()) {
+            cursor_tick();
             if (!gpu_page) {
                 if (!cpu_owner || vmm_time_ms() - last_cpu_sample >= DISPLAY_PERIOD_MS)
                     desktop_refresh(cpu_owner != 0);
                 if (win_damage.w)
                     win_flush();         /* an OpenGL window's last frame */
-            } else if (pending_gpu == gpu_page && vmm_time_ms() - last_gpu_update >= DISPLAY_PERIOD_MS &&
+            } else if (pending_gpu == gpu_page && gpu_update_due() &&
                      publish_gpu(gpu_page, find_buffer(gpu_page)))
                 timer_updates++;
         }
@@ -2010,9 +2501,12 @@ void __cdecl vgpu_desktop_tick(void)
                 queue_refresh(age < 32 - 8 ? 32 - age : 8);
             }
         }
-        else if (!gpu_page || pending_gpu) {
-            age = vmm_time_ms() - (gpu_page ? last_gpu_update : last_cpu_sample);
+        else if (!gpu_page) {
+            age = vmm_time_ms() - last_cpu_sample;
             queue_refresh(age < DISPLAY_PERIOD_MS ? DISPLAY_PERIOD_MS - age : 1);
+        } else if (pending_gpu) {
+            age = vmm_time_ms() - last_gpu_update;
+            queue_refresh(age < gpu_period ? gpu_period - age : 1);
         }
     }
 }
@@ -2028,7 +2522,7 @@ static u32 present_image(const struct rvd_present *p, u32 process)
         ctx_owner[p->context] != process || !b->scanout ||
         b->width != p->width || b->height != p->height ||
         display_w != p->width || display_h != p->height ||
-        !valid_page(display_w, display_h, display_bpp, display_offset)) {
+        !valid_source(display_w, display_h, display_bpp, display_offset, display_heap)) {
         if (!reported) {
             dbg("rvd: scanout rejected, context "); dbg_hex(p->context);
             dbg(", resource "); dbg_hex(p->buffer);
@@ -2050,15 +2544,14 @@ static u32 present_image(const struct rvd_present *p, u32 process)
     }
     presenter = process;
     gpu_flips++;
+    mark('F');
     /* The resource already on screen can be drawn many times between display refreshes.
        Retain the most recent content there and arm the event even for a single final flip. */
-    if (gpu_page == p->buffer && visible == p->buffer) {
+    if (gpu_page == p->buffer && visible == p->buffer && !gpu_update_due()) {
+        pending_gpu = p->buffer;
         age = vmm_time_ms() - last_gpu_update;
-        if (age < DISPLAY_PERIOD_MS) {
-            pending_gpu = p->buffer;
-            if (queue_refresh(DISPLAY_PERIOD_MS - age))
-                return 0;
-        }
+        if (queue_refresh(age < gpu_period ? gpu_period - age : 1))
+            return 0;
     }
     return publish_gpu(p->buffer, b) ? 0 : failure();
 }
@@ -2071,15 +2564,119 @@ static u32 present_image(const struct rvd_present *p, u32 process)
    capture) find a recent picture, and the desktop copy only sends rows where that memory
    changed, which the next window frame covers again. Display updates are paced like
    full-screen ones; the desktop tick sends what is left when the program stops. */
-/* VIRGL_CCMD_BLIT. Rows, as seen with QEMU 10.0 and virglrenderer 1.1.0: the host's blit counts
-   the desktop image's rows from the bottom of the screen, so a straight copy of a picture comes
-   out upside down. Mesa therefore turns the window's image over as it makes it (top row last),
-   and both rectangles are given counted from the bottom. Checked with a banded test picture. */
+/* VIRGL_CCMD_BLIT. Rows: the window's image is an OpenGL picture, its top row last. Hosts differ
+   in how a blit counts rows in the desktop image, which QEMU makes with its top row first:
+   - QEMU 10.0 with virglrenderer 1.1.0 (Linux, Intel): both rectangles are counted from the
+     bottom, and the host turns the copy over itself.
+   - UTM on macOS (its own virglrenderer, over ANGLE): the desktop's rows are counted from the
+     top and the copy keeps the order of rows it finds, so the picture came out upside down and
+     40 rows too low (#345). There the source rectangle is given turned over (from its top row
+     downwards: a negative height).
+   window_rows() finds out which, once, by copying one row between two small images of the same
+   kinds and reading the result back. Checked with tools/win9x/glband on both hosts. */
 #define VIRGL_BLIT          16
 #define VIRGL_BLIT_WORDS    21      /* mask/filter, scissor x2, then dst and src: res, level, format,
                                        x, y, z, w, h, d */
 #define DESKTOP_FORMAT      2       /* VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM, as make_desktop creates it */
 static u32 win_image, last_win_flush, window_frames, win_logged_ctx, win_logged_count;
+
+#define PROBE_SRC   (MAX_BUFFERS + 1 + DESKTOP_SLOTS)   /* window_rows()'s two images */
+#define PROBE_DST   (PROBE_SRC + 1)
+#define PROBE_DARK  0x40404040UL                        /* the same in every channel order */
+#define PROBE_LIGHT 0xC0C0C0C0UL
+static int win_rows_down = -1;  /* 1: rows counted from the top, the copy turned over by us */
+
+/* 1 when the host counts the desktop's rows from the top and copies rows as they are; 0 when it
+   counts from the bottom and turns the copy over itself (and when the check can't tell). The
+   source is a 4x2 image like the window's (its format, a render target), dark in its first row
+   in memory and light in its second; the destination a 4x2 image made as the desktop is. Row 0
+   is copied to row 0. Read back, the dark row is the destination's first (top) row on a host
+   that takes rows as they are, its second on one that turns them over. */
+static int window_rows(u32 ctx, u32 format)
+{
+    struct gpu_resource_create_3d *rc;
+    struct gpu_create_2d *r2;
+    struct gpu_transfer_3d *t;
+    struct gpu_submit *s;
+    u32 *w, *src, *dst, handle, i, made = 0, answer = 0;
+    u8 *mem;
+
+    if (win_rows_down >= 0)
+        return win_rows_down;
+    win_rows_down = 0;
+    mem = (u8 *)vmm_alloc_pages(2, &handle);
+    if (!mem)
+        return 0;
+    src = (u32 *)mem;
+    dst = (u32 *)(mem + 4096);
+    for (i = 0; i < 8; i++) {
+        src[i] = i < 4 ? PROBE_DARK : PROBE_LIGHT;
+        dst[i] = 0;
+    }
+    rc = (struct gpu_resource_create_3d *)request(GPU_CMD_RESOURCE_CREATE_3D, ctx, sizeof(*rc));
+    rc->id = PROBE_SRC;
+    rc->target = 2;                             /* PIPE_TEXTURE_2D */
+    rc->format = format;
+    rc->bind = 2 | 8;                           /* render target, sampler view */
+    rc->width = 4; rc->height = 2; rc->depth = 1; rc->array_size = 1;
+    if (!simple(sizeof(*rc)))
+        goto out;
+    made = 1;
+    if (!attach_backing(PROBE_SRC, mem, 1) || !one_id(GPU_CMD_CTX_ATTACH_RESOURCE, ctx, PROBE_SRC))
+        goto out;
+    r2 = (struct gpu_create_2d *)request(GPU_CMD_RESOURCE_CREATE_2D, 0, sizeof(*r2));
+    r2->id = PROBE_DST;
+    r2->format = DESKTOP_FORMAT;
+    r2->w = 4; r2->h = 2;
+    if (!simple(sizeof(*r2)))
+        goto out;
+    made = 2;
+    if (!attach_backing(PROBE_DST, mem + 4096, 1) ||
+        !one_id(GPU_CMD_CTX_ATTACH_RESOURCE, ctx, PROBE_DST))
+        goto out;
+    t = (struct gpu_transfer_3d *)request(GPU_CMD_TRANSFER_TO_HOST_3D, ctx, sizeof(*t));
+    t->w = 4; t->h = 2; t->d = 1; t->id = PROBE_SRC; t->stride = 16;
+    if (!simple(sizeof(*t)))
+        goto out;
+    t = (struct gpu_transfer_3d *)request(GPU_CMD_TRANSFER_TO_HOST_3D, ctx, sizeof(*t));
+    t->w = 4; t->h = 2; t->d = 1; t->id = PROBE_DST; t->stride = 16;
+    if (!simple(sizeof(*t)))
+        goto out;
+    s = (struct gpu_submit *)request(GPU_CMD_SUBMIT_3D, ctx, sizeof(*s));
+    w = (u32 *)(s + 1);
+    *w++ = VIRGL_BLIT | ((u32)VIRGL_BLIT_WORDS << 16);
+    *w++ = 0xf; *w++ = 0; *w++ = 0;
+    *w++ = PROBE_DST; *w++ = 0; *w++ = DESKTOP_FORMAT; *w++ = 0; *w++ = 0; *w++ = 0;
+    *w++ = 4; *w++ = 1; *w++ = 1;
+    *w++ = PROBE_SRC; *w++ = 0; *w++ = format; *w++ = 0; *w++ = 0; *w++ = 0;
+    *w++ = 4; *w++ = 1; *w++ = 1;
+    s->size = (VIRGL_BLIT_WORDS + 1) * 4;
+    if (!simple(sizeof(*s) + s->size))
+        goto out;
+    t = (struct gpu_transfer_3d *)request(GPU_CMD_TRANSFER_FROM_HOST_3D, ctx, sizeof(*t));
+    t->w = 4; t->h = 2; t->d = 1; t->id = PROBE_DST; t->stride = 16;
+    if (!simple(sizeof(*t)))
+        goto out;
+    answer = 1;
+out:
+    if (made >= 2) {
+        one_id(GPU_CMD_CTX_DETACH_RESOURCE, ctx, PROBE_DST);
+        one_id(GPU_CMD_RESOURCE_UNREF, 0, PROBE_DST);
+    }
+    if (made >= 1) {
+        one_id(GPU_CMD_CTX_DETACH_RESOURCE, ctx, PROBE_SRC);
+        one_id(GPU_CMD_RESOURCE_UNREF, 0, PROBE_SRC);
+    }
+    dbg("rvd: window copy check, rows read back ");
+    dbg_hex(dst[0]); dbg(" "); dbg_hex(dst[4]);
+    if (answer && (dst[0] & 0xFFFFFF) == (PROBE_DARK & 0xFFFFFF) && !(dst[4] & 0xFFFFFF))
+        win_rows_down = 1;
+    dbg(win_rows_down ? ": the host takes rows as they are (UTM)\r\n" :
+        ": the host turns rows over\r\n");
+    if (!stalled)                               /* (else the host may still write there) */
+        vmm_free_pages(handle);
+    return win_rows_down;
+}
 
 static void win_flush(void)
 {
@@ -2110,6 +2707,7 @@ static u32 present_window(const struct rvd_window *p, u32 in_len, u32 process)
     struct gpu_submit *s;
     u32 *w, *words, id, i, age;
     long x0 = (long)p->x, y0 = (long)p->y;
+    int down;
 
     if (!lock)
         return ERROR_NOT_ENOUGH_MEMORY;
@@ -2123,7 +2721,7 @@ static u32 present_window(const struct rvd_window *p, u32 in_len, u32 process)
     /* A full-screen image, a DOS session or a game flipping VGA pages owns the display:
        the program shows this frame through GDI instead. */
     if (gpu_page || dos_active || cpu_owner || display_bpp < 16 ||
-        !valid_page(display_w, display_h, display_bpp, display_offset))
+        !valid_source(display_w, display_h, display_bpp, display_offset, display_heap))
         return ERROR_NOT_READY;
     id = MAX_BUFFERS + 1 + desktop_slot;
     if (!takeover || visible != id) {
@@ -2152,6 +2750,7 @@ static u32 present_window(const struct rvd_window *p, u32 in_len, u32 process)
             return failure();
         win_attached[p->context] = id;
     }
+    down = window_rows(p->context, p->format);
     s = (struct gpu_submit *)request(GPU_CMD_SUBMIT_3D, p->context, sizeof(*s));
     w = words = (u32 *)(s + 1);
     for (i = 0; i < p->count; i++) {
@@ -2171,11 +2770,13 @@ static u32 present_window(const struct rvd_window *p, u32 in_len, u32 process)
         *w++ = 0xf;                              /* RGBA, nearest, no scissor */
         *w++ = 0; *w++ = 0;
         *w++ = id; *w++ = 0; *w++ = DESKTOP_FORMAT;
-        *w++ = (u32)l; *w++ = display_h - (u32)bt; *w++ = 0;
+        *w++ = (u32)l; *w++ = down ? (u32)t : display_h - (u32)bt; *w++ = 0;
         *w++ = (u32)(r - l); *w++ = (u32)(bt - t); *w++ = 1;
         *w++ = p->buffer; *w++ = 0; *w++ = p->format;
-        *w++ = (u32)(l - x0); *w++ = p->height - (u32)(bt - y0); *w++ = 0;
-        *w++ = (u32)(r - l); *w++ = (u32)(bt - t);
+        *w++ = (u32)(l - x0);
+        *w++ = down ? p->height - (u32)(t - y0) : p->height - (u32)(bt - y0);
+        *w++ = 0;
+        *w++ = (u32)(r - l); *w++ = down ? (u32)(t - bt) : (u32)(bt - t);
         *w++ = 1;
         win_union((u32)l, (u32)t, (u32)r, (u32)bt);
     }
@@ -2184,6 +2785,7 @@ static u32 present_window(const struct rvd_window *p, u32 in_len, u32 process)
     s->size = (u32)((u8 *)w - (u8 *)words);
     if (!simple(sizeof(*s) + s->size) || !render_fence(p->context))
         return failure();
+    mark('F');
     if (!window_frames++)
         dbg("rvd: OpenGL window shown from the GPU\r\n");
     win_image = id;
@@ -2192,6 +2794,188 @@ static u32 present_window(const struct rvd_window *p, u32 in_len, u32 process)
         return 0;
     win_flush();
     return 0;
+}
+
+/* ---- The pointer on the host's cursor plane (#263, #344) ------------------------------------ */
+/* Windows 9x draws the pointer into the frame buffer itself unless the display driver takes it;
+   then every move waited for the next desktop copy (about 27 a second in UTM, fewer under load).
+   The display driver hands us SetCursor's shape and MoveCursor's position instead
+   (VDD_REGISTER_DISPLAY_DRIVER_INFO, RVD_CURSOR_SHAPE and RVD_CURSOR_MOVE in ripplevd.asm). A
+   move goes out at once on the cursor queue: one small request, no answer to wait for, at most
+   CURSOR_SLOTS of them on the way (a move made while they all are goes with the next one or the
+   desktop tick). The shape, 64x64 in B8G8R8A8, is sent by the desktop tick, which also takes the
+   pointer off the screen for a DOS session and puts it back after. MoveCursor can come at
+   interrupt time: the move path touches only the cursor queue and these variables. */
+#define GPU_CMD_UPDATE_CURSOR   0x0300
+#define GPU_CMD_MOVE_CURSOR     0x0301
+#define CURSOR_ID       (MAX_BUFFERS + 1 + DESKTOP_SLOTS + 2)   /* after window_rows()'s two */
+#define CURSOR_SIZE     64
+#define CURSOR_SLOTS    4
+#define CURSOR_FORMAT   1           /* VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM */
+#define RVD_SIGNATURE3  0x33445652UL /* "RVD3": the pointer is ours (r9x.h) */
+struct gpu_cursor {
+    struct gpu_ctrl_hdr hdr;
+    u32 scanout, x, y, padding;
+    u32 id, hot_x, hot_y, padding2;
+};
+struct cursor_shape { short hot_x, hot_y, cx, cy, width_bytes; u8 planes, bits; };
+static u32 cursor_next[CURSOR_SIZE * CURSOR_SIZE];  /* the shape SetCursor gave, not yet sent */
+static u8 *cursor_mem;
+static u32 cursor_handle, cursor_reqs_phys, cursor_made, cursor_sent_slots;
+static u32 cursor_serial, cursor_host_serial, cursor_on, cursor_host_on, cursor_hot;
+static volatile u32 cursor_xy, cursor_moved, cursor_moves;
+
+/* One request on the cursor queue, if a slot is free. */
+static int cursor_send(u32 type, u32 id)
+{
+    struct vq *q = &cursorq;
+    struct gpu_cursor *c;
+    u32 slot, xy = cursor_xy;
+
+    if (!q->size || !cursor_reqs || stalled ||
+        (u16)(q->avail->idx - q->used->idx) >= CURSOR_SLOTS || q->size < CURSOR_SLOTS)
+        return 0;
+    slot = cursor_sent_slots++ % CURSOR_SLOTS;
+    c = (struct gpu_cursor *)(cursor_reqs + slot * 64);
+    zero(c, sizeof(*c));
+    c->hdr.type = type;
+    c->x = (u32)(long)(short)(xy & 0xFFFF);
+    c->y = (u32)(long)(short)(xy >> 16);
+    c->id = id;
+    c->hot_x = cursor_hot & 0xFFFF;
+    c->hot_y = cursor_hot >> 16;
+    q->desc[slot].addr_lo = cursor_reqs_phys + slot * 64; q->desc[slot].addr_hi = 0;
+    q->desc[slot].len = sizeof(*c); q->desc[slot].flags = 0; q->desc[slot].next = 0;
+    q->avail->ring[q->avail->idx % q->size] = (u16)slot;
+    q->avail->idx++;
+    wr16(q->notify, 0, q->index);
+    return 1;
+}
+
+static int cursor_usable(void)
+{
+    return cursorq.size >= CURSOR_SLOTS && display_bpp && !dos_active && !stalled;
+}
+
+/* RVD_CURSOR_SHAPE: shape is SetCursor's CURSORSHAPE (flat), 0 to hide the pointer. RVD_SIGNATURE3
+   when the pointer is ours from here on; anything else and the display driver draws it. */
+u32 __cdecl vgpu_cursor_shape(const struct cursor_shape *shape)
+{
+    const u8 *and_mask, *xor_mask;
+    u32 x, y, a, b;
+    static u32 refusals;
+
+    if (!cursor_usable()) {
+        if (refusals++ < 3) {
+            dbg("rvd: pointer not taken: queue "); dbg_hex(cursorq.size); dbg(", takeover ");
+            dbg_hex(takeover); dbg(", bpp "); dbg_hex(display_bpp); dbg(", DOS ");
+            dbg_hex(dos_active); dbg("\r\n");
+        }
+        return 0;
+    }
+    if (!lock)                                  /* (made by the first DeviceIoControl else) */
+        lock = vmm_mutex_create();
+    if (!cursor_reqs) {
+        cursor_reqs = (u8 *)vmm_alloc_contig(1, &cursor_reqs_phys);
+        if (!cursor_reqs)
+            return 0;
+    }
+    if (!shape) {
+        cursor_on = 0;
+        cursor_serial++;
+        queue_refresh(1);
+        return RVD_SIGNATURE3;
+    }
+    if (shape->planes != 1 || shape->bits != 1 || shape->cx <= 0 || shape->cy <= 0 ||
+        shape->cx > CURSOR_SIZE || shape->cy > CURSOR_SIZE || shape->width_bytes * 8 < shape->cx ||
+        shape->width_bytes > CURSOR_SIZE / 8 * 2) {
+        cursor_on = 0;                          /* a colour pointer: the DIB engine draws it, */
+        cursor_serial++;                        /* and ours leaves the screen */
+        queue_refresh(1);
+        return 0;
+    }
+    and_mask = (const u8 *)(shape + 1);
+    xor_mask = and_mask + shape->width_bytes * shape->cy;
+    zero(cursor_next, sizeof(cursor_next));
+    for (y = 0; y < (u32)shape->cy; y++)
+        for (x = 0; x < (u32)shape->cx; x++) {
+            a = and_mask[y * shape->width_bytes + x / 8] >> (7 - x % 8) & 1;
+            b = xor_mask[y * shape->width_bytes + x / 8] >> (7 - x % 8) & 1;
+            /* AND 1 XOR 0: the screen shows through. AND 0: black or white. AND 1 XOR 1 turns
+               the screen's colour over, which a cursor plane can't: black, as the I-beam on a
+               white page shows. */
+            cursor_next[y * CURSOR_SIZE + x] = a && !b ? 0 : !a && b ? 0xFFFFFFFFUL : 0xFF000000UL;
+        }
+    cursor_hot = ((u32)(u16)shape->hot_y << 16) | (u16)shape->hot_x;
+    cursor_on = 1;
+    cursor_serial++;
+    queue_refresh(1);
+    return RVD_SIGNATURE3;
+}
+
+/* RVD_CURSOR_MOVE: xy is y << 16 | x, where MoveCursor puts the hot spot; virtio-gpu takes the
+   hot spot's position too and draws the image that far up and left of it. */
+u32 __cdecl vgpu_cursor_move(u32 xy)
+{
+    cursor_xy = xy;
+    if (!cursor_host_on || !cursor_usable())
+        return cursor_usable() ? RVD_SIGNATURE3 : 0;
+    cursor_moved = !cursor_send(GPU_CMD_MOVE_CURSOR, CURSOR_ID);
+    if (cursor_moves++ < 3) {                  /* (the first moves, to show the path works) */
+        dbg("rvd: pointer to "); dbg_hex(xy); dbg(cursor_moved ? ", queue full\r\n" : "\r\n");
+    }
+    return RVD_SIGNATURE3;
+}
+
+/* Off the screen now: a DOS session or Windows leaving its mode. */
+static void cursor_hide_now(void)
+{
+    if (cursor_host_on && cursor_send(GPU_CMD_UPDATE_CURSOR, 0))
+        cursor_host_on = 0;
+}
+
+/* From the desktop tick, under the lock: the shape, showing and hiding, a move left over. */
+static void cursor_tick(void)
+{
+    struct gpu_create_2d *r2;
+    struct gpu_upload_2d *u;
+    u32 want = cursor_on && cursor_usable();
+
+    if (!cursor_reqs)
+        return;
+    if (want && (cursor_serial != cursor_host_serial || !cursor_host_on)) {  /* (back from DOS) */
+        if (!cursor_made) {
+            cursor_mem = (u8 *)vmm_alloc_pages(CURSOR_SIZE * CURSOR_SIZE * 4 / 4096, &cursor_handle);
+            if (!cursor_mem)
+                return;
+            r2 = (struct gpu_create_2d *)request(GPU_CMD_RESOURCE_CREATE_2D, 0, sizeof(*r2));
+            r2->id = CURSOR_ID;
+            r2->format = CURSOR_FORMAT;
+            r2->w = r2->h = CURSOR_SIZE;
+            if (!simple(sizeof(*r2)) ||
+                !attach_backing(CURSOR_ID, cursor_mem, CURSOR_SIZE * CURSOR_SIZE * 4 / 4096)) {
+                dbg("rvd: no pointer image on the host\r\n");
+                cursor_on = 0;
+                return;
+            }
+            cursor_made = 1;
+            dbg("rvd: the pointer is on the host's cursor plane\r\n");
+        }
+        copy(cursor_mem, cursor_next, sizeof(cursor_next));
+        u = (struct gpu_upload_2d *)request(GPU_CMD_TRANSFER_TO_HOST_2D, 0, sizeof(*u));
+        u->rect.w = u->rect.h = CURSOR_SIZE;
+        u->id = CURSOR_ID;
+        if (!simple(sizeof(*u)))
+            return;
+        if (cursor_send(GPU_CMD_UPDATE_CURSOR, CURSOR_ID)) {
+            cursor_host_serial = cursor_serial;
+            cursor_host_on = 1;
+            cursor_moved = 0;
+        }
+    } else if (!want)
+        cursor_hide_now();
+    else if (cursor_moved && cursor_host_on)
+        cursor_moved = !cursor_send(GPU_CMD_MOVE_CURSOR, CURSOR_ID);
 }
 
 /* ---- The interface for user-mode drivers: DeviceIoControl on \\.\RIPPLEVD (rvd.h) ------------- */
@@ -2206,9 +2990,6 @@ struct dioc {
 };
 #define DIOC_OPEN   0UL
 #define DIOC_CLOSE  0xFFFFFFFFUL
-
-/* The DirectDraw heap (RVD_HEAP): made at the first call, kept until Windows ends. */
-static struct rvd_heap heap = { 0 };
 
 /* Handles open, by process. A process can hold more than one: the DirectDraw DLL keeps one for
    RVD_HEAP, Mesa's winsys one for OpenGL. Its GPU contexts end when its last one is closed;
@@ -2241,10 +3022,11 @@ static u32 opened(u32 process, int change)
 /* Keep the logical page current on every Flip, including a flip to page zero. Its pixels
    remain in VGA RAM. Only sample them when the display is due. The event also catches
    writes to a held front buffer after the last Flip. GDI and ownership changes are immediate. */
-static u32 show_cpu_page(u32 process, u32 offset, int flip)
+static u32 show_cpu_page(u32 process, u32 offset, int flip, int in_heap)
 {
     u32 previous = display_offset, serial = display_serial, age;
-    if (!valid_page(display_w, display_h, display_bpp, offset) || dos_active)
+    int previous_heap = display_heap;
+    if (!valid_source(display_w, display_h, display_bpp, offset, in_heap) || dos_active)
         return ERROR_INVALID_PARAMETER;
     if (stalled)
         return ERROR_TIMEOUT;
@@ -2255,7 +3037,9 @@ static u32 show_cpu_page(u32 process, u32 offset, int flip)
         age = vmm_time_ms() - last_cpu_sample;
         if (age < DISPLAY_PERIOD_MS && queue_refresh(DISPLAY_PERIOD_MS - age)) {
             display_offset = offset;
+            display_heap = in_heap;
             cpu_flips++;
+            mark('F');
             return 0;
         }
     }
@@ -2264,9 +3048,11 @@ static u32 show_cpu_page(u32 process, u32 offset, int flip)
     if (flip)
         cpu_owner = process;
     display_offset = offset;
+    display_heap = in_heap;
     if (!desktop_refresh(flip)) {
         if (serial == display_serial) {
             display_offset = previous;
+            display_heap = previous_heap;
             end_cpu_flips();
             if (gpu_page)
                 pending_gpu = gpu_page;
@@ -2284,6 +3070,7 @@ static u32 show_cpu_page(u32 process, u32 offset, int flip)
         if (opened(process, 0) > 1)
             presenter = process;
         cpu_flips++;
+        mark('F');
     }
     queue_refresh(flip ? DISPLAY_PERIOD_MS : 32);
     return 0;
@@ -2300,6 +3087,7 @@ static void presenter_closed(u32 process)
     end_cpu_flips();
     presenter = 0;
     display_offset = 0;
+    display_heap = 0;
     drop_gpu_page();
     if (!display_bpp)
         return;
@@ -2352,8 +3140,13 @@ static u32 dispatch(struct dioc *p)
         if (!p->out || p->out_len < sizeof(u32))
             return ERROR_INVALID_PARAMETER;
         *(u32 *)p->out = takeover;
+        n = sizeof(u32);
+        if (p->out_len >= 2 * sizeof(u32)) {    /* the flags this VxD knows */
+            ((u32 *)p->out)[1] = RVD_DESKTOP_FLIP | RVD_DESKTOP_HEAP;
+            n = 2 * sizeof(u32);
+        }
         if (p->returned)
-            *p->returned = sizeof(u32);
+            *p->returned = n;
         return 0;
     }
     if (p->code == RVD_GET_STATS) {             /* what is held now: no device needed */
@@ -2371,6 +3164,24 @@ static u32 dispatch(struct dioc *p)
         st.heap_bytes = heap.size;
         n = p->out_len < sizeof(st) ? p->out_len : sizeof(st);
         copy(p->out, &st, n);
+        if (p->returned)
+            *p->returned = n;
+        return 0;
+    }
+    /* Buffers made or released since the host was last told. Not before another such call:
+       Mesa makes and releases several in a row, and they go to the host together. */
+    if (nlate && !late_busy && p->code != RVD_BUFFER_CREATE && p->code != RVD_BUFFER_DESTROY) {
+        drain_control();
+        if (!submit_flying)
+            late_work();
+    }
+    if (p->code == RVD_GAMMA) {                 /* the ramp in force: no device needed */
+        struct rvd_gamma g;
+        g.serial = gamma_serial;
+        g.on = gamma_on;
+        copy(g.ramp, gamma, sizeof(g.ramp));
+        n = p->out_len < sizeof(g) ? p->out_len : sizeof(g);
+        copy(p->out, &g, n);
         if (p->returned)
             *p->returned = n;
         return 0;
@@ -2394,7 +3205,9 @@ static u32 dispatch(struct dioc *p)
     }
     if (!common)
         return ERROR_NOT_SUPPORTED;
-    if (p->code == RVD_DESKTOP && !takeover) {
+    if (p->code == RVD_DESKTOP && !takeover &&
+        !(p->in_len >= sizeof(struct rvd_desktop) &&
+          (((const struct rvd_desktop *)p->in)->flags & RVD_DESKTOP_HEAP))) {
         if (p->in_len < sizeof(u32))
             return ERROR_INVALID_PARAMETER;
         if (p->returned)
@@ -2459,6 +3272,18 @@ static u32 dispatch(struct dioc *p)
                             p->code == RVD_BUFFER_CREATE || p->code == RVD_SUBMIT ||
                             p->code == RVD_TRANSFER || p->code == RVD_PRESENT))
         return ERROR_TIMEOUT;
+    /* a request about a buffer the host has not heard of yet: tell it first */
+    if (nlate && !late_busy) {
+        struct buffer *lb = 0;
+        if (p->code == RVD_TRANSFER && p->in_len >= sizeof(struct rvd_transfer))
+            lb = find_buffer(((const struct rvd_transfer *)p->in)->buffer);
+        else if (p->code == RVD_PRESENT && p->in_len >= sizeof(struct rvd_present))
+            lb = find_buffer(((const struct rvd_present *)p->in)->buffer);
+        else if (p->code == RVD_PRESENT_WINDOW && p->in_len >= sizeof(struct rvd_window))
+            lb = find_buffer(((const struct rvd_window *)p->in)->buffer);
+        if (((lb && lb->unborn) || p->code == RVD_CONTEXT_DESTROY) && wait_submit())
+            late_work();
+    }
     switch (p->code) {
     case RVD_GET_INFO:
         if (p->out_len < sizeof(info))
@@ -2502,6 +3327,7 @@ static u32 dispatch(struct dioc *p)
             return failure();
         }
         ctx_owner[i] = p->process;
+        fence_done[i] = next_fence;             /* nothing of the number's last user is waited for */
         dbg("rvd: context "); dbg_hex(i); dbg(" for process "); dbg_hex(p->process); dbg("\r\n");
         *(u32 *)p->out = i;
         n = 4;
@@ -2524,6 +3350,15 @@ static u32 dispatch(struct dioc *p)
         struct buffer *b;
         if (p->in_len < 4 || !(b = find_buffer(*(u32 *)p->in)))
             return ERROR_INVALID_PARAMETER;
+        if (submit_flying)
+            drain_control();
+        i = (u32)(b - buffers) + 1;
+        if (late_always() && !stalled && !late_busy && !b->dying && nlate < LATE_MAX && i != gpu_page &&
+            i != visible) {
+            b->dying = 1;                       /* released later (late_work) */
+            late[nlate++] = (u16)i;
+            break;
+        }
         buffer_destroy(b, 1);
         break;
     }
@@ -2533,11 +3368,72 @@ static u32 dispatch(struct dioc *p)
         if (p->in_len < sizeof(*s) || s->bytes > p->in_len - sizeof(*s) ||
             s->bytes > info.max_submit || (s->bytes & 3) || !valid_context(s->context))
             return ERROR_INVALID_PARAMETER;
-        r = (struct gpu_submit *)request(GPU_CMD_SUBMIT_3D, s->context, sizeof(*r));
-        r->size = s->bytes;
-        copy(r + 1, s + 1, s->bytes);
-        if (!simple(sizeof(*r) + s->bytes))
-            return failure();
+        /* The host writes a buffer's new contents without waiting for the draws it still has
+           to do from it (virglrenderer maps it unsynchronized), so a buffer these commands
+           name must not be written again before the GPU is through with them: 3DMark03's
+           second CPU test drew triangles from recycled buffers. A renderer fence is queued
+           behind every submission and its number handed back; the caller keeps the named
+           buffers as busy until RVD_FENCE says the fence has come back. The same fence covers
+           the time the commands themselves are still out (below). */
+        if (sub_buf && ctrlq.size == QUEUE_SIZE && timeout_ms != RVD_TIMEOUT_AT_ONCE && !async_failed) {
+            if (stalled || !wait_submit())
+                return failure();
+            late_work();
+            if (stalled)
+                return failure();
+            if (submit_failed) {                 /* the one before: reported one call late */
+                submit_failed = 0;
+                return failure();
+            }
+            r = (struct gpu_submit *)sub_buf;
+            zero(r, sizeof(*r));
+            r->hdr.type = GPU_CMD_SUBMIT_3D;
+            r->hdr.ctx_id = s->context;
+            r->size = s->bytes;
+            copy(r + 1, s + 1, s->bytes);
+            submit_flying = 1;
+            enqueue_quiet(SUBMIT_HEAD, sub_phys, sizeof(*r) + s->bytes, sub_phys + SUB_REPLY,
+                          sizeof(struct gpu_ctrl_hdr));
+            /* Its fence right behind it, one word to the host for both. With no fence slot
+               free the waited kind follows: it waits for the submission first. */
+            if (!render_fence_queued(s->context)) {
+                kick();
+                if (!render_fence(s->context))
+                    return failure();
+            }
+        } else {
+            r = (struct gpu_submit *)request(GPU_CMD_SUBMIT_3D, s->context, sizeof(*r));
+            r->size = s->bytes;
+            copy(r + 1, s + 1, s->bytes);
+            if (!simple(sizeof(*r) + s->bytes) || !render_fence(s->context))
+                return failure();
+        }
+        if (p->out && p->out_len >= sizeof(u32)) {
+            *(u32 *)p->out = last_fence;
+            n = sizeof(u32);
+        }
+        /* A flip's image that had to wait goes with the first commands after its time has
+           come, not at the timer's next tick. */
+        if (pending_gpu && pending_gpu == gpu_page && gpu_update_due())
+            publish_gpu(gpu_page, find_buffer(gpu_page));
+        break;
+    }
+    case RVD_FENCE: {
+        const struct rvd_fence_query *q = (const struct rvd_fence_query *)p->in;
+        u32 start, spins = 0;
+        if (p->in_len < sizeof(*q) || p->out_len < sizeof(u32) || !valid_context(q->context))
+            return ERROR_INVALID_PARAMETER;
+        drain_control();
+        if (q->wait) {
+            start = vmm_time_ms();
+            while ((long)(fence_done[q->context] - q->fence) < 0 && !stalled) {
+                drain_control();
+                if ((++spins & 0xFFF) == 0 && vmm_time_ms() - start > timeout_ms)
+                    break;
+            }
+        }
+        *(u32 *)p->out = (long)(fence_done[q->context] - q->fence) >= 0;
+        n = sizeof(u32);
         break;
     }
     case RVD_TRANSFER: {
@@ -2576,7 +3472,8 @@ static u32 dispatch(struct dioc *p)
         if (p->in_len < sizeof(d->offset))
             return ERROR_INVALID_PARAMETER;
         err = show_cpu_page(p->process, d->offset, p->in_len >= sizeof(*d) &&
-                            (d->flags & RVD_DESKTOP_FLIP));
+                            (d->flags & RVD_DESKTOP_FLIP), p->in_len >= sizeof(*d) &&
+                            (d->flags & RVD_DESKTOP_HEAP));
         if (err)
             return err;
         break;

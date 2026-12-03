@@ -571,6 +571,200 @@ On Windows 2000 SP4 and XP SP3 under KVM on the Intel host:
 | Direct3D pixel tests on a 1280×1024×32 desktop, HAL and T&L | pass | pass |
 | Quake 0.73 `demo1` in an 800×600 window on that desktop | 103.7 fps | 98.9 fps |
 
+## The desktop in guest memory
+
+`RipplePrimaryInMemory` (on by default; 0 switches it off) lifts the 8 MB limit above
+for 32-bit desktops: every 32-bit desktop lives in guest pages instead of
+the framebuffer, and 1920×1080 and 1920×1200 join the mode list
+(`win2k/gpu_primary.c`).
+
+- **Pages and resources.** The miniport allocates 18 MB of pages below
+  4 GB once, mapped cached into system space: two pages (a flip chain's) of
+  the largest mode. They are never freed, because a display driver surface
+  may refer to them after a mode change. Each page backs its own virgl
+  resource (B8G8R8A8, as the frame images), made for each mode. Scanout 0
+  shows the visible page's resource. A transport reset drops the resources
+  and the scanout, and they are made again with the next upload. The desktop
+  counts as a holder of the transport (`rb_gpu_held`), so the idle stops
+  leave it running.
+- **GDI.** The desktop is a device-managed surface whose hooks
+  (`display_gdi.c`) draw into the pages and record the area each call
+  changed. A worker, queued by a kernel timer's DPC 8 ms after the first
+  change, sends the union (`TRANSFER_TO_HOST_3D` from the pages, then
+  `RESOURCE_FLUSH`). A synchronization event orders the transport between
+  that worker and the miniport's requests. A present, a read or a flip
+  sends the pending changes first, so the order of drawing holds.
+- **Presents.** The host copies the frame's rectangle into the page's
+  resource (`RESOURCE_COPY_REGION` in the frame's own context). Outside a
+  flip chain, the same rectangle is transferred back into the pages for
+  GDI, which reads them for screen copies and window moves. Inside a live
+  chain, the copy is only queued and the page is marked stale. A stale page
+  is read back when a program locks it, and the desktop's page is read back
+  when the chain ends. No staging is used, so full-screen frames up to the
+  desktop's size are presented.
+- **Flips.** A flip puts the other page's resource on scanout 0. A flip
+  chain's view of the pages is mapped from their MDL into the program and
+  unmapped in its address space; the driver attaches to the program
+  (`KeStackAttachProcess`) when another process revokes the view. A program
+  that has ended takes the view with it. What a program writes through a
+  lock goes to the host when it unlocks.
+- **Leaving it.** A 16-bit or 8-bit mode, or text mode, unrefs the
+  resources and resets the transport, which returns virtio-vga to VGA.
+  While OpenGL contexts hold the transport, that reset waits until they end.
+
+On XP under KVM on the Intel host, with the host alone:
+
+| | desktop in guest memory | VGA memory |
+| --- | --- | --- |
+| 3DMark 2001 SE (defaults off) | 6565 | 6442 |
+| memtest: 200 full-screen GDI fills | 47 ms | 47 ms |
+| memtest: 50 full-screen scrolls | 16 ms | 16 ms |
+| d9full, flip probe, d3d7probe window, OpenGL presents at 1920×1080 | pass | mode not offered |
+
+Windows 2000 has not been checked with the switch on yet.
+
+
+### A flip chain's frames at the screen's rate
+
+A Direct3D present to the desktop in memory used to make the host copy every frame the program
+drew into the page's resource and flush it, where the VGA primary shows about 60 frames a
+second and holds the rest (`present` in `gpu_surface.c`). With that pacing in the default path
+and not here, the mode had become the slower one: on the rig 3DMark03's Wings of Fury ran at
+265.8 fps against 406.5.
+
+The same pacing now covers both. A whole-page present of a live chain is held until one is
+due; a due one is copied by the host into the page that is off the screen
+(`rb_memory_primary_present`) and that page goes on the screen (`rb_memory_primary_flip`).
+Windows is told the page it last flipped to (`logicalPage`), the program's flip of a page it
+only presented to changes nothing else, and a page the processor is about to read or write
+first gets the newest frame presented to it and then comes back from its resource
+(`RB2K_RVD_OP_PRIMARY_READ`). Nothing is read back for the screen.
+
+Rig, XP, 3DMark03, `ioeventfd=on`, one boot, 2 December 2026, this mode against the VGA primary:
+Wings of Fury 437.7 against 404.8 fps, Battle of Proxycon 192.6 against 186.8, Troll's Lair
+163.6 against 159.4, Mother Nature 171.4 against 173.7, CPU Test 1 240.9 against 223.4, CPU
+Test 2 44.4 against 44.3, 24,663 against 24,098 3DMarks. Frame marks show 60.0 screen updates
+a second in the game tests and CPU Test 1, and frames grabbed over VNC 1.5 s apart show the
+scene moving. The mode was off by default then; it is the default since the checks below.
+
+What was checked before any change of that default (rig, XP, 2 December 2026):
+
+- **The benchmark took 19 s longer in this mode (535.6 against 516.4 s), all of it after the
+  last test, and that was the test tool's doing.** `guiclick` sent a close to every window at
+  once, also to 3DMark03's main window while its result dialogs had it disabled. 3DMark03's
+  window loop (3DMark03.exe+0x11204, read with `pstacks`) takes a quit message and returns
+  without passing it on, and the same loop runs under each dialog and as the main loop: a quit
+  that arrives while a dialog's loop still runs is lost, and the program waits with no window
+  left. Which loop got it was a matter of timing, and in this mode it was always the wrong
+  one. `guiclick` now closes only windows a user could close (enabled ones), again every
+  round until the program ends. With that 3DMark03 ends by itself in both modes (516.7 s in
+  the mode, 516.8 s on the VGA primary).
+- **DirectDraw at 8, 16 and 32 bits behaves the same.** `w2kprobe` `/pattern`, `/ddraw`,
+  `/ddraw-full`, `/window`, `/flip`, `/flip16`, `/flip8`, `/pattern16`, `/pattern8` and
+  `flipcycle` print the same results line for line in both modes.
+- **OpenGL swaps cost more.** The ordinary path (`RIPPLE_GL_PRESENT=0`) passes `glpresent`'s
+  pixel checks, but 240 swaps take 189.6 ms in a 640×480 window and 456.6 ms at full screen
+  against 156.2 and 370.5 ms on the VGA primary. The frame GDI copies into the page has to be
+  sent to the host as well. Sending it once per screen interval instead of 8 ms after the
+  first change did not help (181.9 and 451.2 ms) and was dropped.
+- **`RippleGpuDesktop=1` wins.** The GPU desktop composes into the VGA desktop, so the two do
+  not mix. The mode used to switch the GPU desktop off; now a GPU desktop asked for by name
+  keeps the desktop in VGA memory. With both set, 1920×1080 is not offered and
+  `RIPPLE_GL_PRESENT=1` presents from the GPU in a window (`glpresent` passes).
+- **Windows 2000 SP4 passes the same in both modes** (nano, headless, with the flush change
+  below): the Direct3D suites, the Direct3D 7 paths and the install from the first boot. No
+  timed run and no OpenGL or indexed DirectDraw probes there yet.
+
+`pstacks.exe <program.exe>` (`win2k/tools/pstacks.c`) prints, for each thread of a running
+program, its state and wait reason, its processor times, and the code addresses on its stack
+as module+offset. It is a scan of the stack, not an unwind, so stale addresses can appear.
+After the threads it lists the program's top-level windows, hidden ones too, with owner and
+whether each is enabled. `pstacks.exe <program.exe> <hex offset> <hex bytes>` prints the
+program's own code at that offset as hex (up to 0x1000 bytes), for a disassembler on the host
+(`objdump -D -b binary -m i386`).
+
+### OpenGL frames by host copy
+
+With the desktop in memory an OpenGL swap on the ordinary path costs three trips for the same
+pixels: the ICD reads the frame back, GDI copies it into the page, and the page's upload sends
+it to the host again. With `RIPPLE_GL_PRESENT=1` the ICD's `DrawEscape` now works in this mode
+too (`rb_memory_primary_gl` in `gpu_primary.c`; before, the escape was refused and the ICD fell
+back): the frame's visible rectangles are copied on the host from the program's buffer into
+the desktop's resource, in the program's context, and the flush follows; neither is waited
+for. The resource stays attached to that context. The page is not read back per frame. The
+miniport marks it stale with the frames' area, and the display driver remembers that area
+(`page_access` in `display_rvd.c`): the first GDI call that draws on it or reads from it
+(`rb_gl_cpu_access`) brings that area back with one `TRANSFER_FROM_HOST_3D` first.
+
+Nano, XP, QEMU window (`sdl,gl=on`), `glpresent.exe`, 240 swaps, 2 December 2026, one boot:
+
+| Case | Ordinary path, ms | Host copy, ms |
+| --- | --- | --- |
+| Full screen 1024x768 | 1,596 | 119 |
+| Window 640x480 | 719 | 108 |
+| Window, covered in the middle | 780 | 79 |
+| Window under 20 stripes | 867 | 100 |
+
+All eight runs pass their pixel checks (read with `GetPixel`, so through the read back), skips
+0. The host-copy times are not frame rates of the host: nothing waits for its GPU, and the
+scene is two rectangles. What they show is that the guest's share of a swap fell from 3 to 7 ms
+to under half a millisecond.
+
+Limits: a program whose window is not in front keeps Windows busy copying from the desktop
+under it every frame (`GLP paint tag=2`, 240 calls in 240 swaps), and each such call reads
+the area back: 1,050 to 1,330 ms for the windowed cases, slower than the ordinary path's 850.
+The ICD asks for the path by itself: without `RIPPLE_GL_PRESENT` it sends
+`RB2K_GL_MEMORY_PRESENT_ESCAPE`, which the display driver answers only with the desktop in
+guest memory; on the VGA primary it is refused and the ICD paints through GDI as before
+(`rvd_virgl_winsys.c`; this needs a `ripplegl.dll` built from this tree). `RIPPLE_GL_PRESENT=0`
+keeps the ordinary path. With the new ICD and no variable, same host, one boot each: in the
+mode 104 (full), 86, 88 and 89 ms against 1,533, 780, 769 and 896 with `0`; on the VGA primary
+1,538, 726, 728 and 824 against 1,556, 690, 749 and 861, all on the ordinary path
+(`gpu=0`), all passing.
+
+`glpresent.exe` now takes the foreground itself when started from a console that is not in
+front (its checks did not run otherwise), accepts a path without fences, and prints the
+pixels per paint tag.
+
+### The screen flush is not waited for
+
+`D7WAIT` (`d7draw.exe`) now also counts the desktop in memory: a read back as `transfer_us`, an
+upload as `copy_us`, a `RESOURCE_FLUSH` as `flips` and `flip_us`. Those counters showed two
+waited flushes for every frame put on the screen, one after the host copy into the page that
+is off the screen and one after the flip, about 2 ms each in 3DMark03's game tests on the rig.
+The host answers a flush only when its GPU has finished everything drawn into the resource
+and its display has taken the picture, so the guest stood still for that time: 86.8 s of one
+benchmark run.
+
+- A present into a page that is off the screen is no longer flushed; the flip that shows the
+  page flushes it. Alone this changes nothing: the one flush left waits as long as both did
+  (3.06 ms a frame).
+- The flush is sent without waiting for its answer (`rb_gpu_async_begin` in
+  `gpu_transport.c`: up to three requests on their own descriptors of the control queue, which
+  grows from 16 to 32 entries; their answers are collected with the scene packets'). The queue
+  keeps the order. One such group is in flight at a time: the next flush first waits for an
+  unanswered one, which bounds what the guest can queue. A refused flush is counted as a
+  failure at the next one.
+
+Rig, XP, 3DMark03, `ioeventfd=on`, 2 December 2026, one boot each, two runs with the change:
+
+| fps | VGA primary | Mode, flush waited for | Mode, flush not waited for |
+| --- | ---: | ---: | ---: |
+| Wings of Fury | 398.8 | 440.0 | 451.6, 448.0 |
+| Battle of Proxycon | 186.3 | 192.8 | 198.0, 196.9 |
+| Troll's Lair | 158.5 | 163.9 | 168.2, 167.1 |
+| Mother Nature | 173.7 | 171.4 | 178.9, 177.4 |
+| CPU Test 1 | 221.1 | 241.5 | 245.9, 246.6 |
+| CPU Test 2 | 43.8 | 44.5 | 45.8, 44.7 |
+| 3DMarks | 23,990 | 24,696 | 25,465, 25,291 |
+
+The VGA primary's column is the same build; it is unchanged by this (it reads frames back and
+has no flush). Checks with the change: the Direct3D suites against the reference rasterizer
+match the known list in both modes, the DirectDraw probes above are unchanged, 14 frames
+grabbed over VNC 30 s apart through a run show each scene right, skips 0. `glpresent`'s swap
+times in the mode did not move (463 ms for 240 full-screen swaps): the OpenGL cost above is
+not this wait.
+
 ## Experimental GPU presentation for OpenGL
 
 The ordinary renderer downloads a completed frame and passes it to GDI.
@@ -1426,13 +1620,25 @@ the software vertex path drew about a tenth of the triangles.
 ### Lighting
 
 The T&L device applies Direct3D 7 fixed-function lighting. The display
-driver keeps the material, the lighting render states and up to 32 lights
-by index, and sends the first eight enabled lights with each lit draw; the
+driver keeps the material, the lighting render states and up to 32 lights,
+each under the number the program gave it (`light_slot`), and sends the
+first eight enabled lights with each lit draw; the
 driver offers eight active lights. One generated vertex shader loops over
 the lights in camera space: point, spot and directional lights with range
 and attenuation, global and per-light ambient, emissive, specular with a
 local or distant viewer, normalized normals, and material colours taken
 from the vertex where its format has them.
+
+A program numbers its lights as it likes. The driver used to keep only the
+numbers 0 to 31 and drop the rest without a word in the test reports.
+3DMark 2001 SE counts its lights up through the whole benchmark (84 lights
+made by the end), so by its later tests every light had a number past 31:
+both High Polygon Count tests drew black objects and the Environment Bump
+Mapping figure was nearly black, where a GeForce 9600 GT with the vendor's
+driver shows them lit. A light that finds no slot (more than 32 switched on
+at once) is counted, and that count is one of the skips the pixel tests fail
+on. `d9pixels` case 96 (`lit_far_light`) lights a quad with light number 1000
+while number 2000000 is switched off again; it was black before.
 
 `tlight.exe rgb|tnl` lights a quad facing the camera in fifteen cases and
 compares pixels inside it with Direct3D's lighting equations evaluated for
@@ -1764,6 +1970,16 @@ Quake 0.73 `demo1` in a 640×480 window, three runs on each build:
 Direct3D 8 Quake (0.81) ran at 57.9 and 58.7 fps with pixel shaders
 offered, as before.
 
+A shader may sample a stage with no texture bound; Direct3D reads
+(0,0,0,1) there. A 1x1 host texture of that colour stands in (`blank_texture`
+in `display_d3d7.c`), and `d7draw` counts these draws as `blank_samples`.
+Until this was added such draws were dropped: one of 3DMark 2001 SE's ps.1.4
+shaders samples stage 4 with nothing bound, 2,509 draw calls of 21 to 22
+million primitives a run (`d8pixels` case `ps_unbound_stage`).
+With the Direct3D 9 defaults on and this, 3DMark 2001 SE skips nothing and
+scores 5649 (timed, host alone): 1.3% below the 5723 it scored while those
+draws were dropped.
+
 ### Fog and lighting with pixel shaders
 
 Fog now blends the result of a version 1 pixel shader as it does the
@@ -1849,6 +2065,26 @@ t6, while sets 0 to 4 run the other way so that a wrong set would show.
 processing, `d8pixels` its 23, the Direct3D 8 and 9 textured scenes
 passed, and Direct3D 8 Quake ran at 58.7 fps (58.6 before).
 
+### Sixteen samplers
+
+Shader model 2 has sixteen samplers, s0 to s15, whatever the number of coordinate sets, and
+3DMark05's third game test draws its water with a ninth. With eight, the translator refused
+such a shader and its draws were left out (a black sea). Now:
+
+- the translator takes s0 to s15 when it is built with `RB_PS2_SAMPLERS=16`, as the Windows
+  2000 and XP driver builds it (`win2k/build.py`); built without, as in the Windows 9x driver,
+  it keeps eight. The stage programs of the fixed-function pipeline keep their eight stages;
+- the display driver keeps the texture and the sampler states of sixteen stages
+  (`SamplerStages`; the fixed-function stages are the first eight), and a pixel program draw
+  carries sixteen textures, sampler states and border colours (`RB2K_D8_SAMPLERS`);
+- the miniport makes a sampler view for each of the sixteen (host handles 128 to 143), and its
+  cache of sampler states no longer replaces a state that an earlier sampler of the same draw
+  uses (`cache_slot_busy`): with a draw's samplers now as many as the cache's slots, a state
+  found in the cache could be replaced by a later sampler's new one.
+
+`d9pixels` case 83 (`ps2_sixteen_samplers`) adds a green texture on s9 and a blue one on s15:
+nothing was drawn before, cyan after.
+
 ## Vertex shaders on the host GPU
 
 With the `RippleVertexShaders` registry value set to 1, the driver reports
@@ -1907,6 +2143,27 @@ DirectQ cannot run without hardware vertex shaders. 3DMark03 starts but
 refuses every game test: it needs cube textures, DXT1 and DXT3 compressed
 textures, a back buffer with alpha and a stencil buffer, none of which the
 device offers yet.
+
+### On by default
+
+`RippleVertexShaders` and `RippleD3D9` (the Direct3D 9 driver interface) now
+default to 1. Setting either to 0 turns it off. Turning
+them on found two bugs:
+
+- **vs.1.0 refused.** Direct3D 8.0's vertex shaders, version 1.0
+  (`0xfffe0100`), were refused; 3DMark 2001 SE has 11 of them.
+- **Draws skipped at a stage with no texture.** A vertex-program draw
+  without a pixel shader runs the stage program. Where a stage would
+  sample a texture and none is bound (the default stage states), the stage
+  program kept that stage and the draw was skipped for the missing texture.
+  The Direct3D 7 combiner already passes over such a stage
+  (`stage_words`); the stage program now does the same
+  (`stage_lacks_texture`).
+
+`d8pixels` checks vertex programs vs.1.1 and vs.1.0, drawn from user memory
+and from a vertex buffer (`vs11`, `vs11_buffer`, `vs10`). With both on, the
+XP and Windows 2000 suites pass, and 3DMark 2001 SE, 03 and 05 run to the
+end on XP.
 
 ## DXT compressed textures
 
@@ -1999,8 +2256,20 @@ all six. The miniport makes a cube host texture of six layers, uploads
 each face into its layer, and gives its views all six layers. Pixel
 shaders sample cube maps: shader model 2 by its `dcl_cube` declaration,
 version 1 by the texture bound to the stage at the draw, which selects the
-translated variant. The fixed-function stages do not sample cube maps
-(generating their coordinates is not done); such draws are skipped.
+translated variant.
+
+The fixed-function stages sample cube maps and volumes as well: the stage program takes the
+kind of each stage's texture (the cube and volume masks version 1 shaders use, in the fog
+argument of `rb_stage_translate`) and looks the texture up with the three coordinates of the
+stage's set. The coordinates come from the vertices or from a vertex shader: 3DMark03's first
+game test draws its planes with a vertex shader that passes the reflection vector to a
+fixed-function stage with a cube map, and until this such draws were left out (a quarter of
+that test's draw calls; the planes went missing while their propellers were drawn).
+Generated coordinates (`D3DTSS_TCI_CAMERASPACENORMAL` and the like, without a vertex shader)
+are still not done; those draws are skipped. After a vertex shader the high word of
+`D3DTSS_TEXCOORDINDEX` is ignored: the shader supplies the coordinates. `d9pixels` cases 90
+(`ff_cube`) and 91 (`vs_ff_cube`) draw the six faces through the stage alone and after a
+vertex shader.
 
 On XP SP3 under KVM on the Intel UHD 630 host, two new `d9pixels` cases
 draw six quads that look up a cube map with one colour per face in each of
@@ -2222,10 +2491,10 @@ an unfenced packet reports at once. 3DMark 2001 SE went from 5122 to 5446
 Presents still wait 58 s on their fences in a run: the next lead.
 ## Texture eviction
 
-The miniport keeps Direct3D textures on the host within a texel budget
-(`RB2K_D7_TEXEL_BUDGET`, 64 MB) and 1024 slots. Host textures have no guest
-backing; the budget guards the host's memory. Past it, the miniport refuses a
-new texture, and the draws that use it used to be skipped.
+The miniport keeps Direct3D textures on the host within a budget of host memory
+(256 MB, or the megabytes in the registry value `RippleTextureMB`, 16 to 1024) and 1024
+slots. Host textures have no guest backing; the budget guards the host's memory. Past it, the
+miniport refuses a new texture, and the draws that use it used to be skipped.
 
 The display driver now evicts the least recently used texture instead:
 
@@ -2246,6 +2515,14 @@ The refusal reaches the display driver as the miniport's
 GDI; all are accepted. `d7draw` prints `D7EVICT` with the evictions, the new
 textures that needed them and the last refusal's status. A scene that needs
 more than the budget evicts and uploads again every frame: correct, but slow.
+
+The budget was 64 MB at first. 3DMark05's first game test needs more: with 64 MB a run made
+12,092 texture uploads, 4,039 of its requests for a new texture were refused for room, and 53
+of that test's scene frames of 100 ms and more had texture uploads in them (frame pacing
+counters, `D7PACE`). With 256 MB the same run makes 1,282 uploads, none is refused, and 4 such
+frames are left; the frame rates of the three game tests stay as they were (22, 13 and 27
+frames a second on the measuring host). The pixel test of eviction needs `RippleTextureMB` 64
+to evict at all now.
 
 `d9pixels` case 74 draws 24 textures of 1024x1024 (96 MB) in two scenes.
 ## Lines and points
@@ -2282,12 +2559,26 @@ that fail and those of cube and volume textures, refused textures, devices
 made, and the caps the program reads, the whole record as hex words. They pin
 themselves, since a program that frees the runtime after probing would
 otherwise crash in the unloaded hooks. 3DMark03's refused volume texture and
-3DMark05's hardware check were found with them.
+3DMark05's hardware check were found with them. `d9trace` also logs each device with the
+presentation settings asked for and given (size, back buffer format, depth format, flags), the
+device type checks, and each new value a device sets for the blend factors, the colour write
+mask and fog: enough to see which test of a benchmark asks for a back buffer with alpha and
+blends by it.
 
 `guiclick` drives a program's windows for unattended runs. `-press @Title#N`
 presses the button with control ID N only in a window whose title contains
 Title (3DMark05's owner-drawn buttons share IDs across windows), and nothing
-is pressed in a window a modal dialog has disabled.
+is pressed in a window a modal dialog has disabled. List boxes, list views, tree views and
+read-only edit controls are reported with what they show (a list view's and a tree view's
+items are read out of the program's memory), so a benchmark's result details reach the log:
+3DMark03's per-test results come from `-press "@3DMark Score#4"`, which opens its details
+window. Before the `-until` close the windows are looked at once more and acted on whatever
+the clock says, so a press that was waiting for a window to stand still is not lost.
+`-pick @Title#N=K`, `-set @Title#N=text` and `-check @Title#text` act only in a window whose
+title contains Title, for a run that goes through several dialogs with controls of the same
+kind (3DMark03's Benchmark Settings, button 13 of the main window, whose button 4 is OK, and
+its Image Quality tool both have a resolution box and the same check boxes).
+
 ## Pixel shader 1.4
 
 A Direct3D 9 runtime offers the programs pixel shader 2.0, which includes
@@ -2413,7 +2704,7 @@ The stage program already emits shader model 2 programs with eight samplers
 and eight coordinate sets, and the Direct3D 8 draw packet carries eight
 (`RB2K_D8_STAGES`); only the stage check and the caps stopped at four. Once a
 runtime has announced Direct3D 9, the driver now offers eight stages and eight
-textures; Direct3D 8 programs keep four. Texture and bump matrices have
+textures; Direct3D 8 programs kept four at first (see below). Texture and bump matrices have
 constants for the first six stages (`RB_STAGE_TRANSFORMS`), so stages 6 and
 7 refuse them.
 
@@ -2421,6 +2712,26 @@ constants for the first six stages (`RB_STAGE_TRANSFORMS`), so stages 6 and
 texture each and stage 7 modulates with a texture read through coordinate set
 7. On XP SP3 under KVM (UHD 630 host) it passes, and `d9pixels` passes 56 of
 56.
+
+### Direct3D 8 programs get eight stages too
+
+A version 1.4 pixel shader reads six stages, and the Direct3D 8 runtime
+hands the driver no texture for a stage at or past `MaxTextureBlendStages`:
+`SetTexture` succeeds and the stage stays empty. With four blend stages
+offered (and six simultaneous textures), stages 4 and 5 of every version
+1.4 shader read black. The water of 3DMark 2001 SE's Advanced Pixel Shader
+test multiplies its reflection by stage 4, so the lake had no surface: only
+the refracted lake bed showed. A GeForce 9600 GT with the vendor's driver
+draws the reflecting water.
+
+The driver now offers eight blend stages and eight textures to every
+runtime. `d8pixels` covers it with three cases: `ps14_six_stages` (a
+version 1.4 shader adding stages 0, 4 and 5), `ps14_water` (the benchmark's
+water shader token for token: `texcrd` with `_dw`, `bem`, reads through
+registers in the second phase, five stages) and `stages8` (case 58 on the
+Direct3D 8 interface). `ps_empty_stage` in `d8pixels` and `d9pixels` pins
+down what an empty stage reads in a pixel shader: black, as Microsoft's
+reference rasterizer draws it.
 
 ## Direct3D 8 and 9 on Windows 2000
 
@@ -2435,9 +2746,10 @@ installed by `nt5inst`, `d9pixels` passes 44 of 44 and `d8pixels` 23 of 23.
 ## Vertex shaders with several streams
 
 With vertex shaders on, Direct3D 8 and 9 programs are offered 8 vertex
-streams (`MaxStreams`; fixed-function draws still read stream 0, as their
-vertex formats only describe one). The display driver keeps each stream's
-buffer and stride. A draw gathers, for every vertex, the data of each stream
+streams (`MaxStreams`; fixed-function draws read stream 0 when an FVF code
+describes their vertices, and any stream through a declaration, see below).
+The display driver keeps each stream's buffer and stride. A draw with a
+vertex shader gathers, for every vertex, the data of each stream
 the shader's declaration names, one after the other, into the record the
 vertex program reads; `rb_vs_translate` gets the word at which each stream
 starts, and a `STREAM` token moves the declaration there. A shader's program
@@ -2451,6 +2763,29 @@ buffer (stream 0) and colours from another (stream 1), starting at vertex 6.
 On XP SP3 under KVM on the second Intel UHD 630 host, with vertex shaders on,
 case 33 passes and `d9pixels` passes 53 of 53. The translations of DirectQ's
 shaders with one and two streams pass Mesa's TGSI parser.
+
+### Fixed-function vertices through a declaration
+
+A fixed-function draw can describe its vertices by a declaration too: on Direct3D 8 a
+"vertex shader" made from a declaration with no code, on Direct3D 9 a vertex declaration
+drawn with no vertex shader. Its fields may lie in several streams and in any order, which
+no FVF code can say. Such draws used to be left out: the Direct3D 8 shader was refused when
+it was made, and the Direct3D 9 declaration counted as unresolved.
+
+`ff_layout` reads the declaration into the fields the fixed-function pipeline takes
+(position or transformed position, normal, the two colours, texture coordinate sets without
+a gap) and the FVF code they make. Fields the pipeline does not read (tangent, binormal, fog
+and the like) are passed over; a declaration with anything else (blend weights, point sizes,
+other types) is left out as before. `ff_gather` then copies the vertices the draw names out
+of their streams into one array in FVF order, in the driver's own memory, and the draw goes
+on as a stream draw of that format (`PRIMS.gathered`: the array is not probed as process
+memory). An indexed draw gathers the vertices from its smallest to its largest index and
+counts the indices from the smallest. The base vertex is taken in stream 0's stride, so a
+draw whose declaration leaves stream 0 without a buffer is left out.
+
+`ff_streams` in `d8pixels` and `d9pixels` (positions in stream 0, colours in stream 1, drawn
+from vertex 6) passes with it. `d9pixels` case 92 (`ff_streams_indexed`) draws through an
+index buffer with a base vertex, the colours four bytes into the second stream's vertices.
 
 ## The Direct3D 9 driver interface
 
@@ -2477,12 +2812,37 @@ After a successful `DrawPrimitives2` the driver must leave `dwErrorOffset` at
 sends it into a loop of assertions. The driver reports no query types, so the
 runtime issues no queries.
 
+`D3DPMISCCAPS_FOGINFVF` is a promise as well as a requirement. With it the runtime's own
+vertex processing (software vertex processing, which also runs vertex shaders in the
+runtime) no longer packs the fog factor into the specular alpha of the transformed
+vertices it sends. It adds a separate float after the specular colour and marks the vertex
+format with `D3DFVF_FOG` (0x2000, `d3dhal.h`). The driver read the format without that
+bit, took the fog factor from a specular alpha of zero, and drew such draws in the fog
+colour alone: `ps_lit_fog`, `vs2_fog` and `vs2_fog_vb` failed with software vertex
+processing. Both draw paths for transformed vertices now take the float (`fog_alpha` turns
+it into the specular alpha byte on the IEEE bits, as the display driver uses no floating
+point), and `d9_decl_fvf` reads a fog field of a declaration the same way. With it
+`d9pixels` passes 107 of 107 with software vertex processing (XP SP3 under KVM, Intel UHD
+630 host). 3DMark03's CPU Test 2, which runs its vertex shaders in the runtime and comes
+out much brighter than Game Test 3, looks the same with it: that has another cause.
+
 What changes in the command stream:
 
 - A vertex shader arrives as two objects, a declaration and a function, set
   separately. The driver pairs each declaration with each function into the
   Direct3D 8 shaders it already runs on the host, and an FVF code (a handle
-  with bit 0 clear) stands for stream 0 alone.
+  with bit 0 clear) stands for stream 0 alone. The tables of declarations
+  and functions grow as a program makes them (`d9_slot`, doubling from 256
+  records). They had a fixed size at first, and the 257th declaration of a
+  device was dropped without a word: every draw with it was left out.
+  3DMark03's Mother Nature makes a declaration for each of its more than 500
+  meshes, so about 350,000 draws of a run were left out, and its stream and
+  lake were plain white. Because so many declarations share a few
+  layouts, each declaration points at the first one made with the same
+  elements (`same`), and the shader made from a declaration and a function
+  is kept under that first one: one translation and one host program for a
+  layout, however many declarations have it. `d9pixels` case 99 draws with
+  the first, the 300th and the 600th of six hundred declarations.
 - `SETSTREAMSOURCE2` gives each stream a byte offset; the draws add it.
 - `SETRENDERTARGET2` and `SETDEPTHSTENCIL` replace `SETRENDERTARGET`
   (one render target).
@@ -2609,8 +2969,35 @@ shaders ran on the guest processor in the runtime.
   texture coordinate inputs: `GENERIC[2]` in the fixed-function fragment
   shaders, `GENERIC[2..9]` in the pixel shader and vertex program paths.
 
-Not done: `POINTSCALEENABLE` (sizes by distance) and point sizes in
-fixed-function vertices (`D3DFVF_PSIZE`, whose cap is not reported).
+Sizes scaled by distance (`D3DRS_POINTSCALEENABLE`, object-space vertices) and sizes in
+fixed-function vertices (`D3DFVF_PSIZE`) are worked out by the host vertex shader, because
+the display driver uses no floating point. Such a point draw (`sized_points`) goes through
+the stage program path (`shader_triangles`) whatever its stages, with `RB2K_POINT_SIZED`:
+
+- Each vertex carries its size, its own or `D3DRS_POINTSIZE`, as the first component of one
+  more coordinate set: the draw's last and the second at least, which makes it the last
+  constant of the vertex in both vertex layouts.
+- The miniport sends two more constants after the vertices and lights: (viewport height,
+  smallest size, largest size) and (A, B, C). Their place goes in `CONST[0].w` as an
+  integer. Without scaling the height is 1 and the factors are 1, 0, 0.
+- Five more vertex shaders (handles 117 to 121: transformed, object space, object space with
+  clip planes, lit, lit with clip planes) are the fixed-function ones plus `point_lines`:
+  size x height x sqrt(1 / (A + B d + C d d)), kept within the smallest and largest, to a
+  `PSIZE` output. d is the distance from the eye, which the shaders already have for fog.
+  Transformed vertices are not scaled. The lit one did not fit in the 8192 bytes of text the
+  others have (its draw failed, and with it every later draw to that target), so these
+  texts get 2048 more (`SizedText`). The handles lie below the sampler views at 128, which
+  `ps_handles` checks (see the numbering section below).
+- The Direct3D 9 runtime sends a vertex format with a point size as a declaration, not as
+  its FVF code; `d9_decl_fvf` reads the point size field so that the draw resolves.
+
+The `D3DFVFCAPS_PSIZE` cap is still not reported, so with software vertex processing the
+runtime keeps drawing sized points itself. A vertex shader's own size (`oPts`) is not
+scaled. `d9pixels` cases 79 (`scaled_point`) and 81 (`vertex_point`) pass with it; cases 93
+to 95 cover the lit shader (`lit_scaled_point`), transformed vertices with sizes
+(`rhw_vertex_point`) and a scaled point with a clip plane (`clip_scaled_point`).
+With this and the declaration change above, `d9pixels` passes 107 of 107 with hardware
+vertex processing and `d8pixels` 44 of 44 (XP SP3 under KVM, Intel UHD 630 host).
 `d9pixels` case 75 draws a textured sprite and a plain point of 8 pixels,
 case 76 a point sized by a vertex program.
 
@@ -2638,7 +3025,10 @@ turns instead of working at once. The reads were the driver's own time stamps
 (`KeQueryPerformanceCounter`, `EngQueryPerformanceCounter`). They now come
 from the processor's cycle counter (`rb_counter_ticks`, `cycles` in the
 display driver), whose rate is measured against the performance counter when
-the counters are reported. 3DMark 2001 SE went from 5446 to 5911 (timed, host
+the counters are reported. Once a second or more has been measured the rate
+is kept, and the first stamp is taken when the driver starts: `d3d7probe`
+compares the rates of two flight reports, and failed after its pixel checks
+while every report measured a slightly different rate. 3DMark 2001 SE went from 5446 to 5911 (timed, host
 alone); draw requests waited 15 s to queue in a run instead of 85 s.
 
 The time stamps decide nothing but these statistics: every timeout and wait
@@ -2665,6 +3055,845 @@ of the guest's time. It is now a lookup in a constant table of the same 256
 values (`rbChannelBits`): 3DMark 2001 SE went from 6311 to 7204 (timed, host
 alone).
 
+These scores (3696 to 7204) were measured with the Direct3D 9 interface and
+vertex shaders switched on before they drew everything. In a run, 11 vs.1.0
+shaders were refused, 268 million primitives were skipped in the stage
+combiner and 40 million for textures. The scores compare with one another,
+which all skipped the same draws, but not with later ones. With both on by
+default and those draws drawn, 3DMark 2001 SE scored 5723 (timed, host
+alone); 22 million primitives were still skipped where a pixel shader samples
+a stage with no texture bound, a separate fix. Before quoting a score, read
+`D7DRAW skipped`, `D7RTT texture_skips` and `D8VS ... failed` in `d7draw`'s
+output.
+
+
+## Shader tables: every program of a run kept
+
+A 3DMark05 run uses several hundred vertex and pixel shaders, and the tables that hold them
+were sized for the Direct3D 8 tests. A context kept 32 pixel shaders and 32 vertex shaders (a
+pixel shader past that was never drawn); the Direct3D 9 interface 64 declarations, 64 functions
+and 32 pairs of them; the miniport 48 program texts; and each colour context 16 host shaders of
+each kind, so that a seventeenth program replaced another one's host shader. In one 3DMark05 run
+on the second Intel UHD 630 host (timed, host alone) the miniport refused 35,668 program
+registrations, each of which drops that shader's draws, and built host shaders 18,051 times.
+
+Now:
+
+- A context holds 512 pixel shaders and 512 vertex shaders, in tables allocated with the first
+  shader of each kind and searched up to the last record in use, the last one found first; 256
+  declarations, 512 functions and 512 pairs (the pair of the last draw is tried first); 32 stage
+  programs.
+- The miniport holds 1,024 program texts, each in pool memory of its own size
+  (`rb_pool_alloc`) where each took 8 KB of the device extension. A program's id carries its
+  slot (`RB2K_D8_PROGRAM_SLOT`), so a draw finds its programs without a search.
+- A colour context keeps one host shader for each program slot, at handle `ProgramBase` plus the
+  slot, and remembers the program it made it from (`programMade`). A slot given to another
+  program has its old shader destroyed at that program's first draw there.
+
+The same run then registers every program (no registration refused), builds 760 host shaders,
+and makes 65.3 million host draws where it made 61.6 million. It shows 9,600 frames against
+9,792: about as many frames with 6% more draws in them. The dropped draws are fixed; the speed
+is unchanged. The requests that still fail in a run, 1,561 of them, are texture
+uploads that the 64 MB texture budget refuses and the eviction answers (538 before: the shaders
+that are drawn now sample more textures).
+
+`d9pixels` passes 80 of 80 (also on Microsoft's debug runtime), `d8pixels` 27 of 27 and
+`tpixels` 18 of 18.
+
+
+## Vertex and index buffers on the host
+
+Until now every draw carried its vertices: the display driver copied them out of the program's
+buffer, three for each triangle whatever the indices shared, into records of at most 48, each
+with all the vertex shader's constants, and the host's vertex program read them back as
+constants. A draw of a few thousand triangles became hundreds of host draws, and the guest's
+processor spent the frame copying vertices.
+
+With `RippleHostBuffers` (on by default, with vertex shaders), a draw with a vertex shader whose
+streams are vertex buffers names host buffers instead (`buffer_draw` in `display_d3d7.c`):
+
+- The vertex shader is translated a second way (`RB_VS_ATTRIBUTES`): its inputs
+  are vertex attributes `IN[k]`, one for each register the declaration feeds, and the translator
+  returns where each is fetched from (stream, byte offset, declaration type). The miniport makes
+  a vertex elements object from that list for each such program: `FLOAT1` to `FLOAT4` as floats,
+  `D3DCOLOR` as four normalized bytes that the program puts in order, `UBYTE4`, `SHORT2` and
+  `SHORT4` as numbers. The host's vertex fetch fills what a short element leaves out with 0, 0,
+  0, 1, as Direct3D does.
+- The draw record holds the states of any shader draw, the shader's constants, and in
+  place of vertices the streams (host buffer, stride, offset of vertex zero), the index buffer
+  (host buffer, index size, offset of the first index) and Direct3D's primitive type and count.
+  Lists, strips and fans are drawn as they are, indexed draws with their indices. A base vertex
+  that is not negative goes into the streams' offsets; a negative one stays an index bias. The
+  host has no first index of its own: virglrenderer reads indices from the index buffer's offset
+  on, as Mesa's virgl driver sends it, so the first index goes into that offset.
+- For runtime-owned vertex and index buffers the driver has to inspect the program's memory
+  to detect writes. Each buffer a draw reads has a copy on
+  the host, made at its first draw. The draw sums every kilobyte it reads (two 32-bit sums a
+  chunk) and uploads the chunks the host does not hold yet, as upload records in the draw queue
+  before the draw; the miniport turns them into inline writes in the scene packet. An indexed
+  draw's vertex range comes from a scan of its indices, kept for the next draw of the same range
+  while those chunks stay.
+- The host writes uploaded bytes into its buffer at once, not in order
+  with the draws sent before: virglrenderer maps a buffer unsynchronized for such writes, as
+  Mesa's virgl driver expects (it renames or waits on its own side). Bytes that an earlier draw
+  may still read must therefore never be written again. A chunk the host holds that has changed
+  is not uploaded: the buffer counts as rewritten, and for its next draws (64, then twice as
+  many each time it happens again) the bytes each draw reads go to a stream arena instead: an
+  8 MB host buffer of the context that takes each draw's bytes after the last one's and is
+  replaced by a new one when full. After those draws the mirror is made anew, as a new host
+  buffer, and summed again. Buffers a program fills once stay mirrored; buffers it refills
+  every frame are streamed and not summed. The Direct3D 8 runtime's own buffers, which hold
+  the vertices of `DrawPrimitiveUP`, are of the second kind.
+
+Draws left to the old path: fixed-function vertices (no vertex shader), vertices in the
+program's memory with the Direct3D 9 runtime, flat shading, and streams whose stride is not a
+multiple of four. `d7draw` prints `D8HOST` (draws, buffers, chunks summed, uploads, index scans,
+rewrites, streams of draws that were streamed, arenas, and the draws left by reason), the last
+events as `D8HOSTLOG`, and the miniport's `D7BUFFERS`.
+
+`d9pixels` gained fifteen cases for this: every vertex shader case drawn a second time from a
+vertex buffer (`_vb`: the element types, flow control, fog, the stages, a clip plane), and six
+cases with a buffer rewritten between two draws of a scene, vertices appended without
+overwriting, indices rewritten, a positive and a negative base vertex with a first index, a
+strip and a fan, and a stream offset. The first run of the rewritten cases found the host's
+unordered writes: the earlier draw showed the later bytes.
+
+Measured with 3DMark05 on Windows XP at 1024x768, on one host (Intel UHD 630) with the guest
+alone on it and no screen captures; scene frames from the miniport's frame pacing counters, the
+same driver build with `RippleHostBuffers` in it and without:
+
+| 3DMark05 | without | with host buffers |
+| --- | --- | --- |
+| Game Test 1 | 2.3 fps, half of the frames within 435 ms | 22.3 fps, within 54 ms |
+| Game Test 2 | 1.3 fps, within 871 ms | 12.8 fps, within 108 ms |
+| Game Test 3 | 2.5 fps, within 435 ms | 28.8 fps, within 36 ms |
+| CPU Tests 1 and 2 | 2.9 and 3.4 fps | 2.9 and 3.3 fps |
+
+The CPU tests use software vertex processing, which this does not touch. The pictures were
+checked in a run of their own, with a screen capture a second (see "Checking a benchmark run"):
+526 of 576 captures are new pictures, the ones seen earlier are a loading screen and the desktop
+after the last test, and the frames looked at show Game Tests 1 and 2 as they should be.
+Game Test 3 lacks its water and the textures of its cliffs with and without host buffers (its
+pixel shaders read more than eight samplers; see "Sixteen samplers").
+
+That run summed 283 million chunks and used 3,711 stream arenas of 8 MB each. The driver now
+tracks writes to eligible static buffers and uses the host buffers for transformed triangles
+as described below.
+
+### Tracking static writes and reusing index ranges
+
+The display driver requests vertex and index buffer management from DirectDraw. A successful
+write unlock or managed-buffer copy gives the allocation a new write stamp. A read-only lock
+preserves it. The lock callback returns the process-visible base and the runtime adds the
+requested byte offset.
+Re-registering storage gives it a fresh identity even when the address and size were reused.
+
+On a draw, each 1 KiB chunk that was checked at the current write stamp can use its host copy.
+The first draw after a write checks the affected draw range again. Index bounds can also be
+reused across draws of alternating ranges. The lookup checks the allocation's write stamp,
+byte offset, index count and index width. Dynamic buffers and buffers owned by the runtime
+continue through the checksum and streaming paths above. `RippleHostBuffers=0` disables host
+buffer drawing and tracking.
+
+### Triangles transformed by the runtime
+
+The CPU tests in 3DMark03 supply screen-space positions from software vertex processing.
+For a supported triangle list, strip or fan, the driver validates the input range, packs the
+referenced vertices into a stream arena and puts repeated corners in a compact index list.
+The host draws the original primitive type. Flat shading and draws that exceed the scratch
+limit still use the expanded draw path. The display driver and miniport negotiate a 256 KiB
+draw queue. An older miniport or a failed large allocation uses the 64 KiB queue. The miniport
+also retains unchanged fragment constants within their render context.
+
+The referenced vertices go to the host in the layout the runtime made them in: `stream_tl`
+copies each one once, whole, and `tl_layout_program` makes a vertex program whose inputs are
+fetched from where that layout has them (position, the two colours, each coordinate set with
+its own number of floats; a missing diffuse is white and a missing specular zero in the
+program, and the host fills a short coordinate set with 0, 0, 0, 1). Up to twelve layouts a
+context have a program. Before, every vertex was rebuilt field by field into one fixed layout
+of 24 bytes plus 16 for each coordinate set. Two cases still are, with the one program of
+`tl_program`: per-vertex fog, which lies in a float of its own and belongs in the specular
+alpha, and a fixed-function texture transform, whose missing coordinate is filled
+differently. `RippleTlPacked = 1` repacks everything as before.
+
+In a development build, `d7draw` reports writes under `D8WRITES`, index scans and reuse under
+`D8HOST`, queue flushes under `D7BATCH`, and input references and packed vertices under
+`D8TLGPU`. `d9pixels` covers
+static and managed rewrites, appends, reuse after eviction, alternating index ranges and
+the sparse transformed strip. `d9full buffers` checks writes through a lock after a fullscreen
+flip. `d9full readback` checks every RGB pixel in eight changing frames per back-buffer format,
+with an offscreen render-target read between flips. Run the fullscreen checks with the test
+window in front.
+
+### Streamed vertices are built in the draw queue
+
+3DMark03's CPU Test 2 streams 16 to 24 MB of transformed vertices a frame in 2,400 to 5,300
+uploads (rig profile, `D8HOST upload_bytes`), and each byte was copied three times in the
+guest: from the runtime's array into a scratch array (`stream_tl`), from there into an upload
+record of the draw queue, and by the miniport into the host command packet. `stream_tl` now
+asks the queue for the room first (`arena_fill`), builds the vertices there and closes the
+record with what it wrote (`arena_filled`); the scratch array is left for draws whose vertices
+would not fit one upload record (32 KiB) and for the repacked layout.
+
+A draw with 16-bit indices also finds each vertex's place through a table indexed by the
+index's distance from the draw's lowest index (`tlPlace`, cleared for the draw's range) instead
+of the 512-entry hashed table: one load and one compare an index, and no vertex is sent twice
+after a collision. It is used when the range is not much wider than the index count (four
+times and 64); other draws keep the hashed table.
+
+Rig, XP, 3DMark03, one clock-only run each, before to after: CPU Test 1 197.9 to 206.0 fps, CPU
+Test 2 37.8 to 39.8; the game tests do not change (Wings of Fury 379.7 and 378.5).
+
+
+### A frame's words are written once, where the host reads them
+
+The miniport used to gather a frame's command words in an array of its own (`d7Frame.words`)
+and copy them into a packet buffer when it sent them, so CPU Test 2's 20 to 30 MB a frame were
+copied twice there. There is now one packet buffer more than packets in flight
+(`d7Packets[RB2K_D7_FLIGHT_SLOTS + 1]`): the open frame is built in the free one
+(`rb_gpu_scene_words`), and sending it hands the frame the buffer of the packet slot that was
+just waited for (`rb_gpu_submit_scene`). Building never waits for a packet in flight.
+
+The display driver goes one step further for streamed vertices (`direct_room`, `arena_fill`,
+`arena_filled` in `display_d3d7.c`): `IOCTL_RB2K_D8_BUFFER_DIRECT` attaches a stream arena to
+the render target's context once and returns the arena's host resource and the address of the
+miniport's open frame. While that frame is the draw's target and has room, the vertices are
+built behind an inline-write header at the frame's end and the frame's count is advanced: no
+copy in the guest at all. Such bytes reach the host before draws still waiting in the draw
+queue, which is safe only because an arena's next bytes are read by no earlier draw; nothing
+else may use this path. When the frame belongs to another target, has no room, or a request in
+between sent it, the bytes go through the draw queue as before. `RippleD3D7DirectUploads=0`
+switches the request off.
+
+Rig, XP, 3DMark03, one clock-only run each (1 December): CPU Test 2 39.8 with the scratch-free
+build before these changes, 40.2 with the single copy, 40.4 with none; CPU Test 1 206.0, 207.7,
+207.9. Moving the bytes is cheap there; building them is the cost. Of 21.1 million uploads in
+two passes 6.6 million went the direct way (`D8HOST direct=` in `d7draw`; `asked=` and
+`refused=` count the requests).
+
+### A freed stream arena's host buffer is kept
+
+The same counters showed 15,961 stream arenas made in two 3DMark03 passes: CPU Test 2 fills
+about four 8 MiB arenas a frame, and each replacement freed a host buffer (which first ended
+the open frame with a fenced packet, since unreferencing detaches the buffer from every
+context), made a new one and attached it again. The display driver now marks an arena
+(`RB2K_D8_BUFFER_STREAM` with the kind); the miniport puts a freed arena's host buffer aside
+(`gpu->kept`, at most `RB2K_D8_KEPT`) without telling the host and without ending the frame,
+and gives it to the next arena of that size and kind once two more fenced packets have been
+answered (`fenceDone`): the frame that was open at the free and the one after it have been
+drawn by then, so no draw still reads the old bytes. Its attachments stay. `D7BUFFERS made=`
+counts host buffers, so it falls below `freed=`. `RippleD3D8KeepArenas=0` switches it off.
+
+Rig, same runs: CPU Test 2 40.5 to 41.5, CPU Test 1 208.5 to 212.2.
+
+### The draw queue goes to the miniport by its address
+
+The display driver gathers draw records and vertex uploads in a queue of up to 256 KiB and
+hands it to the miniport with one request. A buffered request copies its input into a system
+buffer first: in 3DMark03's CPU Test 2 that was 20 MB a frame in 108 requests, on top of the
+copies the two drivers make themselves. With `IOCTL_RB2K_D3D7_DRAWS_AT` the request carries
+only the queue's address and length, and the miniport reads the queue where it is, in the
+calling thread at PASSIVE_LEVEL, before the request returns. The miniport offers it with the
+capability bit `RB2K_DD_DRAWS_AT`; a display driver paired with an older miniport, or with
+`RippleDrawsByCopy = 1`, sends the buffered request as before. The address must be a kernel
+one.
+
+### Sending a frame's draws ahead of its end
+
+The miniport gathers a frame's host commands in one packet of up to 256 KiB. It used to send
+the packet when it was full or the frame ended. A present with the default VGA primary then
+reads the picture back, and the guest waited while the host ran the whole frame. Now
+`rb_gpu_frame_reserve` sends the open frame once 2,048 command words have gathered, provided
+the host has answered every earlier packet. The host draws while the guest builds the rest,
+and the frame's last packet still carries the fence.
+
+The condition on the host matters. The control queue's notify register is written from the
+guest's only processor, and with QEMU 9.2 and 11.1 the write did not return until QEMU had
+finished what it was doing (measured as time inside the register write, `kick_us` and
+`nudge_us` below). A first version sent every 8,192 words regardless and cut 3DMark03's CPU
+Test 2 from 33 to 21 fps, because that scene's 25 MB of commands per frame became hundreds of
+notifications to a busy host. `RippleD3D7EarlyWords` sets the word count; 0 keeps the whole
+frame for its end.
+
+`d7draw` prints one `D7WAIT` line from the miniport: the three requests of a present's
+readback (`attach_us`, `transfer_us`, `detach_us`), the copy into the VGA page (`copy_us`),
+page selections (`flips`, `flip_us`), first notifications of a request (`kicks`, `kick_us`),
+repeats while waiting (`nudges`, `nudge_us`), the stalls between looks at the queue (`polls`)
+and the packets sent ahead (`early_submits`). All are totals since the guest started.
+
+### A depth buffer stays with every colour target that has used it
+
+Each colour target has its own host context, and a depth buffer was attached to one context at
+a time. A flip chain's depth buffer therefore moved at the start of every frame from the last
+back buffer to the next (twice a frame in a scene that also draws to a texture), and a move was
+three waits: for the old target's frame to finish on the GPU, for the detach, for the attach.
+The first frame request of a frame, usually its Clear, stood for all of the previous frame:
+2.2 of 5.4 ms a frame in 3DMark03's Battle of Proxycon (rig profile, `clear` line of
+`d7draw profile`).
+
+A depth buffer now stays attached to every colour context that has used it, each with its own
+view. The host runs the contexts' commands in the order they were queued, so two targets
+drawing into one depth buffer in turn need nothing done when the turn changes; the image's
+`depthOwner` is the target that drew into it last, which is the one a read of it waits for. It
+leaves a context when that target takes another depth buffer or none, and leaves all of them
+when it is destroyed. `RippleDepthMoveWait = 1` moves it with the waits as before.
+
+With that wait gone the previous frame's fenced last packet is usually still in flight while
+the next frame is built, and the rule of the section above (early packets only to a host with
+nothing in flight) held most of them back. An early packet now also goes out while the only
+packets in flight are fenced ones and a slot is free; `RippleD3D7EarlyIdleOnly = 1` keeps the
+old rule.
+
+### The step of a wait
+
+A request that is waited for looks at the control queue's used ring in a loop. The loop used
+`VideoPortStallExecution(10)` between looks. In an XP guest under QEMU that call took 100 to
+150 us (wait time over looks, rig profile), so each answer was seen that much late, and a
+present waits for three requests. A step now executes eight `PAUSE` instructions and reads
+the cycle counter, which does not leave the guest; the time waited, in 10 us units, drives the
+repeat notifications and the ten-second timeout as before. A repeat notification is
+scheduled from the moment it returns, because the register write itself can take as long as
+the host is busy. While the counter's rate is unknown (it is measured over the first second
+after the driver's first stamp) a step is the old stall, and `RippleStallWait = 1` keeps the
+stall always.
+
+### A fullscreen flip chain puts 60 frames a second on the screen
+
+With the default VGA primary a present reads the frame back from the host into a VGA page,
+which waits for the host GPU to finish the frame, and the flip then selects the page. A
+program that draws 230 frames a second paid for 230 readbacks, of which a screen shows 60.
+The Windows 98 driver tells the host display about a new frame at most once per 17 ms
+(`docs/win9x/vxd-interface.md`, display updates); this is that rule on this driver's path,
+with the screen kept at its full rate.
+
+While a flip chain is live (`chainLive`, set when the pages are acquired, VGA primary only),
+`present` in `gpu_surface.c` paces whole-page presents on a clock of `presentIntervalUs`
+(16,667, a 60 Hz frame):
+
+- **Due times step by the interval.** A present is shown when it comes within half its own
+  frame time before the next due time, or after it; so of the presents around a due time the
+  nearest is shown, and the screen's rate is 60 a second on average whatever the program's
+  frame time. After a pause the due times start again.
+- **A shown frame goes into the page that is off the screen**, and that page is then selected
+  (`show_page` in `rb2kmp.c`). The page Windows was told is visible (`logicalPage`, what
+  `scanout_info` reports) and the page on the screen (`visiblePage`) are therefore two things,
+  and the flip that follows a present changes only the first. A frame is never copied into the
+  page on the screen.
+- **Other presents are held.** Their draws have gone to the host; the readback and the copy
+  are left out. A newer present replaces a held one.
+- **The timer** (`present_deferred`, a system worker thread under the transport's lock) shows
+  a held frame one interval after its due time, for a program that stops presenting. Fired
+  sooner, it showed an extra frame between two presents of a program running at 90 to 180
+  frames a second (65 to 87 updates a second were measured).
+- **Before the processor reads or writes a page** (a lock, a colour fill; the display driver
+  sends `RB2K_RVD_OP_PRIMARY_READ` first, as for the desktop in guest memory)
+  `rb_gpu_present_page` shows what is held and copies the newest frame into the page the
+  program presented it to, if it is not there. That page's next flip is a real one
+  (`cpuPage`), as is the flip of a page that got a part present or none.
+- **Before a request names the newest frame's image** (a draw into it, its release) a held
+  frame is shown.
+
+Windowed presents, part presents, solid-colour presents and the desktop in guest memory are
+not paced. `RipplePresentIntervalMs` sets the interval in milliseconds; 0 shows every present
+as it is asked, as before. `D7WAIT` counts `presents_held`, `presents_late` (held ones the
+timer or a request showed) and `presents_shown`.
+
+A frame rate measured by the program now counts frames drawn, as with vertical sync off on a
+graphics card. To measure what reaches the screen, set `RippleFrameMarks = 1` and give QEMU
+`-chardev file,id=marks,path=FIFO -device isa-debugcon,iobase=0xea,chardev=marks`: the
+miniport writes `F` for each present of a live chain and `U` for each frame put on the screen,
+and `tools/pacing` (`stamp.pl`, `pacing.py`) stamps and counts them. The marks cost about half
+a percent of the score, so they are off for timing.
+
+## The third texture coordinate's address mode
+
+A volume texture has an address mode for each of its three coordinates. Direct3D 8 and 9 set the
+third with stage state 25 (`D3DTSS_ADDRESSW`, `D3DSAMP_ADDRESSW`). The driver kept the first two
+only and gave the host a clamp for the third, whatever the program had set. 3DMark03's Pixel
+Shader 2.0 test reads its procedural volume textures at coordinates far outside 0 to 1 and wraps
+them, so its wood and marble came out wrong: in frame 300 at 640x480, 4.42 percent of the 8x8
+blocks differed from the reference rasterizer's picture. With the mode passed on it is 0.00
+percent (see "Benchmark frames against the reference rasterizer").
+
+The sampler word that the display driver hands the miniport holds the mode in bits 20 to 23
+(`stage_sampler` in `display_d3d7.c`; `sampler_valid` and the sampler object in
+`gpu_triangle.c`). Zero there means the clamp of before, which is what the Direct3D 7 draws
+send. `d9pixels` cases 112 (`ps2_volume_wrap_w`) and 113 (`ps2_volume_clamp_w`) draw a volume
+texture one whole volume further along the third coordinate, wrapped and clamped.
+
+## Mipmaps of the textures a Direct3D 9 runtime manages
+
+Most programs keep their textures in the managed pool: the program fills a system-memory
+texture, and the runtime copies it into a video-memory one when it is drawn
+(`D3DDP2OP_TEXBLT`). A Direct3D 9 runtime makes that video-memory copy of a mipmapped texture
+as one surface, marked `DDSCAPS3_LIGHTWEIGHTMIPMAP` (0x400 in `ddsCapsEx.dwCaps3`): a
+lightweight mipmap. It has no `DDSCAPS_MIPMAP` and no surfaces for the levels below the top
+one; holding those is left to the driver. The driver registered such a texture with one level,
+so every managed texture of a Direct3D 9 program was drawn from its top level alone, whatever
+mip filter was set. Distant surfaces shimmered, and fine texture detail seen from afar (leaves
+against the sky) came out too light.
+
+How it was found: the driver's record of the textures one 3DMark03 frame sampled showed every
+one of them with a single level while its samplers asked for a linear mip filter, and `d9trace`
+(which now logs the first 60 `CreateTexture` calls with their levels, usage, format and pool)
+showed the program making them with 10 to 12 levels.
+
+The texture copy now gives a lightweight mipmap its lower levels. When the source is a
+system-memory texture of the same size with more levels, the destination reads the levels below
+its top one from the source's memory (`texture_blt`; `lightweight` and `lower` in
+`D7_TEXTURE`), and its host texture is made anew with all of them. Those levels stay the
+source's memory: the copy reads them there and never writes them through the destination. When
+the source goes away the destination falls back to its one level (`release_texture`). A
+lightweight mipmap that is drawn with a mip filter before it got its levels is counted with the
+states that had no effect (`RB2K_D7_IGNORED_MIPMAP`), so a run fails on it. Managed cube maps
+and volume textures with several levels are not covered yet: the runtime copies a cube map face
+by face, and `volume_blt` copies only the levels both sides have. If the runtime marks them
+lightweight too, which has not been looked at, the count shows them.
+
+`d9pixels` case 114 (`mip_levels_managed`) draws a 64x64 managed texture whose levels have
+different colours on quads of 32 and 16 pixels, with a point filter between levels; case 115
+(`mip_levels_default`) does the same with a texture of the default pool, which always had its
+level surfaces. Without the change case 114 shows the top level's colour on both quads.
+
+Frames of 3DMark03 against the reference rasterizer at 640x480, before and after (share of
+pixels more than 16 apart, share of 8x8 blocks; XP SP3 under KVM, Intel UHD 630 host):
+
+| frame | before | after |
+| --- | --- | --- |
+| Wings of Fury, frame 1038 | 2.07%, 0.00% | 0.34%, 0.00% |
+| Battle of Proxycon, frame 600 | 0.56%, 0.00% | 0.22%, 0.00% |
+| Troll's Lair, frame 600 | 0.25%, 0.06% | 0.08%, 0.00% |
+| Mother Nature, frame 600 | 10.70%, 5.83% (fail) | 2.06%, 0.00% |
+| Vertex Shader, frame 300 | 40.29%, 0.15% | 0.20%, 0.00% |
+| Pixel Shader 2.0, frame 300 | 0.04%, 0.00% | 0.03%, 0.00% |
+| Ragtroll, frame 300 | 11.86%, 3.42% (fail) | 0.43%, 0.00% |
+
+## Stages without a texture under Direct3D 8 and 9
+
+What a fixed-function stage gives when it reads a texture and none is set depends on the
+Direct3D version. The two-stage combiner of the Direct3D 7 draws ends at such a stage and
+passes the current colour on, as the 9x HAL and Microsoft's RGB device do (`stage_words`). The
+Direct3D 9 reference rasterizer does it differently, measured with `d9pixels` case 116
+(`stage_without_texture`, eight quads):
+
+- A stage is left out, with the stages after it, only when its first colour argument is exactly
+  `D3DTA_TEXTURE`. That holds even when the operation does not read that argument
+  (`D3DTOP_SELECTARG2`).
+- Any other read of the missing texture gives opaque black, and the stage is drawn: the second
+  colour argument, an alpha argument, or the first colour argument with a modifier
+  (`D3DTA_TEXTURE | D3DTA_COMPLEMENT` gives white).
+
+Direct3D's default alpha argument of stage 0 is the texture. A program that draws without a
+texture and sets only the colour operation, for example a flat colour from the texture factor,
+had its stage dropped by the driver's rule and got the vertex colour instead. It showed when a
+new test case left the alpha argument at its default and the dot product case after it failed.
+
+The stage program of the Direct3D 8 and 9 path now follows the reference rasterizer
+(`stage_left_out`), and a draw of those versions whose first two stages come out differently
+under the two rules goes to the stage program instead of the combiner
+(`missing_texture_differs`). Direct3D 7 draws keep their rule. The rule was measured with the
+Direct3D 9 reference rasterizer only; Direct3D 8 draws get it too, which is a guess until a
+`d8pixels` case measures it.
+
+`d9pixels` cases 117 to 119 came from the Windows 9x side (2026-11-27) and have not been run on
+Windows 2000 or XP yet: `update_texture` (a texture in system memory fills two of the default
+pool through `UpdateTexture` and is painted again without an update; each must keep what it was
+given), `managed_update` (a managed texture painted again between draws, a part and then all of
+it) and `managed_update_dxt` (the same with DXT1). They pin down what a texture blit must carry
+before a driver stops keeping a copy of the texture in its own memory
+(`docs/win9x/directdraw.md`, issue 329).
+
+## A full-screen back buffer with alpha: 3DMark03's CPU Test 2
+
+3DMark03's CPU Test 2 is Troll's Lair at 640x480 with software vertex shaders and version 1.1
+pixel shaders. On this driver it came out far too bright, every surface lit as if no light
+faded with distance, while a graphics card of the time (a GeForce 9600 GT) shows the dark cave
+of the game test.
+
+Version 1.1 has too few instructions to do a light's fall-off and its colour in one pass, so
+the test lights through the destination alpha: one pass writes the fall-off into the back
+buffer's alpha channel (`dp3_sat` of the light vector with itself, complemented), and the
+light's pass is blended with `D3DBLEND_DESTALPHA` as its source factor. For that it asks for an
+A8R8G8B8 back buffer on the X8R8G8B8 display. `d9trace` showed it: of the eleven devices a
+benchmark run makes, CPU Test 2's is the only one that sets a destination alpha blend factor.
+
+A full-screen back buffer is part of the primary surface's flip chain, which has no pixel
+format of its own; it takes the display mode's. Windows says that the chain has an alpha
+channel with a capability bit instead, `DDSCAPS2_ENABLEALPHACHANNEL`. The driver looked only at
+the pixel format, took the chain for one without alpha, and read its destination alpha as one,
+which is Direct3D's rule for a target without an alpha channel. So every light was drawn at
+full strength. The chain's host image had the channel all along; now the bit is read
+(`create_surface` in `display_ddraw.c`) and the blend uses it.
+
+`d9full` checks it on both back buffer formats in full-screen: after a clear with alpha 0x40,
+white blended by the destination alpha comes out as 0x404040 on an A8R8G8B8 back buffer and as
+white on an X8R8G8B8 one. Before the change both were white. The test reads the picture from
+the front buffer once it is shown. Reading the back buffer before that gives an older picture
+(issue 327), which the test prints without counting it.
+
+The Image Quality tool does not reach this path. Its window has check boxes of its own for
+software vertex shaders and for version 1.1 pixel shaders in game tests 2 and 3. With the first
+ticked the device is made with software vertex processing, and Troll's Lair frame 600 is the
+same picture as without and matches the reference rasterizer. With the second ticked the tool
+still made the same shaders and set no destination alpha blend, so that box does not give the
+CPU test's lighting, and the CPU tests themselves are not in the tool's list. CPU Test 2 is
+therefore checked by captures of a benchmark run against captures of the same run on a graphics
+card.
+
+## Plain surfaces on the Direct3D 9 interface
+
+On the Direct3D 9 driver interface the runtime makes an offscreen plain surface only of a
+format whose entry in the driver's format list has the plain surface operation
+(`D3DFORMAT_OP_OFFSCREENPLAIN`, `RbFormatOffscreenPlain`), also when the surface is in system
+memory and the driver has no part in it. No format had it, so `CreateOffscreenPlainSurface`
+failed with `D3DERR_INVALIDCALL` for every format and pool, and with it whatever a program does
+through such a surface: `GetFrontBufferData` for a screenshot, `GetRenderTargetData`, loading a
+picture into a surface. `d9full` had passed when it was written, on the Direct3D 8 interface,
+and was not run again when the Direct3D 9 interface became the default.
+
+X8R8G8B8, A8R8G8B8 and R5G6B5 have the operation now, and a plain surface in system memory can
+be made.
+
+### Plain surfaces in the default pool
+
+A DirectDraw program that asks for a plain surface in video memory and is turned down gets one
+in system memory, where Windows' own copies are quicker than a trip to the host; so the driver
+turns such surfaces down (`can_create` in `display_ddraw.c`). A Direct3D 8 or 9 runtime has no
+such fallback. `CreateOffscreenPlainSurface` in the default pool failed with
+`D3DERR_OUTOFVIDEOMEMORY`, and a program that shows a video or a loading picture through such a
+surface had nothing to copy from.
+
+A process that has a device of a Direct3D 8 or 9 runtime now gets its plain surfaces as host
+images (`rb_d7_runtime8`), of the desktop's depth: X8R8G8B8 or A8R8G8B8 on a 32-bit desktop.
+They work as the images of render targets do:
+
+- The surface is registered with its Direct3D handle like a target, so `StretchRect` (a host
+  copy or blit) and `ColorFill` find it. `ColorFill` with a rectangle is drawn, as a clear of
+  part of a target is.
+- A lock reads the image back and an unlock writes it, as for any host image.
+- `UpdateSurface` from a system-memory plain surface arrives as a copy command whose source is
+  no host image. The source's memory is kept at registration, as a texture's is, and its rows
+  are put into the image (`memory_blt`): the image is read, changed and written back, or only
+  written when the copy covers all of it. There is no stretching and the source must be 32-bit;
+  anything else is counted as a copy passed over, so a run fails on it.
+
+`d9plain` checks this in a window, on the driver and, with `ref`, on the reference rasterizer:
+a default pool surface of each format made, filled and copied into the back buffer, a rectangle
+of it filled, the surface written through a lock, and updated from system memory. All six cases
+pass on both. Two things the test first tried are not in it because the reference rasterizer
+refuses them: a stretching copy from a plain surface to the back buffer, and a copy from the
+back buffer into a plain surface. `d9full` makes and fills one in full-screen as well.
+
+## Checking a benchmark run: pictures, counters, frame pacing
+
+A frame count says nothing about what was drawn. A run of 3DMark05 once counted 30 frames a
+second while most of its frames drew almost nothing and the screen went back and forth between
+two old pictures (see "A depth buffer smaller than the render target"). So a frame rate or a
+score from this driver counts only with a check of the pictures, made in a run of its own.
+
+**The pictures.** Take a capture of the guest's screen every second through the run (QEMU's
+monitor command `screendump FILE -f png`), named in order, and run
+`win2k/tools/framecheck.sh DIR` over them. It compares every capture with all earlier ones and
+counts new pictures, pictures that stand still, pictures seen earlier with others in between
+(the display went back to an old frame) and pictures of one colour, with the place of each
+run of them. A test that is drawn and shown gives a new picture at every capture. Captures
+seen earlier at the very end of a run are the desktop after the last test. Then look at a few
+captures: a benchmark's own overlay must be on them, and the scene must be the scene.
+
+**The counters while it runs.** The display driver's counters belong to a display mode and are
+gone when a full-screen program leaves it. `d7draw -watch FILE SECONDS`, started beside the
+program (`start "" /b d7draw.exe -watch ...` in a command file), appends a line a second to
+FILE until `FILE.stop` exists: DrawPrimitives2 calls and the ones that failed with the last
+failure and its opcode, flips, the flips that copied a frame into the page they show, the
+newest flip, and the miniport's draws, clears, presents and failures. Once a minute it adds
+the whole report. A call that fails matters more than it looks: the runtime drops the rest of
+that command batch.
+
+**The guest's clock.** A benchmark divides its frames by the guest's time, so a guest clock that
+loses time gives numbers that are too high. Windows XP keeps time by counting timer interrupts.
+A QEMU guest that cannot take them in time, because the host is busy drawing for it, loses them
+for good unless QEMU is started with `-rtc base=localtime,driftfix=slew`. Without the option an
+XP guest ran at 66 to 77 percent of real time through 3DMark03's game tests (a whole run took
+696 s by the host and 553 s by the guest), and the scores it printed were nearly 30 percent too
+high. With it the benchmark's time display moves 20.0 s in 20 s, and a run takes 554 s by the
+host and 553 s by the guest. 3DMark 2001 SE kept time on the same guest without the option.
+So a timed run's launcher writes the guest's time at the start and at the end
+(`echo %TIME%`), the host notes its own time for both, and the two spans must agree before a
+number is used. That checks a whole run, not each test: on a Windows 98 guest one fill rate
+test still ran a quarter slow with the option set while the run as a whole kept time, and the
+same has not been checked test by test on XP. The frame pacing lines below are timed by the
+processor's cycle counter and do not depend on the guest's clock.
+
+**Frame pacing.** The miniport times every present against the one before it and counts the
+times by size (`RB2K_PACE_SEGMENT` in `rb2kd3d7.h`), for each stretch of presents: a new
+stretch starts after two seconds without a present and when a program closes its Direct3D
+device, so each test of a benchmark is a stretch. A frame with fewer than 16 draw records is a
+light frame (a loading screen is drawn by the same device as its test, hundreds of times a
+second); light frames are only counted. `d7draw` prints one line for each stretch:
+
+    D7PACE stretch=0 at_s=0 presents=3352 scene_frames=2393 scene_s=106.9 fps_x10=223
+           median_ms<=47 p95_ms<=95 p99_ms<=190 longest_ms=333 over_33ms=627 over_100ms=39
+           long_with_uploads=... long_with_shaders=... long_other=... light_frames=958 light_s=7.3
+
+The times are upper ends of the counting buckets (two for each doubling). The three `long_`
+counts say what happened in the scene frames of 100 ms and more: a texture upload, a host
+shader made, or neither.
+
+Pacing is measured in a run without captures and without the watch: a capture a second shows
+up as about one frame over 100 ms a second. With captures, 3DMark05's three game tests had
+146, 81 and 61 frames over 100 ms (loading screens counted in); without them, scene frames
+only, 40, 4 and 1 on the same host.
+## A depth buffer smaller than the render target
+
+Direct3D 9 sets the render target and the depth buffer in separate calls, and a program may
+leave a depth buffer set that is smaller than the target as long as it draws without it.
+3DMark05 does so once a frame: a full-screen pass fills each 2048x2048 shadow texture while
+the 1024x768 depth buffer of the scene stays set, with the depth test and the stencil off.
+
+The driver refused such a draw with "surface lost". A refused draw fails its whole
+DrawPrimitives2 call, and the runtime then drops the rest of that command batch, which here
+held the rest of the frame. Most frames of Game Tests 1 and 2 never reached the back buffers,
+and the flips went on showing the last two frames that had: for up to a minute the picture
+went back and forth between two old frames. The benchmark's own overlay (frame rate, time,
+frame number) was among the draws that were dropped. The frame counter still ran, at the rate
+of frames that drew next to nothing, so every frame rate measured in these tests was too high.
+
+Now (`target_surfaces` and `render_surfaces` in `display_d3d7.c`):
+
+- a draw that uses neither the depth test nor the stencil goes ahead without a depth buffer;
+- with one of them on, what Direct3D draws is undefined: the draw is left out and counted, and
+  its call does not fail;
+- a clear clears the colour; the depth part of a clear over a smaller depth buffer is left out
+  and counted.
+
+`d7draw` prints both counts and the surfaces of the last case
+(`D7DRAW surface_refusals=... small_depth_draws=... target=... depth=...`).
+
+Checks: `d9pixels` case 78 (`rt_small_depth`) draws into a 512x512 render target texture with
+a 128x128 depth buffer set; it fails before the change and passes after. 3DMark05 on Windows XP
+at 1024x768, one screen capture a second through the whole run, each capture compared with all
+earlier ones:
+
+| 3DMark05, captures | all | new picture | same as the one before | seen earlier | one colour |
+| --- | --- | --- | --- | --- | --- |
+| before | 570 | 299 | 87 | 64 | 120 |
+| after | 579 | 518 | 29 | 11 | 21 |
+
+After the change the 11 captures seen earlier are all of the desktop after the last test, and
+the captures of one colour fall at the changes between tests: no capture of a test shows an
+earlier frame. A shorter run of Game Test 1 on a second host, with the draw calls counted every
+second: 1,736 refused calls and 67 of 269 captures seen earlier before, none of either after.
+
+## One numbering for the host objects of a colour context
+
+The host renderer keeps all the objects a context makes (surfaces, shaders, state objects,
+sampler views) in one table by their number: an object made with a number that is in use
+replaces the one that had it, and destroying a number destroys whatever has it, of any kind
+(`vrend_object.c` in virglrenderer). The miniport gave the depth buffer's view the number 8,
+which was also the lit vertex shader's (`LitShader` in `gpu_triangle.c`).
+
+A depth buffer is attached to one colour context at a time. In a full-screen program the two
+back buffers take turns, so the depth buffer leaves a context every frame, and its view is
+destroyed there: with it went that context's lit vertex shader. The miniport still believed
+the shader was made. Its next "bind shader 8" found a surface under that number and did
+nothing, the vertex shader of the draw before stayed bound, and the lit vertices (five
+constants each) went through a shader that reads four. 3DMark 2001 SE drew Car Chase, Nature
+and High Polygon Count as large flat polygons across the screen; tests in a window, with no
+depth buffer or one that never moves, passed.
+
+The depth view now has the number 2, and a compile-time check keeps the two surface numbers
+below the first shader and state number (`views_apart`). Numbers taken since then: 117 to 121,
+the vertex shaders that work point sizes out (`PsPointShaderBase`).
+
+How it was found: the capture check cannot see it (every garbage frame is a new picture), the
+contact sheets of the captures did. Builds with one part of the path switched off showed that
+only lighting mattered; a recorder kept one real lit draw of the game, which was sound and
+drew right when replayed in a test; reading the numbers of the objects found the clash.
+
+`d8pixels` gained 13 cases on the way: a lit mesh of many vertices, plain and indexed; the lit
+shader with no light, a point light, a spot light, eight lights, and eight with specular,
+normalized normals and a local viewer; the mesh through real world, view and perspective
+matrices, unlit and lit; a replay of one Car Chase draw (its matrices, light, material, fog and
+texture stage), unlit and lit; and `lit_depth_switch`, where the depth buffer goes to a render
+target texture and back between a lit, an unlit and a lit draw. That last one fails before
+the change.
+
+## Automatic checks in the pixel tests
+
+Two checks make a test run fail on its own, without anyone looking at pictures. Both are for
+development: they live in the test tools (`win2k/tools/drvcheck.h`, included by `d8pixels`,
+`d9pixels` and `tpixels`), and the one thing they need from the driver can be built out.
+
+### What the driver skipped
+
+The display driver has long counted what it leaves out. `rbskips.h` puts those counts behind one
+small query, `ExtEscape(dc, RB2K_D3D7_SKIPS_ESCAPE, ...)`, by kind: draws left out (fill mode,
+stencil, texture stages, vertex format, texture, primitive kind), clears left out, states with no
+effect and Direct3D 9 commands passed over, shaders and stage programs not translated, vertex
+declarations not resolved, surfaces refused and texture copies that failed, and driver calls that
+failed. A test reads the counts after each case; a case during which one rose prints
+`case=NAME skips=N kind=N` and fails, and the end line carries `skips=TOTAL`. `-noskips` turns
+the check off. The driver answers the query only when built with `RB2K_DEVCHECKS` (the default of
+`build.py`; `DEVCHECKS=0` leaves it out, and `package.sh` builds releases that way). The same
+tests read the Windows 9x driver's counts through `RippleSkips()` of its `rippledd.dll`.
+
+### The picture of a reference rasterizer
+
+`d9pixels ref` and `d8pixels ref` draw every case on `D3DDEVTYPE_REF`, Microsoft's reference
+rasterizer, and keep each case's 128x128 picture (`refpix9`, `refpix8`). The later runs on the
+hardware device compare their picture of each case with it and print `ref_differ=N`, the number of
+pixels that differ by more than 16 in a colour channel; more than 16 such pixels (1 in 1000) fail
+the case, and a failing case says where it first differs. `-noref` turns the comparison off. The
+reference rasterizer is `d3dref9.dll` and `d3dref8.dll` from a DirectX SDK, put beside the tests on
+the test disk; they are Microsoft's files and never go into this repository. Without them a
+reference device is still made, but it draws nothing: the tests clear it to a colour of their own
+and read that back before they trust it, and say "reference not available" otherwise, which is no
+failure. `tpixels rgb` does the same for Direct3D 7 with the runtime's own software device; that
+one breaks ties on texel borders the other way (182 pixels, one row and one column, in every
+textured case), so `tpixels` allows 2 pixels in 100.
+
+A case whose own samples fail on the reference rasterizer has no reference there. The `ref` run
+keeps no picture for such a case and says "reference not kept"; the later runs do not compare
+it, so it is judged by its samples and the skip counts alone. Both kinds of run count these
+cases in their end line (`ref_not_kept=N`), so a reference that stops judging cases shows in
+every report. On Windows XP the reference run of `d9pixels` passes every case. On Windows 98 SE
+(DirectX 9.0c) two cases are not kept:
+`lit_far_light` of `d9pixels`, whose lit quad the reference rasterizer draws black there, and
+`zbias` of `d8pixels`, whose biased quad it leaves behind the one in the same plane
+(2026-11-27; why it differs on Windows 98 is not known).
+
+On the first runs (XP SP3 under KVM, Intel UHD 630 host) the reference rasterizer agreed with all
+108 expected results of `d9pixels` and all 44 of `d8pixels`, and 99 of the 107 compared `d9pixels`
+pictures matched it in every pixel. The checks found two things the sampled pixels had not:
+
+- **Clears of part of a target were skipped** (a smaller viewport, clear rectangles; the skip check
+  caught it in `vs2_viewport`). The host's clear always covers a whole target, since virglrenderer
+  switches the scissor test off for it, so `part_clear` draws the part: one rectangle over the
+  target in the clear's colour and depth, cut by the scissor rectangle, depth test always passing,
+  stencil replaced. The Direct3D 9 scissor test now cuts clears as well, as Direct3D has it.
+- **Points sat one column and one row off** (seven cases, 20 to 48 pixels each). Direct3D gives a
+  point's square the pixels whose middles its left and top edges pass through; the host puts a
+  square of even size one pixel further right and down. The host's viewport takes whole pixels
+  only, so the correction is a quarter of a pixel in what the vertex shaders place the picture
+  with: the viewport origin constant of point draws (`origin_bits`, object-space vertices and
+  vertex programs) and the half-pixel constant of the transformed point shader, through which all
+  transformed Direct3D 8 and 9 points now go.
+
+With both fixed every case passes both checks: `d9pixels` 109 of 109 with hardware and 107 of 107
+with software vertex processing, `d8pixels` 44 of 44, `tpixels` 18 of 18, no skips.
+
+Later finds of the same checks:
+
+- **Transformed vertices on a stage that asks for generated coordinates were skipped.** A stage
+  whose `D3DTSS_TEXCOORDINDEX` carries a `D3DTSS_TCI_*` flag made the Direct3D 7 draw path leave
+  the draw out, whatever the vertices were. Direct3D generates coordinates while it transforms
+  vertices: a transformed vertex keeps its own, and a stage that reads no texture needs none.
+  3DMark 2001 SE left three primitives of a whole run out this way (transformed vertices with a
+  colour and no coordinates). `d8pixels` cases `rhw_texgen`, `rhw_texgen_diffuse` and
+  `rhw_texgen_no_coords`; the reference rasterizer draws all three.
+- **The same with a pixel shader.** The draw path of pixel shaders left a draw out when a stage
+  the shader reads asked for generated coordinates or had a texture transform, for transformed
+  vertices as well. Transformed vertices are also what the runtime sends when it runs a vertex
+  shader in software, and a vertex shader takes no notice of either state: 3DMark03's CPU
+  Test 2 lost 28 million primitives of its scene that way and came out too bright. Found by the
+  skip counts once they lasted through mode changes (below). `ps_rhw_texgen` in both tests and
+  `vs_texgen_ignored` in `d9pixels`.
+
+### Benchmark runs
+
+`rbskips.exe NAME` prints the driver's skip counts so far in one line (`RBSKIPS run=NAME draws=0
+... total=0 result=PASS`) and exits with 1 when any is above zero. A benchmark's launcher runs it
+after the program, so the run fails on its own; start from a fresh boot, since the counts are the
+driver's totals.
+
+The counts are the driver's totals since Windows started, through mode changes: Windows makes a
+new display record for every mode, and the record that goes hands its counts on
+(`rb_d7_skips_keep`). The other statistics that `d7draw.exe` prints do not: after a program that
+changes modes they cover only what ran since the last change. That hid 3DMark03's skipped draws
+for a long time; its CPU tests run at 640x480, and the lines printed after a run only spoke of the
+feature tests behind them.
+
+### Benchmark frames against the reference rasterizer
+
+3DMark03's registered edition has an Image Quality tool that renders one chosen frame of a chosen
+test into a picture file, with the display driver or, with its "Use Reference Rasterizer" box
+ticked, with Microsoft's reference rasterizer (`d3dref9.dll` from a DirectX SDK has to be in
+`system32`; it is Microsoft's file and stays out of this repository). `guiclick` drives the tool:
+
+    guiclick 300 -press "@Tip Of#1" -press #9 -pick 4=3 -set 2=600 -set 5=o4
+        -press "@Image Quality#1" -dismiss "Image quality frame saved"
+        -until "Image quality frame saved" 3DMark03.exe
+
+Button 9 of the main window opens the tool. Its fourth combo box is the test (0 to 3 the game
+tests, 4 and 5 the fill rate tests, 6 Vertex Shader, 7 Pixel Shader 2.0, 8 Ragtroll), its second
+edit control the frame, its fifth the file prefix, its first combo box the resolution, and button 1
+is Run. The same line with `-check "Use Reference Rasterizer"` and another prefix gives the
+reference picture. Both land in the program's `iq` folder as 24-bit BMP files named by prefix and
+frame. The tool is greyed out in the free edition; the registered one takes its code in the
+Register dialog (button 16), which `-fill FILE -press @Register#1` fills from a file without the
+code reaching a log.
+
+`win2k/tools/framediff.py OURS REFERENCE [OUT.jpg]` compares the two on the host. It prints the
+share of pixels more than 16 apart in a colour channel, and the same share after both pictures are
+averaged over 8x8 blocks. Edges and texture filtering put a few percent into the first number even
+between two correct pictures; a missing object or a wrong colour moves the second, and the
+comparison fails when that is above 2 percent.
+
+Seven frames are compared at 640x480 (`-pick 1=0`; the reference rasterizer needs many minutes
+for one frame of a game test at 1024x768): frame 1038 of Wings of Fury, frame 600 of the other
+three game tests, and frame 300 of Vertex Shader, Pixel Shader 2.0 and Ragtroll. On XP SP3 under
+KVM (Intel UHD 630 host) all seven pass, none with more than 0.00 percent of its blocks apart;
+the numbers are in "Mipmaps of the textures a Direct3D 9 runtime manages". The first comparison
+had failed three of them, and each failure was a fault of the driver: the tree canopy of Mother
+Nature (5.83 percent of the blocks) and the Ragtroll frame (3.42 percent) were the mipmap levels
+missing from managed textures, and the Pixel Shader 2.0 frame (4.42 percent) the address mode of
+the third texture coordinate.
+
+## Measured against a graphics card of the time
+
+One host has a GeForce 9600 GT that is passed through to a guest, so the same benchmarks can be
+run on NVIDIA's own driver in the same kind of guest. Both columns are Windows XP SP3 at
+1024x768 with one processor, each guest alone on its host, measured on 2026-11-27. This driver's
+runs had no captures and QEMU's clock option (`-rtc base=localtime,driftfix=slew`; a run's span
+was 556 s by the host and by the guest), on the source release 0.4.4 is built from.
+
+| 3DMark03 | this driver, Intel UHD 630 host | GeForce 9600 GT, passed through |
+| --- | --- | --- |
+| 3DMarks | 11009 | 33348 |
+| GT1 Wings of Fury | 187.2 fps | 974.0 |
+| GT2 Battle of Proxycon | 113.4 | 290.6 |
+| GT3 Troll's Lair | 76.4 | 194.9 |
+| GT4 Mother Nature | 47.8 | 163.1 |
+| CPU Test 1 | 64.5 | 462.7 |
+| CPU Test 2 | 10.5 | 101.4 |
+| Fill rate, multi-texturing | 8922.9 MTexels/s | 10643.0 |
+| Vertex Shader | 83.7 fps | 95.8 |
+| Pixel Shader 2.0 | 160.1 | 344.2 |
+| Ragtroll | 72.7 | 103.8 |
+
+3DMark 2001 SE: 7220 on this driver, 53913 on the card.
+
+What differs between the columns besides the driver: the card's host has an Intel Core
+i9-9900K, this driver's an i9-10900K (QEMU 10.0 with KVM, virglrenderer 1.1.0, Mesa 25.0); the
+card's guest had a Penryn processor model and 2 GB of memory with NVIDIA's driver 6.14.13.4052,
+this driver's a Pentium III model and 512 MB; and the card's 3DMark03 run had a small screen
+capture every second running in the guest (`scap`), which costs it a little. During this
+driver's 3DMark03 run another job copied 16 MB to the host for two seconds, in the first game
+test.
+
+What the numbers say. Where the host GPU does the work, in the multi-texturing fill rate and
+the Vertex Shader test, the driver is near the card. The game tests are 2.5 to 5 times behind
+and the CPU tests 7 to 10 times. So the time is probably lost in the guest's draw path and
+not on the host GPU; that is a reading of these numbers, not a profile. The CPU tests use
+software vertex processing, whose draws are sent with their vertices every time (see "Vertex
+and index buffers on the host").
+Two numbers are not in the table. The single-texturing fill rate came out above the card's
+(4990 against 2871 MTexels/s), which is not believable until that one test's guest clock has
+been checked: from captures the benchmark's own time display kept pace in the multi-texturing
+and Vertex Shader tests, ran at about 97 percent in Pixel Shader 2.0, and the single-texturing
+test is too short to tell. And every 3DMark03 score of this driver from before 2026-11-27 was
+measured without the clock option and is about 29 percent too high (see "Checking a benchmark
+run", the guest's clock).
 
 ## Release package
 

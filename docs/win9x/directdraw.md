@@ -177,6 +177,70 @@ publishes the latest image at up to about 60 Hz. The two runs rendered 14,901 an
 frames and each sent 294 display updates. A timer delivered the held frame after drawing
 stopped.
 
+Since 2026-12-01 how often a program's image goes to the screen depends on what an update
+costs the host ([issue 353](https://github.com/mizaimao/moose-ripple/issues/353)). The
+mini-VDD keeps a running mean of the time the host takes to answer one. Where the answer
+comes at once (a host that shows the picture in a window: about 0.2 ms) the image goes on the
+program's flip, at most every 8 ms (`GPU_FAST_MS`): twice in a 60 Hz refresh, so each refresh
+finds a new picture while the program draws that fast. Where it does not (a host that reads
+each picture back for a VNC console: 1 to 6 ms in 3DMark03's game tests) the period stays
+17 ms, because every update takes that time from the program. A flip whose image had to wait
+is shown with the first commands after its time has come, or by the timer.
+
+Measured before the change (3DMark03, central seconds of each scene, host clock on every flip
+and update): on a host with an SDL window on a 59.74 Hz screen the 17 ms timer gave 57.5 to
+58.5 updates a second, and 33 to 90 refreshes per scene window showed the picture before.
+After it: 0 to 10, at 108 to 123 updates a second, and frame rates 1 to 4% lower. Queueing
+the update instead of waiting for it was tried and dropped: on the headless host the guest
+then stood blocked inside QEMU at its next request, and its clock lost a quarter in the game
+tests.
+
+Since 2026-12-01 `RVD_SUBMIT` no longer keeps its caller until the host has done the
+commands ([vxd-interface.md](vxd-interface.md)). Until then the guest's one processor stood
+in the mini-VDD while the host decoded and drew each batch, and the host stood idle while the
+guest built the next: the two never worked at the same time. Now the program builds its next
+commands while the host draws the last ones. The idea is the XP driver's "send a frame's
+draws ahead to an idle host"; what makes it safe here is that a buffer stays busy until the
+fence behind the commands that named it has come back, so Mesa never rewrites memory that
+commands still in the queue will read.
+
+Since 2026-12-01 a list of transformed vertices that names less than half of its vertex
+range is drawn from the vertices it names only (`gather`): each named vertex is copied once,
+its position converted, and the draw gets new indices. Before, OpenGL's client arrays had Mesa
+copy the whole range for every such draw; in 3DMark03's CPU tests the ranges of a frame's
+draws hold about three times the vertices the draws use. Where a frame goes in CPU test 2 was
+measured with a ladder (a trial HAL that answers draw calls at once, or does everything but
+the GL draw calls): the runtime and benchmark alone 10.6 ms, the HAL 6.4 ms, the GL draw calls
+and everything behind them 15.9 ms of a 32.9 ms frame, against the GeForce 9600 GT's 9.9 ms.
+
+Since 2026-12-01 the mini-VDD does not make the guest wait when a buffer is made or released
+while a submission is out ([vxd-interface.md](vxd-interface.md)). Mesa releases the buffers of
+a batch and asks for new ones right after sending it; both calls stood until the host had
+finished the batch (measured with the cycle counter in 3DMark03's second CPU test: 6.9 and
+2.1 ms of a 41 ms frame on a host with a slow processor), so guest and host still took turns
+in that scene. Delaying only the releases moved the wait to the creations and gained nothing;
+both have to go.
+
+#### Measuring frame pacing
+
+`tools/pacing/` holds the method of issue 353 for this driver. Give the guest a second debug
+console and timestamp its bytes on the host:
+
+    mkfifo marks.fifo
+    perl tools/pacing/stamp.pl < marks.fifo > run.marks &
+    qemu ... -chardev pipe,id=marks,path=marks.fifo -device isa-debugcon,iobase=0xea,chardev=marks
+
+The mini-VDD finds the port (it reads back as E9h) and writes `F` for every flip or present
+that arrives, `U` for every display update it sends and `D` when the host has answered one.
+Without the port it writes nothing. On a Linux host with QEMU's SDL window,
+`LD_PRELOAD=swaplog.so RB_SWAPLOG=run.swaps` logs every picture QEMU hands to the screen.
+`pacing.py run.marks --hz 59.74 --swaps run.swaps --3dmark03 run.stamped` prints one row per
+3DMark03 scene (`run.stamped` is the guest's debug log with host times, for the scene
+windows; `LABEL:START:END` gives any other window): median, 95th and 99th percentile frame
+time, frames over twice the median and over 50 and 100 ms, the median change from one frame
+time to the next, updates a second, flips never shown and refreshes that repeated a picture.
+No screen captures during such a run.
+
 Run `d3dtest 1024 768 16 5 present` (or use `32`) to capture the held frame and check CPU
 access. Both paths passed the front-buffer read and partial CPU-write checks. The two 32-bit
 captures matched at all 786,432 pixels. At 16 bits all 786,432 pixels matched when reduced
@@ -572,6 +636,62 @@ its window 635,018 times and closed it. The default Direct3D scene took the GPU 
 variable set and passed every pixel check, and its held frame looked as before.
 [Desktop before and after the GPU frame, and the scene](img/desktop-copy-rig.webp)
 
+### Flip chains larger than the card's memory (2026-11-26)
+
+The card's VGA memory is 8 MB, and through 0.6.0 a flip chain had to fit in it: the screen's
+page and every back buffer. In 32-bit colour that ends at 1152x864 with one back buffer
+(1280x1024 takes 5 MB a page) and leaves no room for a second back buffer at 1024x768. Past it
+DirectDraw quietly made the chain in its own system memory and emulated the flips, and Direct3D
+refused to draw into such a chain: CreateDevice failed with `D3DERR_SURFACENOTINVIDMEM`
+(887602eb). No Direct3D program started at 1280x960, 1280x1024 or 1600x1200 in 32 bits.
+
+The system memory heap (see "More memory for surfaces" below) now takes a chain's back buffers
+too, in DirectDraw's second pass over the heaps, after the card's memory has refused them
+(`ddsCapsAlt` in `ddraw16.c`). A chain that fits the card stays there, as before. The card can't
+show a page that lies in that heap, so Flip shows it another way:
+
+- from the GPU, when Direct3D drew it. Full-screen GPU presentation (above) goes by surface,
+  wherever its memory lies, and this is the usual case;
+- otherwise through the mini-VDD: `RVD_DESKTOP` with `RVD_DESKTOP_HEAP` names a page counted
+  from the heap's start. The mini-VDD mirrors it into its display image, the same way it shows
+  the desktop after a GPU frame, follows later writes to it (a Lock of the shown page), and
+  takes the display from VGA for it if it had not yet.
+
+The DLL asks the mini-VDD which request flags it knows and only then lets the 16-bit driver
+open the heap to back buffers, so an older mini-VDD keeps the old behaviour.
+
+Checked on the Intel host (VM 230, Windows 98 SE, DirectX 9.0c, 256 MB, untimed) at
+1280x1024 in 32 bits, 0.6.0 against this change:
+
+| | 0.6.0 | Now |
+|---|---|---|
+| `ddtest 1280 1024 32`: the back buffer | system memory, flips emulated (925 a second) | video memory, the HAL's flips (1066 a second) |
+| `d3dtest 1280 1024 32` | CreateDevice fails (887602eb) | every pixel check passes, 2570 frames a second, shown from the GPU |
+| `ddtest mirror 1280 1024 32` (pages shown by the mini-VDD) | | the flipped page, then a write to the shown page, are on the screen (VNC captures) |
+| `d3dtest 1280 1024 32` with `RIPPLE_D3D_SCANOUT=0` | CreateDevice fails | passes; each frame is read back into the heap page and shown by the mini-VDD (VNC capture) |
+| 3DMark 2001 SE, Car Chase | does not start | runs with the right picture (VNC captures) |
+
+At 1600x1200 in 32 bits (7.7 MB a page) `ddtest` and `d3dtest` pass the same way: 646 flips a
+second through the mini-VDD, 1924 frames a second from the GPU. At 1024x768 in 32 bits, where a
+chain with one back buffer fits the card, nothing changed: the display start moves between
+lines 0 and 768 as before, `ddtest` and `d3dtest` pass, `d8pixels` 23 of 23, `d9pixels` 48 of 49
+(the known vertex declaration).
+
+**Two back buffers.** 3DMark 2001 SE's "Triple" frame buffer at 1024x768 in 32 bits needs 9 MB:
+the second back buffer now comes from the heap, and the benchmark runs with the right picture
+(loading screens and Car Chase, VNC captures). It first ran at half speed. With three pages
+the runtime makes the page that was neither front nor back at the last flip the render target
+every frame, the HAL took that for a target outside the chain and read every page back:
+100 read-backs per 100 flips, 3.7 of a frame's 6.5 ms (`RIPPLE_D3D_PROFILE=1`, Car Chase low
+detail, another guest busy on the host). A page of the screen's chain no longer ends the chain:
+0 read-backs per 100 flips and about 3.5 ms a frame on the same scene. The same code
+serves 16-bit chains with two back buffers, which always fitted the card.
+
+Limits: the heap is 32 MB on a guest with 192 to 383 MB of memory and 16 MB below that, and
+textures and z-buffers share it. At 1600x1200 in 32 bits a back buffer and a z-buffer take
+15 MB of it. A frame shown by the mini-VDD is copied once more on its way (5 MB at
+1280x1024), which only matters to programs that draw with DirectDraw alone at such sizes.
+
 ### 3DMark 2000 (2026-11-16)
 
 3DMark 2000 1.1 runs its default benchmark to the end on Windows 98 SE in VM 230 (DirectX 7,
@@ -601,7 +721,8 @@ Now the mini-VDD gives the DirectDraw DLL one block of system memory (`RVD_HEAP`
 384 MB of RAM or more, 32 MB from 192 MB, else 16 MB), which the 16-bit driver offers as a second
 heap for every surface that is never shown (textures, z-buffers, off-screen surfaces). Textures
 and z-buffers go there first and use the card's memory only when it is full; the screen's
-flipping chain stays in the card's memory. Direct3D draws on the GPU and reads back, so
+flipping chain stays in the card's memory, unless it is too large for it (see "Flip chains
+larger than the card's memory" above). Direct3D draws on the GPU and reads back, so
 nothing in that heap needs the card.
 
 **A deadlock.** Two runs out of six stopped the whole system at 3DMark's start (all threads
@@ -725,6 +846,8 @@ restart:
 | `D3D8` = `"1"` | the Direct3D 8 interface; the runtime processes vertices on the CPU |
 | `D3D8` = `"2"` or no value | and vertex processing on the GPU (fixed function, vertex shaders), with vertex and index buffers in the driver's memory |
 | `D3D8Buffers` = `"0"` | with `"2"`: buffers stay in the runtime's system memory (the path before 2026-11-26 13:00) |
+| `D3D9` = `"0"` | with `"2"`: a DirectX 9 runtime stays on the Direct3D 8 interface (the behaviour before 2026-11-27; see "The Direct3D 9 driver interface") |
+| `D3D7TnL` = `"0"` | with `"2"`: Direct3D 7 is not offered its T&L HAL device, and the runtime processes Direct3D 7's vertices on the guest's processor (the behaviour before 2026-11-27; see "Direct3D 7 with vertex processing on the GPU", also for a guest of 256 MB) |
 
 Learnt on Windows 98 SE with DirectX 8.1 (UTM):
 
@@ -796,8 +919,12 @@ The Direct3D 9 runtime drives this HAL through the same Direct3D 8 interface, as
 2000: it asks for the Direct3D 9 capabilities, gets no answer, and uses the Direct3D 8 ones. It
 announces itself twice, as version 0x902 and then, before asking for those capabilities, as
 0x802, so the HAL keeps the highest version it has been told. For a runtime of version 9 the
-capabilities say pixel shader 2.0 with eight samplers and eight blend stages (the runtime sends
-stage states only for those), and constants c0..c31 go to program.env. Shader model 2 reads up
+capabilities say pixel shader 2.0 and eight blend stages, and constants c0..c31 go to
+program.env. A shader of model 2 has sixteen samplers: the driver keeps sixteen stage records
+(a DirectX 9 runtime sends the textures and sampler states of all sixteen whatever the blend
+stages' count) and binds the units from eight up once a program has put a texture there, as
+many as OpenGL has texture image units. The fixed-function units and the texture coordinate
+sets stay eight. Shader model 2 reads up
 to eight texture coordinate sets, which would collide with the fixed-function fog unit, so under
 a shader the fog values go in as OpenGL's fog coordinate (`fragment.fogcoord`) instead.
 Fixed-function stages stay at four for Direct3D 8 and 9 (before the fog unit) and two for
@@ -849,6 +976,692 @@ the stage states before each draw. 3DMark 2001 SE needs Q8W8V8U8 for Nature ("de
 support bump normal maps" with V8U8 alone). `d9pixels`: 49 of 49 on the rig, `ps_texbem`
 included.
 
+### Direct3D 7 with vertex processing on the GPU (2026-11-27; `D3D7TnL` = `"0"` turns it off)
+
+The vertex programs that process Direct3D 8 and 9 vertices on the GPU (next section) were
+written from Direct3D 7's lighting equations, and the commands that carry transforms, lights,
+the material and clip planes are Direct3D 7's own, so the driver already handled them for
+every context. What was missing was only the offer. Unless `D3D7TnL` is `"0"` under
+`HKLM\Software\moose-ripple` (and with `D3D8` = `"2"`, the default) the HAL reports
+`D3DDEVCAPS_HWTRANSFORMANDLIGHT` with eight lights, texture coordinate generation, material
+sources, vertex fog, directional and positional lights, the local viewer and six user clip
+planes; the Direct3D 7 runtime then lists a "Direct3D T&L HAL" device next to the HAL device,
+and a program that chooses it sends untransformed vertices. The HAL device is unchanged: the
+runtime processes its vertices as before. The device was an option at first (`D3D7TnL` =
+`"1"`), because it measured slower until its vertex buffers became buffer objects; the
+measurements below are in the order they were made, and "On by default" at the end of this
+section is where it stands now.
+
+Checked on Windows 98 SE (Intel host) with the Windows 2000/XP side's Direct3D 7 tests, built
+with Visual C++ 6 and the DirectX 7 SDK:
+
+| Test | T&L HAL device | HAL device |
+|---|---|---|
+| `tlight` (lighting against Direct3D's equations) | 15 of 15 | uses Microsoft's RGB device instead |
+| `tfog` | 7 of 7 | 7 of 7 |
+| `tstage` | 9 of 9 | 9 of 9 |
+
+3DMark 2000 chooses "D3D Hardware T&L" by itself once the device exists. Timed on the same
+build, the host to itself (Intel UHD 630, 2026-11-27), its default benchmark at 1024x768 in 16
+bits, once each way:
+
+| 3DMark 2000 | vertices on the guest CPU (the default then) | T&L HAL device (an option then) |
+|---|---:|---:|
+| Score, 3D marks | 26890 | 24336 |
+| Game 1, low / medium / high detail, fps | 451.8 / 325.2 / 178.6 | 444.9 / 316.9 / 170.4 |
+| Game 2, low / medium / high detail, fps | 636.7 / 392.2 / 256.3 | 552.9 / 324.9 / 217.9 |
+| High polygon count, 1 / 4 / 8 lights, thousand triangles a second | 39701 / 35783 / 33061 | 42273 / 42020 / 41349 |
+| Texture rendering speed, 8 / 16 / 32 / 64 MB, fps | 2304.8 / 1764.0 / 1177.3 / 647.9 | 1844.3 / 1155.5 / 628.6 / 0.0 |
+| Bump mapping (emboss), 3 / 2 / 1 pass, fps | 1362.6 / 1717.5 / 2566.7 | 1074.6 / 2112.1 / 2595.5 |
+| Fill rate, single / multi texturing, million texels a second | 3805.4 / 7002.9 | 3794.2 / 6971.1 |
+
+How the two runs were checked: the screen was captured every five seconds through each, the
+pages the driver flipped to were counted once a second, and its skip counts read (they stayed at
+zero). In the first run every capture during the tests differs from the one before and none
+shows an earlier picture again. In the second the same holds up to the 64 MB texture test: its
+loading screen stands unchanged for 25 seconds, then one picture of the test for 15, and the
+driver flipped no page in that time, which is the program's 0.0 fps. The flip rate follows the
+program's own frame rates test by test (Game 2 at low detail: 636.7 and 552.9 fps reported,
+450 to 720 and 440 to 610 pages a second flipped in those seconds).
+
+So on this host the GPU wins where the lights cost most (the high polygon tests, up to 25
+percent with eight lights) and loses everywhere draws are many and small: the game scenes by 2
+to 17 percent, the texture tests by 20 to 47 percent. The guest's processor is a fast one and
+the program's own vertex code is cheap on it, while every draw through the vertex programs costs
+this driver more than a draw of finished vertices does. And the 64 MB texture test ends with
+0.0 fps on the T&L HAL device after standing on its loading screen for 25 seconds: not looked
+into yet. So the device stayed an option at that point.
+
+**Vertex buffers as buffer objects (the same day).** A guest profile of the second game test
+(the guest's instruction pointer sampled through the monitor, 280 samples each way) and a
+command trace showed where the T&L HAL device lost: the program keeps every model in a vertex
+buffer of its own and draws each one every frame, and the driver handed each draw's vertices
+to OpenGL as client arrays again, after copying and rebasing its indices (`index_list`, 5.7
+percent of the samples; the driver's share was 14.6 percent against 8.2 on the other path, and
+the copying and OpenGL shares were half as large again). Those buffers are the driver's own
+allocations, with a stamp that changes when the program locks them for writing, so their
+contents now stay in OpenGL buffer objects, uploaded again only after a write, and the indices
+go to OpenGL as they are (`vb7_object`). A buffer that is locked while it is drawn from is left
+to the old path: the runtime appends to its own buffers under one lock.
+
+Two refinements came from the first game and from a trace, the same day. A buffer is copied
+whole, so only one that keeps still is copied: it must be drawn again with the contents it had
+at its last draw, and one whose copy went stale must keep still twice as long the next time (up
+to 256 draws). Sacrifice rewrites one 48 KB buffer for every few vertices it draws; copied at
+each change, that was 1,296 whole-buffer uploads in 1,936 frames of its menu. Such a buffer now
+stays in memory, where a draw sends only the vertices it uses. And the table of buffer objects,
+found by the buffer's address, tries four slots and replaces the one unused longest: with one
+slot each, 46 of the 192 buffers of a 3DMark 2000 texture test shared theirs with another and
+were uploaded again at every turn. A trace of that test had 619 uploads over 4,588 draws; it has
+192 over 4,233 now (184 buffers once, and two that the program rewrites).
+
+| 3DMark 2000, T&L HAL device | before | with buffer objects | vertices on the guest CPU |
+|---|---:|---:|---:|
+| Score, 3D marks | 24336 | 30500 | 26890 |
+| Game 1, low / medium / high detail, fps | 444.9 / 316.9 / 170.4 | 492.9 / 370.6 / 240.2 | 451.8 / 325.2 / 178.6 |
+| Game 2, low / medium / high detail, fps | 552.9 / 324.9 / 217.9 | 726.2 / 424.6 / 287.2 | 636.7 / 392.2 / 256.3 |
+| High polygon count, 1 / 4 / 8 lights, thousand triangles a second | 42273 / 42020 / 41349 | 198662 / 192227 / 176822 | 39701 / 35783 / 33061 |
+| Texture rendering speed, 8 / 16 / 32 / 64 MB, fps | 1844.3 / 1155.5 / 628.6 / 0.0 | 1929.5 / 1206.6 / 636.8 / 0.0 | 2304.8 / 1764.0 / 1177.3 / 647.9 |
+| Bump mapping (emboss), 3 / 2 / 1 pass, fps | 1074.6 / 2112.1 / 2595.5 | 1640.6 / 2090.5 / 2599.7 | 1362.6 / 1717.5 / 2566.7 |
+
+Timed and checked as the two runs above (the host to itself, captures every five seconds, pages
+flipped and skip counts read once a second: 214,975 pages, no skips, and again no page during
+the 64 MB texture test). The game scenes are now 8 to 34 percent faster on the GPU than on the
+guest's processor and the high polygon tests five times as fast.
+
+**Why the texture tests differ.** Measured the same day, one test at a time (untimed, the host
+shared):
+
+- *More draws for the same picture.* A command trace of the 32 MB test each way: with its own
+  vertex code the program draws only the pieces of the tunnel in view, 43 a frame on average
+  (26 to 58, over 129 traced frames); on the T&L HAL device it draws 124 a frame (88 to 192,
+  over 37 frames), each from a vertex buffer and with a texture of its own. Both ways load the same 192 textures. Nearly three times the draws
+  for the same picture go with a frame rate a little over half (636.8 against 1177.3). The 8
+  and 16 MB tests were not traced.
+- *The 64 MB test and the guest's memory.* Its first frame on the T&L HAL device draws all 384
+  pieces, each with a 256x256 texture and its mipmaps (67 MB in all). On this guest of 256 MB
+  (32 MB of surface memory) 203 of them fit, and the other 181 pass through one surface in
+  turn. Without the trace that one frame takes 29 seconds, and the guest spends them writing to
+  its disk: of 320 samples of its instruction pointer in that time, 261 sit on one `rep outsw`
+  in ring 0, the write loop of the disk driver (guess: Windows paging memory out; which memory
+  was not measured). A texture test lasts about six seconds on either path, by the pages
+  flipped each second in the full runs, so the program ends this one after its single frame
+  and reports 0.0. With the guest at 512 MB (64 MB of surface memory) the same test runs
+  without the pause: 296.6 fps by the program, about 1,580 pages flipped in under six seconds
+  by the driver's count, and the tunnel in a capture.
+
+So the 0.0 is a guest of 256 MB short of memory in a frame that needs every texture at once,
+not a drawing fault. Which of a texture's copies in the guest (Direct3D's managed copy, the
+surface the driver uploads from, what OpenGL keeps) could be saved has not been looked into.
+The first games looked at through the device are in the next section.
+
+**On by default (2026-11-27).** With the buffer objects the device is faster than the guest's
+own vertex processing in 3DMark 2000's game scenes and high polygon tests, and Sacrifice, the
+one demo of the three in the next section that picks it, runs at about 275 frames a second on
+it against 190. So the driver now offers it unless `D3D7TnL` is `"0"`. A program decides for
+itself which device it uses: one that asks for the HAL device, or draws transformed vertices,
+is not touched by this.
+
+Timed on the build that made it the default, the host to itself (Intel UHD 630, 2026-11-27),
+3DMark 2000's default benchmark at 1024x768 in 16 bits, once each way:
+
+| 3DMark 2000 | `D3D7TnL` = `"0"` (vertices on the guest CPU) | default (T&L HAL device) |
+|---|---:|---:|
+| Score, 3D marks | 26639 | 30703 |
+| Game 1, low / medium / high detail, fps | 443.1 / 319.5 / 177.0 | 493.8 / 372.1 / 214.1 |
+| Game 2, low / medium / high detail, fps | 639.6 / 388.5 / 252.3 | 757.7 / 429.2 / 291.7 |
+| High polygon count, 1 / 4 / 8 lights, thousand triangles a second | 38956 / 35499 / 32855 | 197571 / 192161 / 176998 |
+| Texture rendering speed, 8 / 16 / 32 / 64 MB, fps | 2293.6 / 1749.0 / 1164.3 / 646.4 | 1864.2 / 1169.8 / 638.9 / 0.0 |
+| Bump mapping (emboss), 3 / 2 / 1 pass, fps | 1355.4 / 1719.3 / 2578.0 | 1085.7 / 2089.5 / 2593.4 |
+| Fill rate, single / multi texturing, million texels a second (the single one is about 27 percent too high both ways, see the clock check) | 3778.2 / 7010.9 | 3794.3 / 6972.0 |
+| CPU speed, CPU 3D marks | 1431 | 1570 |
+
+How the two runs were checked: the screen was captured about every five seconds through each
+(every capture during the tests differs from all earlier ones: 69 in the first run; 61 in the
+second up to the 64 MB texture test, which stands still there, and 8 more after it), the pages
+the driver flipped to were counted once a second (their number follows the program's frame
+rates test by test: Game 1 at low detail, 443.1 and 493.8 fps reported, 13,291 and 14,798 pages
+in its 31 seconds), and the skip counts were read after each run (0 both times).
+
+The guest's clock was checked against the host's under this benchmark as well, because a guest
+that loses time reports frame rates that are too high. Each line of the driver's page counter,
+which the guest writes once a second by its own clock, was stamped with the host's time through
+one more run on the T&L HAL device. Over the six game tests, which are what the score is made
+of, the two clocks agree within 0.1 percent. Over the whole benchmark the guest counts 274.7
+seconds against the host's 277.6, and all of the difference falls in one test: in the
+single-texturing fill rate test a guest second lasts 1.23 to 1.36 host seconds. That test's
+number is therefore about 27 percent too high, in both columns of the table, and is not one to
+quote. Why the guest loses time there is not known. (The guest runs with QEMU's `-rtc
+driftfix=slew`.)
+
+Two numbers of the second run need a word:
+
+- The three-pass bump test reports 1085.7 where the timed run before the last buffer changes
+  had 1640.6. Its page counts show why: it comes straight after the 64 MB texture test, which
+  makes this guest page, and flips nothing for the first two of its six seconds; in the rest
+  it flips 1666 to 1679 pages a second, the rate of the earlier run.
+- Game 1 at high detail is at 214.1, against 240.2 in that earlier run (and 177.0 without the
+  device). A guess: its buffers are rewritten often and are no longer copied since buffers
+  must keep still; a command trace of that test would settle it. It belongs to the per-draw
+  work of #260.
+
+
+What to know with a small guest: on a guest of 256 MB 3DMark 2000's 64 MB texture test reports
+0.0 fps on the device, for the reason measured above (its first frame needs all 384 textures at
+once and the guest pages for 29 seconds). Give the guest 512 MB, or set `D3D7TnL` = `"0"` for
+that test. (That was measured with 32 MB of surface memory on that guest; it has 64 MB since
+the change described under "3DMark03 on Windows 98", and the test was not run again.) Its other texture tests are slower on the device than with the guest's vertex code
+(more draws for the same picture, above); the benchmark's score is higher all the same.
+
+### Three Direct3D 7 era demos, and table fog by w (2026-11-27)
+
+Three demos were looked at for the T&L HAL device's default, each on the HAL device first and
+then with the T&L HAL device offered (it was an option then) (Windows 98 SE, untimed, captures of the same scene each way):
+
+- **Giants: Citizen Kabuto** (Reaper demo). It draws transformed vertices on either device (no
+  vertex program in its trace), so the switch does not touch it: the same pictures of its menu
+  and first mission, about 145 frames a second both ways, no skips.
+- **Operation Flashpoint** (demo 0.36). A Direct3D 8 program (its device list has Glide and
+  Direct3D only). It starts and draws its menu scene, no skips.
+- **Sacrifice** (demo). It picks the T&L HAL device when there is one. On both devices its level
+  came out wrong: every model, tree and hill a flat light blue, the fog colour.
+
+**What Sacrifice asked for.** Linear table fog from 0.04 to 0.5, on vertices whose z is 0.98 to
+1: all fog, if fog goes by z. A probe drew transformed quads with those states on Microsoft's
+own devices. The RGB device (which offers fog by z only) and the reference rasterizer (which
+offers fog by z and by w) fog every one of them completely too while no perspective projection
+is set, and the reference rasterizer goes by w, 1 / rhw, once the projection matrix is a
+perspective one. So the driver drew what Direct3D says for those states. But it offered neither
+`D3DPRASTERCAPS_ZFOG` nor `D3DPRASTERCAPS_WFOG`, only `D3DPRASTERCAPS_FOGTABLE`, and Sacrifice
+then sets values that suit neither depth. With the two flags offered it sets 100 and 1250,
+distances in w, with a perspective projection (w from 0.1 to 2504).
+
+**What the driver does now.**
+
+- It offers both flags to Direct3D 7.
+- Table fog goes by w while the program's projection is a perspective one. The runtime tells
+  the driver the w of that projection's near and far planes (`D3DDP2OP_WINFO`; both are 1 for any
+  other projection, and fog then goes by z). For transformed vertices w is 1 / rhw
+  (`fog_factor`), on the T&L HAL device the clip-space w (`TNL_DEPTH_W` in `tnl_arb.c`). The
+  factor is worked out per vertex, as for table fog by z.
+- Direct3D 8 and 9 are not offered the flags and fog by z as before: their vertex shader path
+  has no fog by w yet.
+- The Windows 2000/XP driver offers the fog flags it offered before; it was not touched.
+
+Sacrifice's first tutorial level now draws with its sky, grass and trees, the far hills fading
+into the fog, the same on both devices: about 190 frames a second on the HAL device and 275 on
+the T&L HAL device (800x600, untimed). The level is in a thunderstorm and its sky flashes white
+now and then: take several captures before calling a white sky a fault.
+
+`tfog` has three new cases: a transformed quad under table fog by w, the object-space one that
+needs the w flag (it did not run before), and fog by z again once the projection is no
+perspective one. HAL device and T&L HAL device 10 of 10 each (3 cases new since 7 of 7),
+Microsoft's RGB device 9 of 9 (2 new since 7 of 7).
+
+With `RIPPLE_D3D_TRACE=1` the trace now also has each draw's fog states ("draw fog"), one
+transformed vertex of it as bits ("draw vertex": position, rhw, colours, its fog factor) and
+the w range the runtime sends ("w range"). Those lines found this.
+
+### The Direct3D 9 driver interface (2026-11-27, on by default)
+
+Until now a Direct3D 9 runtime drove this HAL through the Direct3D 8 interface (above). That
+gives pixel and vertex shaders 2.0, but some things exist only in the caps and commands of a
+driver with the Direct3D 9 interface: the scissor test, `D3DDECLTYPE_UBYTE4` vertex data,
+stream offsets, the integer and boolean shader constants (and with them vertex shader flow
+control), and the shader model 2 details of the caps. The driver now has that interface.
+`D3D9` = `"0"` under `HKLM\Software\moose-ripple` keeps a DirectX 9 runtime on the Direct3D 8
+interface as before; it needs `D3D8` = `"2"` (the default).
+
+**How the runtime is told.** A DirectX 9 runtime asks, through GetDriverInfo2, for the
+Direct3D 9 caps (`D3DGDI2_TYPE_GETD3DCAPS9`), the interface version
+(`D3DGDI2_TYPE_GETDDIVERSION`, answered with 4 for a runtime of version 9 or later) and the
+number of query types (0). Left unanswered, as before, it falls back to the Direct3D 8
+interface. Answered, it checks the caps and refuses the device (`GetDeviceCaps` fails with
+`D3DERR_NOTAVAILABLE`) unless they are those of a Direct3D 9 driver. Two of its demands were
+found by being refused:
+
+- for vertex shader version 2.0 a static flow control depth of at least 1 in `VS20Caps`;
+- a separate fog value in the vertex format (`D3DPMISCCAPS_FOGINFVF`).
+
+Set as the Windows 2000/XP driver has them and not tried one by one: the scissor test
+(`D3DPRASTERCAPS_SCISSORTEST`), stream offsets (`D3DDEVCAPS2_STREAMOFFSET`),
+`D3DPTEXTURECAPS_NONPOW2CONDITIONAL` next to `D3DPTEXTURECAPS_POW2`, and the version 2.0
+minimums in `PS20Caps`.
+
+**The separate fog value is not only a caps bit.** With it the runtime's own vertex processing
+(a device made with software vertex processing, which programs may ask for on any card) hands
+over transformed vertices whose format code has `D3DFVF_FOG` (0x2000, a driver-only bit): the
+fog factor is then a float after the diffuse and specular colours, and no longer the specular
+colour's alpha. A driver that sets the bit and reads the vertex the old way draws those
+vertices without fog; with a texture coordinate set after the colours it would also read that
+from the wrong place. `d9pixels sw` showed it (`ps_lit_fog` and `vs2_fog` failed with format
+codes 0x2044 and 0x20c4 in the trace).
+
+**Declarations and shader functions.** On this interface the runtime creates vertex
+declarations (`D3DVERTEXELEMENT9`) and vertex shader functions separately and makes one of each
+current. For a draw the pair becomes a Direct3D 8 vertex shader, which the driver already
+draws: declaration tokens that give each element the input register the function's `dcl`
+statement names for its usage, and the code. That is done in `win2k/d3d9_decl.c`, which the
+Windows 2000/XP driver uses for the same purpose. A declaration without a function is the
+fixed-function pipeline: a vertex format code where the declaration is one, else a Direct3D 8
+declaration without code, read from any stream. Pairs are made on first use and kept (256 a
+context); a context keeps 320 vertex shaders in all.
+
+**Static flow control.** `if`, `rep`, `loop`, `call` and `callnz` of vs_2_0 depend only on the
+boolean and integer constants, and an ARB vertex program has no branches. The translator
+(`vs_arb.c`) writes the program out straight for the values the constants have: a false branch
+is left out, a loop's body is written once a round with its counter `aL` folded into the
+constants' indices, a subroutine is written where it is called. It reports which constants a
+program read, and the driver keeps a program for each set of their values (eight variants a
+shader, together with the fog variants).
+
+**The rest.** Stream offsets are added where the streams are read. The scissor rectangle
+narrows OpenGL's scissor test, which already keeps draws inside a small viewport, and clears
+stay inside it too. The render target and the depth buffer are set by separate commands. BLT,
+SURFACEBLT and COLORFILL (StretchRect, UpdateSurface, ColorFill) are copies in memory, by the
+nearest pixel, with the same rule as texture blits: the newest picture of both surfaces is
+brought into memory first, and the target's GPU copies follow from its memory afterwards. That
+is correct for any pair of surfaces but slow for render targets; a copy on the GPU, and with it
+linear filtering, is still to do. Queries, mipmap generation and instancing are not offered;
+their commands are stepped over.
+
+**Two faults this path showed.** Managed DXT volume textures are filled with VOLUMEBLT on this
+interface, and that command returned at once for a compressed format, so they stayed empty. And
+a declaration without code did not read the point size register.
+
+**A surface may be gone before the command that replaces it.** The Direct3D 8 interface names the
+render target and the depth buffer in one command, which the runtime sends at once. On this
+interface they are two commands, and they wait in the command buffer with the rest: a program
+that sets another depth buffer and releases the old one has the surface destroyed before the
+driver hears of the new one. The driver rebuilt its framebuffer at the start of every command
+buffer from the surface records it kept, read the dead depth record, and faulted inside the
+call, which stands Windows 98 still (the screen stops, the processor idles in the kernel; no
+message, because the faulting thread holds the system's lock). It showed only in a full
+`d9pixels` run, after `rt_small_depth` released its depth surface and the next case made new
+surfaces in the freed memory. The context now keeps the depth buffer's memory address from the
+moment it is set and does not read its record again; and each of the two commands looks the
+other surface up by its handle, where a handle that now names a surface that is no depth buffer
+counts as none.
+
+**Result on Windows 98 SE** (Intel host, DirectX 9.0c), with the tests as they stood on
+2026-11-27 after the Windows 2000/XP side added cases: `d9pixels` 98 of 99 with the interface
+on (19 new since 79 of 80; the one failure, `ps2_sixteen_samplers`, reads samplers 9 and 15,
+and this driver binds eight), 97 of 98 with software vertex processing (`d9pixels sw`), and
+90 of 93 with `D3D9` = `"0"` (the Direct3D 8 interface as before: the same case, and the two
+UBYTE4 declarations it cannot offer). `d8pixels` 44 of 44 (13 new since 31 of 31). 3DMark
+2001 SE (Direct3D 8) draws as before with the interface on.
+
+With sixteen samplers and transformed points' own sizes (both 2026-11-27, later the same day):
+`d9pixels` 105 of 105 (6 cases new since 98 of 99, from the Windows 2000/XP side) and 103 of
+103 with software vertex processing; `d8pixels` 44 of 44.
+
+### 3DMark03 on Windows 98 (2026-11-27)
+
+The first wide Direct3D 9 program on this driver. Getting it onto the guest took a detour:
+
+- 3DMark03 3.6.2 (the 2008 build) installs on Windows 98 SE but does not start: Windows refuses
+  its system information library ("SI3.DLL file expects a newer version of Windows").
+- 3DMark03 3.1.3 (the 2003 build) runs on Windows 98, but its installer does not: it stops at
+  its first file with InstallShield's "Component transfer error" (`<FOLDER_APPLICATIONS>\`, "The
+  specified path is invalid"), from a CD, from the hard disk and after a restart.
+- So 3.1.3 was installed in a Windows XP guest, where its installer works, and the installed
+  folder copied onto the Windows 98 disk through a CD image. It starts from any folder and needs
+  no registry entries; the free version runs its whole default benchmark.
+
+Five runs, all untimed, with captures through each and the skip counters read after each (they
+were at zero before each run):
+
+| run | driver | skips | what the captures show |
+|---|---|---:|---|
+| 1 | as before | 12,505 (12,250 draws, 255 shaders) | game tests 1 to 3 right; game test 4 with white water; then the program stops with "Unable to create volume texture" |
+| 2 | declarations kept, L16 | 128 (125 draws, 3 shaders) | all four game tests right, the feature tests run, a score at the end; game test 4 at one frame in five seconds |
+| 3 | and shared declarations | 114 (113 draws, 1 shader) | as run 2; game test 4 fast for its first six seconds, then about a frame a second (see the correction below) |
+| 4 | and `sincos` | 35 (35 draws) | as run 3 |
+| 5 | and the count from the buffer's bytes | 0 | as run 3; the two fill rate tests nearly black |
+
+What the first run's counts led to:
+
+- **Vertex declarations not kept.** The table of Direct3D 9 vertex declarations held 256 and
+  the fourth game test makes more than 500; the driver's log said "a vertex declaration is not
+  kept" 252 times, and every draw with one of those was left out (the water). The tables of
+  declarations and of shader functions now grow when they are full (`d9_grow`).
+- **A shader for every declaration.** With every declaration kept, the same test crawled: a
+  Direct3D 8 style shader was made for each pair of declaration and function, most of the 500
+  declarations say the same few things, and the table of 256 pairs overflowed, so shaders were
+  made again at every draw. Declarations that say the same now share one copy of their elements
+  and the shaders made from it (`d9_create_decl`), and a full table gives up one pair at a
+  time, each in its turn.
+- **L16.** The pixel shader 2.0 feature test keeps its procedural volumes in a 128x128x128 L16
+  volume texture, and the driver did not offer L16 at all. It does now, for textures, cube maps
+  and volumes (OpenGL's 16-bit luminance), and V8U8 and Q8W8V8U8 are offered for volumes too, as
+  the Windows 2000/XP driver has them. `d9pixels` case `l16` (already in the shared test) now
+  runs here and passes.
+
+What the third run's counts led to:
+
+- **`sincos`.** One vertex shader was not translated because it uses `sincos` (reason 2,
+  instruction 0x25), and its draws were left out. An ARB vertex program has no sine or cosine,
+  so the instruction is written out the way Direct3D defines it: the sine and cosine of half
+  the angle as polynomials, then the double-angle formulas (`vs_arb.c`; within 0.00003 of the
+  true values from -pi to pi). `d9pixels` case `vs2_sincos` draws four angles as colours: it
+  passes with Microsoft's software vertex processing, drew nothing on the driver before and
+  passes now. In the fourth run no shader was left untranslated.
+
+What the fourth run's count led to:
+
+- **A vertex short at the end of the runtime's buffer.** The 35 draws left out were all refused
+  with "vertices out of range", and all in the two CPU tests: the count stood at zero through
+  the four game tests and their loading. The message says its numbers since that run, and every
+  draw was one vertex short ("32 from 0 of 31", "440 from 0 of 439"), with the draws ending at
+  the same few addresses. In the CPU tests the runtime runs the vertex shaders itself and packs
+  the transformed vertices of every format into one buffer, each draw behind the last at
+  whatever byte comes next. The driver counts what is left after a draw's first byte in whole
+  vertices from the buffer's start (`stream_from`), so a draw that began at an odd byte and
+  ran into the buffer's last bytes lost its last vertex to the rounding. The stream now keeps
+  its size in bytes and the count comes from that. `d9pixels` case `up_buffer_end` runs into
+  it: 28,800 pairs of untransformed points from user memory in four vertex formats, which the
+  runtime's software vertex processing packs into its buffer. On the driver before the fix the
+  `sw` run fails the case with 4 draws refused ("2 from 0 of 1"), the same on a second run; with
+  the fix it passes with no skips (Windows 98 SE, DirectX 9.0c, the second Intel test host). A
+  first version of the case, with transformed vertices, did not reach the path: those come to
+  the driver as user memory of exactly their size.
+- The note on the third run said its 113 left-out draws were all refused this way and came
+  while tests loaded. Only the counts were read then, once a second, not the messages. A guess
+  from the two runs, not traced: the ones during loading were draws of the untranslated shader,
+  and the rest were these.
+
+**Where it stands after the fifth run (2026-11-27).** The skip count is 0 from start to score,
+in the fifth run and in a timed one after it. That is not the same as right or fast, and three
+things are open:
+
+- **The fill rate tests are nearly black** (gone with the same fix, below). Captures of a real card of the time (GeForce 9600
+  GT, Windows XP) show both as bright streaks of white, light blue and yellow over the whole
+  screen; on this driver they are almost black with faint bands, and the benchmark's bar at
+  the bottom is missing in them. Nothing is skipped while they run. Not looked into yet.
+- **Game test 4 crawls** (found and fixed the same day, below). The pages flipped each second (the driver's own count) show about
+  2,000 pages in its first six seconds and about 80 in the seventy seconds after that, in the
+  timed run and in the third run alike. The third run was first noted here with "about 116
+  frames a second" for this test; that number came from its first seconds and was wrong for
+  the test as a whole.
+- **Game tests 2 and 3 are uneven** (the same cause). In the timed run game test 2 flips 50 pages or more in
+  only 14 of its seconds and stays under 50 for the rest; game test 3 is under 50 for 36 of
+  its 75 seconds, most of them at its start.
+
+A first guess for the slow stretches was shaders made again and again, because more pairs of
+declaration and function are in use than the table of 256 keeps. A count settled it the same
+day, and the guess was wrong (next paragraph).
+
+The timed run (the host to itself, no captures during the game tests) ended at 8409 3DMarks.
+With game test 4 at a frame a second that number says little, and it is written down only as
+the starting point. The guest's clock was checked against the host's for it: in the fifth
+run's captures, taken exactly twenty seconds apart by the host, the benchmark's own time
+display advances 20.01 seconds in game test 1 and 39.83 of 40 in game test 3.
+
+**The slow game tests were the size of the surface memory (2026-11-27).** A development build
+now counts what costs time without showing as a skip: programs compiled, shader pairs given
+up, pictures read back, textures and buffers uploaded, one line a second on the debug port
+while any of it happens. A run with it showed no pair given up and 24 read-backs in the whole
+benchmark, but 46,508 texture uploads and 77,932 buffer uploads carrying 4.1 GB. In game test
+4's slow stretch every ten seconds brought 2 to 4 pages, about 100 texture uploads and 350 to
+740 buffer uploads.
+
+A Direct3D 8 or 9 runtime keeps the working copies of its managed textures and vertex buffers
+in the driver's surface memory, and its size is the texture memory the runtime believes in.
+On this driver that is a block of pageable system memory (`sys_heap` in `rippledd.c`), and it
+was 32 MB on a guest of 256 MB. When a scene needs more, the runtime throws copies out and
+loads them again, frame after frame. Two more runs with the counting build, one with a guest
+of 512 MB (64 MB of surface memory) and one with the block doubled on the guest of 256 MB:
+
+| 3DMark03, counting build, untimed | 256 MB guest, 32 MB (before) | 256 MB guest, 64 MB (now) | 512 MB guest, 64 MB |
+|---|---:|---:|---:|
+| Texture uploads, whole benchmark | 46,508 | 2,051 | 1,970 |
+| Buffer uploads, whole benchmark | 77,932 (4,158 MB) | 2,198 (110 MB) | 3,237 (142 MB) |
+| Game test 4, pages in each ten seconds | 1032, 2, 3, 3, 1, 4 | 438, 571, 161, 748, 826, 673 | 372, 640, 1153, 1542, 2181, 1101 |
+| Game test 2, fewest pages in ten seconds | 20 | 780 | 1468 |
+| The benchmark's own result | 10063 | 16881 | 21987 |
+
+The block is now about a quarter of the guest's memory: 128 MB from 384 MB up, 64 MB from 192
+MB, 32 MB from 96 MB, else 16 MB. It is pageable and costs only what the surfaces in it use.
+Timed, the host to itself and no captures during the game tests, on a guest of 256 MB: 8409
+3DMarks before, 16781 after. How it was checked: the pages flipped each second (game test 4:
+56, 642, 175, 380, 858 and 719 in its ten-second steps), the skip counts (0), and an untimed
+pass on the same build with captures every ten seconds, in which every test draws and the
+benchmark's own time display keeps pace with the host (59.81 of 60 seconds in game test 4,
+49.71 of 50 in game test 3).
+
+What is left on a guest of 256 MB: the fourth game test takes about two minutes to load, and
+the third has a slow half minute. A guess, not measured: paging, because every managed texture
+is in the guest's memory twice, once as the program's copy and once as the working copy here.
+A driver that manages textures itself would hold only the first. 512 MB avoids it.
+
+The fill rate tests came right with it too: in that pass with captures both are the bright
+streaks of the card's captures, with the benchmark's bar at the bottom (one capture of each).
+So their nearly black pictures were the same shortage, textures thrown out while they were
+drawn from; that last part is a guess, the pictures are what was seen.
+
+The shared tests on that build, with the Windows 2000/XP side's five new `d9pixels` cases merged
+in: `d9pixels` 120 of 122 with hardware vertex processing (5 cases new since 117 of 117) and
+118 of 120 with software vertex processing, `d8pixels` 51 of 51, the Direct3D 7 tests as
+before, skips 0. The two that fail are among the new cases and show older faults of this
+driver: `mip_levels_managed` (a managed texture with mipmaps is drawn from its top level only)
+and `stage_without_texture` (fixed-function stages that read a texture that is not set).
+
+**Both fixed the same day (2026-11-27).**
+
+- *Mipmaps of managed textures.* A Direct3D 9 runtime makes the video-memory copy of a mipmapped
+  texture it manages as one surface (`DDSCAPS3_LIGHTWEIGHTMIPMAP` in the surface's third caps
+  word) and leaves the levels below the top to the driver. The driver saw a texture of one
+  level, so every managed texture, which is most textures of a Direct3D 9 program, was drawn
+  without its mipmaps. The levels below are now read from the system-memory texture the runtime
+  fills the copy from (`texture_levels`; noted at the texture blit, and kept when the OpenGL
+  copy is given up for room). A trace of `mip_levels_managed` on Windows 98 shows the blit's
+  target with the mark and the texture made with 7 levels; the case passes.
+- *A stage without its texture.* A fixed-function stage that named a texture while none was set
+  was switched off by itself and the stages after it went on. Direct3D 8 and 9 now follow
+  their reference rasterizer: the stage is left out, with the ones after it, when its first
+  colour argument is the texture itself, even if the operation does not read it; any other
+  read of the missing texture gives opaque black. Direct3D 7 keeps its behaviour (its own tests
+  pass with it). `stage_without_texture` had 6 of 8 samples wrong and passes.
+
+The shared tests on the build with both (the same host and guest, the automatic checks on):
+`d9pixels` 122 of 122 with hardware vertex processing and 120 of 120 with software vertex
+processing (no cases new since 120 of 122 and 118 of 120), `d8pixels` 51 of 51, `tpixels` 18
+of 18 cases with 14 of 14 pictures through the HAL device and the T&L HAL device, `tfog` 10 of
+10 on both and 9 of 9 on the RGB device, `tlight` 15 of 15, `tstage` 9 of 9 on both (none new
+in these), skips 0.
+One 3DMark03 pass on that build with a capture every ten seconds (untimed, guest of 256 MB):
+the four game tests, both CPU tests, both fill rate tests, the pixel shader test and Ragtroll
+draw as in the pass before the two fixes, the skip counts are 0 after it, and it ends at 17111
+3DMarks against 16637 in that earlier pass (both with captures running, so neither is a timed
+result; no slowdown shows). The vertex shader test fell
+into the gap between two series of captures: the driver's log has it running in its own device
+and making its shaders, but its picture was not looked at in this pass.
+
+**The long loads on a small guest: the disk, and textures kept twice (2026-11-27, issue 329).**
+After the surface memory change the fourth game test still loaded for more than two minutes
+on the guest of 256 MB, and the second CPU test for two and a half. Three things were measured.
+
+*The disk.* The host's count of what the guest reads and writes on its disk, taken every ten
+seconds through a run, shows a steady 7 MB written in each ten seconds through both waits,
+about 120 MB at game test 4 and about 130 MB at the CPU test. Windows is paging memory out,
+and 0.7 MB a second is all a Windows 98 disk writes without DMA (the host sees 512 bytes a
+write). Windows 98 leaves DMA off. With it on for the disk (`display-driver.md`, Install; the
+host then sees about 20 KB a write), the same run on the same driver, a capture every ten
+seconds in both:
+
+| 3DMark03, guest of 256 MB | DMA off | DMA on |
+|---|---:|---:|
+| Black screen before game test 4 | about 140 s | under 20 s |
+| Black screen before the second CPU test | about 150 s | under 20 s |
+| From the start to the score | about 870 s | about 580 s |
+| The benchmark's result | 17111 | 24925 |
+
+Timed, the host to itself, no captures: **25277 3DMarks** on the head of `windows` with DMA on.
+The last timed result, 16781, was with DMA off and before the mipmap fix; the two columns
+above are the fair pair. Every number of this section from here on is with DMA on.
+
+*Textures twice in memory.* A Direct3D 9 runtime fills the textures it keeps in video memory
+itself, by a blit from a texture in system memory: the working copies of the textures it
+manages, and the default pool's through `UpdateTexture`. On this driver that video memory is
+guest memory, so every such texture was in the guest twice, and the second copy was written
+once and then only uploaded. The program cannot lock these textures; their surfaces say so
+(`DDSCAPS2_NOTUSERLOCKABLE`, read from a trace: the copies of managed textures and the targets
+of `UpdateTexture` both carry it). For those the blit now uploads from the source straight to
+the texture on the GPU, at the moment of the blit as the copy would, and the texture's own
+memory is never touched (`tex_blt_direct`). The first blit must be the whole texture, later
+ones may be parts; a texture filled this way is never given up for room, since it could not be
+made again. A Direct3D 8 runtime writes its copies itself (no blit reaches the driver), so
+Direct3D 8 programs keep both copies.
+
+| 3DMark03, guest of 256 MB, DMA on, a capture every ten seconds | before | textures straight to the GPU |
+|---|---:|---:|
+| Written to disk by the guest during the run | 369 MB | 162 MB |
+| Read from disk during the run | 750 MB | 580 MB |
+| Captures of a black screen before game test 3, game test 4, the second CPU test | 1, 1, 1 | 0, 0, 0 |
+| The benchmark's result | 24925 | 25424 |
+| Timed, the host to itself, no captures | 25277 | **25721** |
+
+In one benchmark about 2,750 blits carry 2.2 GB of texture data this way. How the runs were
+checked: in both passes with captures every test draws, the vertex shader test included, with
+no capture the same as an earlier one inside a test; the benchmark's own time display advances
+49.5 to 49.8 seconds between captures that the host took 50 seconds apart, in each game test;
+the skip counts are 0 after every run; the pages flipped each second were read through the
+timed runs. One capture of the second timed run fell into the pixel shader test by mistake
+(the result is made of the game tests). The timed run was on the build before the last
+correction, which only changes how a part of a DXT texture counts its blocks when its
+rectangle is not on a block border.
+
+*Memory the OpenGL library locks.* The memory behind Mesa's buffers is locked, because the
+host reads and writes it; what is locked cannot be paged out. A development build now writes
+the amount once a second, and the library logs each new peak with what it is made of (`RVD_LOG`).
+In the game tests it reaches 71 MB: 25 to 33 MB of staging buffers for texture uploads, most of
+them waiting in the cache of released buffers, 12 to 35 MB of vertex buffers, a few MB of chunks
+for vertices from user memory. In the second CPU test it reaches 153 MB, 135 MB of it chunks
+for the vertices the runtime hands over each frame, and 130 MB of that named by commands that
+have not been sent yet: a whole frame's uploads wait in one batch. Textures hold 4 KB each.
+Limited since (issue 336, [mesa.md](mesa.md#buffers-that-only-wait-2026-11-27)): the most a whole
+benchmark holds is 70 MB now, the level of the game tests.
+
+Three new `d9pixels` cases go with the change: `update_texture` (117: a texture in system
+memory fills two of the default pool and is painted again without an update; each must keep
+what it was given), `managed_update` (118: a managed texture painted again between draws, a
+part and then all of it) and `managed_update_dxt` (119: the same with DXT1, whose parts travel
+as blocks). All three pass before and after the change and match the reference rasterizer.
+A repaint under `D3DLOCK_NO_DIRTY_UPDATE` was tried in 118 and taken out: a card goes on
+drawing the old picture, the reference rasterizer draws the new one.
+
+The shared tests on the final build (the same host and guest, the automatic checks on):
+`d9pixels` 125 of 125 with hardware vertex processing (3 cases new since 122 of 122) and 123 of
+123 with software vertex processing, `d8pixels` 51 of 51, `tpixels` 18 of 18 cases with 14 of
+14 pictures through the HAL device and the T&L HAL device, `tfog` 10 of 10 on both and 9 of 9
+on the RGB device, `tlight` 15 of 15, `tstage` 9 of 9 on both (none new in these), skips 0.
+
+Tests on Windows 98 SE (DirectX 9.0c) on the build with the last fix, with the automatic checks
+of the shared tests on (skip counts, and each picture against Microsoft's reference rasterizer):
+`d9pixels` 117 of 117 with hardware vertex processing (1 case new since 115 of 116:
+`up_buffer_end`) and 115 of 115 with software vertex processing; `d8pixels` 51 of 51 (none new
+since 50 of 51); skips 0 in all of them. These ran on a second test host
+(Intel Iris Xe); the 3DMark runs of this section are on the host with UHD 630, as before.
+
+The two cases that failed before pass now because the reference no longer judges them. In both
+the reference rasterizer fails the case's own samples on Windows 98, so the `ref` run keeps no
+picture for them and they are judged by their samples and the skip counts alone
+(`ref_not_kept=1` in each test's end line; "Automatic checks in the pixel tests" in
+`docs/win2k/development.md`):
+
+- `lit_far_light` (Direct3D 9, a light numbered 1000): the reference rasterizer draws the quad
+  black on Windows 98 (it draws it lit on Windows XP); the driver draws the lit colour.
+- `zbias` (Direct3D 8): the reference rasterizer leaves the biased quad behind the one in the
+  same plane; the driver puts it in front, as the documentation of `D3DRS_ZBIAS` says.
+
+Why the reference rasterizer differs in the two on Windows 98 is not known. One guess was checked
+and did not hold: with 512 MB instead of 256 it still fails the far-light case.
+
+#### The result checked from the host (2026-11-27)
+
+A second test host showed a third of the first host's result on the same build, so the result
+was checked from outside the guest on both. (The low result was a run with
+`RIPPLE_D3D_SCANOUT=0` left on from taking pictures; the last table has that mode.)
+
+Both hosts ran the same four driver files (compared byte for byte with one CD image, the head
+of the day), 3DMark03 3.1.3 at its defaults (1024x768, no anti-aliasing, optimal texture
+filtering), a copy of the same guest disk with DMA on, KVM, one processor, 256 MB,
+`virtio-vga-gl`, `-rtc base=localtime,driftfix=slew`. The second host's processor needs the
+guest patched with patcher9x ([display-driver.md](display-driver.md#test-vm-notes)). Skip
+counts 0 after every run. Each scene from the benchmark's Details window, the host to itself:
+
+| Scene | GeForce 9600 GT, Windows XP guest | Core i9-9900K, Intel UHD 630 | Core i7-1160G7, Intel Iris Xe |
+|---|---:|---:|---:|
+| Game test 1, Wings of Fury, fps | 974.0 | 289.0 (30%) | 279.6 (29%) |
+| Game test 2, Battle of Proxycon, fps | 290.6 | 197.9 (68%) | 238.9 (82%) |
+| Game test 3, Troll's Lair, fps | 194.9 | 176.2 (90%) | 163.0 (84%) |
+| Game test 4, Mother Nature, fps | 163.1 | 205.9 (126%) | 181.1 (111%) |
+| CPU test 1 (640x480), fps | 462.7 | 189.2 (41%) | 142.2 (31%) |
+| CPU test 2 (640x480), fps | 101.4 | 31.7 (31%) | 27.1 (27%) |
+| CPU score | | 1743 | 1398 |
+| Fill rate, single / multi texturing, MTexels/s | | 7743.7 / 16274.1 (too high, see below) | 11650.6 / 22828.2 |
+| Vertex shader, fps | | 63.0 | 53.3 |
+| Pixel shader 2.0, fps | | 678.3 (too high, see below) | 797.9 |
+| Ragtroll, fps | | 117.9 | 95.2 |
+| 3DMarks | 33348 | 25698 | 25569 |
+
+Furthest behind the card are CPU test 2, game test 1 and CPU test 1: the scenes with the most
+work for the guest's processor in each frame (many small draws; in the CPU tests the runtime
+runs the vertex shaders itself and hands over every vertex each frame).
+
+Measured on the host through each run: the guest's debug lines stamped with the host's clock
+(the page counter writes one a second by the guest's clock), the GPU time and, on the first
+host, the GPU requests the kernel counts for the QEMU process, the CPU time of each QEMU
+thread, and the GPU's clock. A second pass on each host adds a screenshot every second, from
+which the benchmark's own time and frame counter were read at two points of each scene.
+
+| Scene | Guest clock / host clock, first and second host | Benchmark's frame counter / driver's page flips | vCPU thread, share of one core | First host: GPU busy | Second host: GPU clock of 1100 MHz |
+|---|---|---|---|---:|---:|
+| Game test 1 | 0.999, 1.000 | 1.003, 1.003 | 103%, 104% | 37% | 235 |
+| Game test 2 | 0.993, 0.999 | 1.000, 1.000 | 95%, 94% | 76% | 492 |
+| Game test 3 | 0.995, 0.999 | 1.001, 1.002 | 96%, 96% | 74% | 315 |
+| Game test 4 | 0.997, 1.000 | 1.001, 0.998 | 92%, 96% | 75% | 245 |
+| CPU test 1 | 1.000, 0.999 | 1.002, 1.001 | 105%, 95% | 16% | 80 |
+| CPU test 2 | 0.998, 0.997 | 1.001, 0.997 | 94%, 97% | 13% | 43 |
+
+- **The limit is the guest's one processor.** Its thread is at 92 to 105 percent of a core in
+  every scene on both hosts; QEMU's main thread, which executes the drawing commands, takes 19
+  to 27 percent of another; neither GPU is full. The work to save is on the guest's side of each
+  draw: the Direct3D runtime, this driver and Mesa in the guest.
+- **The frames counted are frames drawn.** The benchmark's frame counter and the driver's page
+  flips agree within 0.3 percent over the same host seconds. The display gets the newest
+  finished frame about 57 times a second (the mini-VDD's 60 Hz timer), one flip in four to
+  seven in the game tests, like a monitor with vsync off. The frames in between are rendered:
+  for every counted frame the kernel sees 3.0 to 6.2 GPU requests completed and 0.8 to 4.8 ms
+  of GPU time, and in frame-copy mode, where every frame's pixels are fetched and so must
+  exist, it is 3.3 to 4.9 requests and 1.2 to 6.0 ms, the difference being the read-back. The
+  scenes the GPU limits are also faster on the second host's faster GPU (fill rate 1.5 and 1.4
+  times, pixel shader 1.18, game test 2 1.21) while the processor-bound ones are slower there.
+  The host has no counter of frames; the count is the benchmark's and the driver's.
+- **Pictures.** 640 screenshots a second apart on each host: every one taken inside a test
+  differs from all others (540 and 512 distinct); the repeats are the desktop before the
+  start, black and loading screens, and the score window.
+- **A fault on the first host:** its guest clock runs slow in the three tests the GPU limits
+  (fill rate single 0.82, multi 0.80, pixel shader 2.0 0.79 of the host's time), so those
+  three numbers are too high there; by those ratios about 6330 and 13020 MTexels/s and
+  536 fps. The second host's clock is right in them. They are not part of the 3DMark score.
+  The same kind of fault as in 3DMark 2000's fill rate test (issue 322).
+- Game test 4 above the card's figure: the checks cover it like the others. A guess, not
+  checked: the card's run was limited by its guest's processor in that scene; the same
+  measurements on a card run would settle it.
+
+With `RIPPLE_D3D_SCANOUT=0` (every frame read back and copied into the guest's frame buffer,
+the mode that lets QEMU's own screenshot see the picture), the same hosts and build:
+
+| Frame-copy mode | Core i9-9900K, Intel UHD 630 | Core i7-1160G7, Intel Iris Xe |
+|---|---:|---:|
+| Game tests 1 to 4, fps | 94.2, 80.4, 72.4, 75.8 | 68.7, 59.8, 53.2, 57.3 |
+| CPU tests 1 and 2, fps | 110.1, 27.4 | 67.9, 21.4 |
+| 3DMarks | 10001 | 7435 |
+
+A result from that mode is not the driver's result: start a timed run from a prompt where the
+variable is not set.
+
 ### Vertex processing on the GPU (2026-11-26, `D3D8` = `"2"`)
 
 With the registry value at `"2"` the Direct3D 8 and 9 devices report hardware transform and
@@ -880,6 +1693,9 @@ each shader (one stream: registers, types and skips) becomes generic attribute a
 floats, D3DCOLOR as normalised bytes swapped from BGRA in the program, UBYTE4 and shorts as
 integers. c0..c255 live in `program.env`, with the shader's `def` constants loaded over them;
 `program.env` is shared with the fixed-function programs, so the HAL tracks whose state it holds.
+When the context supports `glProgramEnvParameters4fvEXT` and the full Direct3D constant file,
+the HAL sends consecutive dirty vertex constants together. Smaller contexts use the single-register
+setter. The shader's `def` values are reapplied after the runtime's values.
 a0 is kept as whole numbers in a temporary and loaded with ARL before each relative read (vs_2_0's
 a0 has four components). ARB lacks |x|, `_sat`, `lrp`, `nrm`, `sgn` and `mova`'s rounding to the
 nearest, so those are spelt out; `sincos` and flow control are refused. oPos becomes OpenGL's clip
@@ -958,6 +1774,12 @@ OpenGL buffer object, uploaded again only after a write; an indexed draw reads i
 the index buffer's object as they are. In the Dragothic run that is 12.7 MB uploaded in all, where
 the old path copied about 1.9 GB. `D3D8Buffers` = `"0"` (same key) turns it off.
 
+For draws with indices in guest memory, the HAL finds the referenced range once and passes it
+to Mesa with `glDrawRangeElements` when available. A contiguous 16-bit list starting at zero
+can be used in place. The HAL packs older flagged triangles and rebases nonzero indices.
+For a sparse 16-bit list of transformed vertices with fog off, it converts only the positions
+referenced by the list. Each position keeps its original slot alongside the other vertex attributes.
+
 Traps: the callback table pointer in the HAL description is 16:16 like the other tables (a flat
 address made DirectDraw allocate execute buffers in video memory itself, and reading before such
 a buffer for a header faulted). Dynamic buffers stay on the old path: the runtime appends
@@ -970,6 +1792,30 @@ A kept list of the lights that are on (instead of scanning the 128 light slots e
 measured on top of this and dropped: 30341 3DMarks, every test within 2% (eight lights 328.6
 against 334.0 MTriangles/s).
 
+**What limits Car Chase and Lobby now** (0.6.0, rig, untimed, 2026-11-26 17:40 EST). Both are
+still limited by the guest's processor, not the host. During 20 s of each high-detail test,
+QEMU's thread for the guest CPU was busy all the time (Car Chase 97% guest code, Lobby 96%), while
+its main thread, where virglrenderer and the host's OpenGL run, was busy 23% and 19%. About 220
+samples of the guest's instruction pointer each show no single hot spot:
+
+| Where the guest's time goes | Car Chase high | Lobby high |
+|---|---|---|
+| 3DMark's own code (its EXE and engine) | ~22% | ~25% |
+| Mesa in the guest (`ripplegl.dll`) | ~14% | ~10% |
+| KERNEL32 and MSVCRT | ~17% | ~10% |
+| Windows' ring 0 (VMM and VxDs) | ~8% | ~9% |
+| the HAL (`rippledd.dll`) | ~5% | ~10% |
+
+The HAL's share is almost all in `index_list`, which copies a draw's indices and rebases them to
+their smallest one. Draws whose vertices are in a buffer object skip it. It is still used for:
+- the runtime's dynamic buffers;
+- DrawPrimitiveUP data;
+- pre-transformed vertices.
+
+Keeping dynamic buffers on the GPU too (renaming on `DDLOCK_DISCARDCONTENTS` instead of
+uploading again) would remove most of it. The d9pixels cases that broke when dynamic buffers were
+first given buffer objects (`ps_lit_fog`, `vs2_*`) are the test for that.
+
 Advanced Pixel Shader's white boat and jetty: a trace with each draw's state (new trace lines)
 showed nine draws a frame with no texture on the stage their shader samples, and about one
 refused CanCreateSurface a frame. The refused format was FOURCC 63: for mipmapped Q8W8V8U8
@@ -978,6 +1824,84 @@ surfaces have no bit count, so CreateSurface sizes them itself, and Lock and tex
 the texel size from the format. Since then the boat and jetty are shaded dark grey in the dusk
 scene and the water shows its ripples; whether their flat look is right needs a reference
 picture.
+
+### What the current pixel tests found (2026-11-26, evening)
+
+`d8pixels` and `d9pixels` had grown many cases on the Windows 2000/XP side since the copies used
+for 0.6.0 were built. Rebuilt for Windows 98 (below) and run on the Intel host's VM 230 with
+0.6.0 plus the flip-chain change, Direct3D 9 passed 57 cases and failed 10, and Direct3D 8
+failed one of 27. What was wrong, in the order it was fixed:
+
+| Case | What the program saw | Cause | Now |
+|---|---|---|---|
+| `luminance` | L8 and A8L8 not offered | no such formats | L8, A8L8 and A8 as OpenGL's luminance and alpha formats, which sample the way Direct3D does |
+| `ps_unbound_stage` (Direct3D 8) | white from a stage without a texture | the fixed-function stand-in (white) was bound under pixel shaders too | opaque black under a pixel shader |
+| `colorwrite` | all channels written | `D3DRS_COLORWRITEENABLE` ignored | `glColorMask` for draws; a clear and the upload of a CPU-written page write every channel |
+| `points`, `lines_points`, `program_point` | no points at all | OpenGL's mode for points is 0, and the draw path took 0 for an unknown primitive type | point lists drawn; `D3DRS_POINTSIZE` between its minimum and maximum, point sprites, a shader's `oPts`, sizes scaled by distance; `MaxPointSize` 64 |
+| `texture2048`, `rt2048` | white, and a refused render target | DirectDraw refuses a video memory surface wider than the display mode unless the driver has `DDCAPS2_WIDESURFACES`; a managed texture then gets no video memory copy and is drawn as if no texture were set | the capability is set (textures live in the linear system heap, which has no width). The same hit a 1024 wide texture at 800x600 |
+| `stages8` | white | the caps said eight simultaneous fixed-function textures with a Direct3D 9 runtime; four are drawn | eight blend stages (pixel shader 2.0 needs their sampler states) and four simultaneous textures, as cards of the time reported |
+| `cube_rt` | the last face's colour on +X, the others black | a cube map's faces and a texture's lower mipmap levels have surface handles of their own; only the top handle was known, so `SETRENDERTARGET` for another face found nothing | the copies of the records are entered under those handles; such a target is read back and its texture uploaded again when used |
+| `vs2_streams`, `ff_streams` | one vertex stream offered | only stream 0 was read | streams 1 to 15 with hardware vertex processing: a vertex shader's inputs, and the fixed-function attributes of a declaration that comes without shader code, each from the vertex buffer of its stream at the same vertex; `MaxStreams` 16 |
+| `index32` | 16-bit indices only | index buffers of 32-bit indices were refused | drawn; turned into 16-bit indices where a draw's range fits them |
+| `ff_streams`, only in a full run | nothing drawn | the runtime gives a freed vertex buffer's handle to the next one, and the heap gives it the freed block: same handle, same address, and after one fill the same count of writes, so the old buffer's contents stayed on the GPU | a buffer announced again under a known handle is uploaded again |
+| `clip_ff`, `clip_lit`, `clip_ps`, `clip_ps_lit`, `clip_vs` | user clip planes not offered | `SETCLIPPLANE` was skipped | six planes with hardware vertex processing: in world space for the fixed-function pipeline, in clip space under a vertex shader (see "User clip planes" below) |
+| `interval_immediate` | no immediate presentation interval | the runtime takes it from the driver-only bit `D3DCAPS2_PRESENT_INTERVAL_IMMEDIATE` (0x00400000) in `Caps2`, not from the caps' `PresentationIntervals`, where the driver had put it | the bit is set. A program that asks for that interval was refused its device before |
+| `vertex_point` | every point of a draw the size of `D3DRS_POINTSIZE` | the size in the vertex (`D3DFVF_PSIZE`) was skipped | read per point from untransformed vertices, also with `D3DRS_POINTSCALEENABLE` |
+| `rhw_vertex_point` (added 2026-11-27) | the same for transformed vertices | no vertex program runs for transformed vertices, and their sizes (`D3DFVF_XYZRHW` with `D3DFVF_PSIZE`) were not read | each run of points of one size is drawn with that point size |
+| the seven point cases, against the reference rasterizer (2026-11-27) | points of even sizes one pixel down and right of the reference's | Direct3D gives a point's square the pixels whose middles its left and top edges pass through, OpenGL the right and bottom ones | points are placed a quarter of a pixel up and left of other shapes (`POINT_SHIFT`), which keeps the edges of every whole size clear of the pixel middles |
+
+With those: Direct3D 9 79 pass and 1 fail, Direct3D 8 31 of 31. The totals grew because cases
+that were skipped as not offered run now, and because the tests gained cases on the way:
+`static_indexed`, `scaled_point`, `ff_streams` and `vertex_point` in `d9pixels`, `ff_streams`
+and three clip plane cases in `d8pixels`, and three from the Windows 2000/XP side
+(`vs2_def_first`, `eviction_in_scene`, `rt_small_depth`), which pass here as they came.
+
+Still failing then: the `vs1_inputs` declaration. It reads blend indices as
+`D3DDECLTYPE_UBYTE4`, which a Direct3D 9 runtime allows only where the caps' `DeclTypes` name
+it, and that field exists only in the caps of a driver with the Direct3D 9 interface. The same
+held for the scissor test and vertex shader flow control: all three came with that interface
+the next day ("The Direct3D 9 driver interface" above). Linear StretchRect is still not
+offered. Also not offered: L16 textures, and bump environment mapping as a
+fixed-function stage operation (`D3DTOP_BUMPENVMAP`; a pixel shader's `texbem` works): the
+fixed-function stages are drawn with OpenGL's combine modes, which have no such operation, so
+it needs a fragment program for the stages. Not read from a declaration without code: blend
+weights and indices and the tweening inputs.
+
+**User clip planes.** OpenGL defines no user clipping for an ARB vertex program's output, and
+both the fixed-function pipeline and vertex shaders are such programs here. Mesa clips a
+program's position all the same, against each plane taken to clip space: the plane given to
+`glClipPlane` times the inverse of the modelview matrix of that moment (always the identity
+here) times the inverse of the projection matrix (the `glOrtho` set for the target's size).
+The driver therefore works each plane out in the clip space its programs write, which is
+OpenGL's (y up, z from -w, the half pixel), and multiplies it by that projection matrix before
+`glClipPlane`, so that Mesa's inverse gives it back. For the fixed-function pipeline the plane
+is in world space and goes through the inverse of view times projection; under a vertex
+shader it is in Direct3D's clip space already. This is done for each draw that clips (a 4x4
+inverse and one product a plane), and `glClipPlane` is called only when the result differs
+from what is loaded. Vertices the program transformed itself are not clipped by the planes.
+This leans on Mesa's behaviour, which the driver's own OpenGL library is; `d8pixels` has a
+case with a view and a projection that are not the identity, which a plane taken for the wrong
+space fails.
+
+The last row is a fault no single case shows: `ff_streams` passes when run alone (`d9pixels ps=80`) and
+failed after the cases before it had made and freed their buffers. A case that fails only in
+the full run points at state kept from an earlier case.
+
+**The pixel tests alone are not enough.** One of these commits put braces around the indexed
+branch of each draw path and kept deciding "indexed" by the index pointer. For indices in a GL
+buffer object that pointer is a byte offset, 0 for a draw from the buffer's start; such draws
+had only been made because the unbraced `glDrawElements` ran after every draw. Both pixel tests
+still passed, while 3DMark 2001 SE lost most of its static geometry (Car Chase black but for
+its HUD) and reported a score half as high again: 45745. The captures of that run showed it at
+once. "Indexed" goes by the index count now, `d9pixels` has a case for such a draw
+(`static_indexed`), and a benchmark number without a look at its frames counts for nothing.
+
+**Building and running the tests for Windows 98.** `d8pixels.c` and `d9pixels.c` (in
+`win2k/tools`) build with Visual C++ 6 and the DirectX 8 and 9 headers, `d3d9.dll` loaded at run
+time: `cl /nologo /W3 /O2 /MT d9pixels.c /link /SUBSYSTEM:CONSOLE user32.lib gdi32.lib`. Give
+every run its own output file. DirectDraw's helper process keeps the first redirected output
+file of a boot open (see "The output file held after a test run" below); a later run into the
+same name fails without a word, and reading the file shows the old run's results.
 
 ### 3DMark 2001 SE (2026-11-26, rig VM 230)
 
@@ -993,6 +1917,81 @@ Once, the multi-texturing fill-rate test made 3DMark quit without a message, on 
 benchmark run in the same process after the game tests; two later fill-rate runs, one of them the
 second in its process, finished. Not explained.
 
+
+## Depth bias and blend operations (2026-11-27)
+
+Two render states the driver passed over, which the skip counters list as "not applied":
+
+- **Depth bias.** Direct3D 7 and 8 have `D3DRS_ZBIAS`, 0 to 16: of two polygons in one plane
+  the one with the higher value is in front (decals, shadows on the ground). Direct3D 9 has
+  `D3DRS_DEPTHBIAS`, a float added to the depth in units of the depth range, and
+  `D3DRS_SLOPESCALEDEPTHBIAS`. All three become OpenGL's polygon offset, whose unit is the
+  smallest step of the depth buffer (24 bits on the GPU whatever the program's z-buffer is).
+  Direct3D leaves the size of a ZBIAS step to the driver: 64 units here, 1/262144 of the depth
+  range. The capabilities say so: `D3DPRASTERCAPS_ZBIAS` for Direct3D 7 and 8,
+  `D3DPRASTERCAPS_DEPTHBIAS` and `D3DPRASTERCAPS_SLOPESCALEDEPTHBIAS` on the Direct3D 9
+  interface.
+- **Blend operations.** `D3DRS_BLENDOP` (Direct3D 8 and 9): source and destination added,
+  subtracted either way, or their minimum or maximum, as OpenGL's blend equation;
+  `D3DPMISCCAPS_BLENDOP` in the capabilities.
+
+Cases `zbias` and `blend_op` in `d8pixels`, `depth_bias` and `blend_op` in `d9pixels`; they
+run where the capabilities offer the states.
+
+## Skip counters (a development check, 2026-11-27)
+
+A test that samples a few pixels passes when the driver quietly leaves something out next to
+the samples, and a benchmark gives a score whatever was drawn. So `rippledd.dll` counts what it
+skips or cannot do, and a run is to fail when a count rose. The counts are by kind, since
+Windows started, one set for all processes (the DLL's data is shared):
+
+| # | Kind | Counted when |
+| - | ---- | ------------ |
+| 0 | draw | a draw is not drawn: a Direct3D 8 or 9 draw the vertex path refuses (the debug port names the reason of a context's first one), vertices outside their buffer, no memory for the indices |
+| 1 | command | a command of a command buffer is not understood, or runs past the buffer |
+| 2 | shader | a vertex or pixel shader is not translated, a vertex declaration cannot be read, or a table of them is full |
+| 3 | program | OpenGL refuses a program the driver wrote |
+| 4 | target | a render target, a depth buffer or the OpenGL context cannot be drawn into |
+| 5 | texture | a texture's format has no upload |
+| 6 | copy | a copy or fill between surfaces or buffers is not done |
+| 7 | state | a fixed-function stage operation without an OpenGL combine mode (drawn as `MODULATE`), a stage argument without a source (specular, the temporary register), more lights on than the driver keeps, a render state the driver does not apply set to a value that asks for something (texture wrapping, vertex blending, two-sided stencil, sRGB writes, separate alpha blending, line patterns, antialiased lines and edges) |
+
+`RippleSkips(DWORD *out, DWORD count)`, exported by name, copies up to `count` of them and
+returns how many it filled in. A program reads them with `LoadLibrary("rippledd.dll")` and
+`GetProcAddress`, before and after what it wants checked.
+
+`RippleFrames(void)`, exported the same way, returns how many pages `Flip` has shown since Windows
+started. A benchmark's own frame rate can be held against it: read it once a second during a run
+and the pages shown in a test's seconds must be the frames the program says it drew.
+
+A program that loads the DLL for these exports is the first to run the DLL's process start-up
+code: DirectDraw calls the HAL from every process without loading it there. That code used to
+forget everything recorded under the process, including a Direct3D context it had already made,
+and every later lock of the render target then returned the memory's old contents. It now keeps
+the session a process already has.
+
+**Pictures against Microsoft's reference rasterizer.** The shared pixel tests (`d8pixels`,
+`d9pixels`) draw every case on the reference device first (`d9pixels ref`, pictures kept in
+`refpix9`) and compare the driver's whole picture with it in the run after. On Windows 98 the
+reference rasterizers come from the DirectX 9.0 SDK Update of October 2004, the last that names
+Windows 98: `d3dref.dll`, `d3dref8.dll` and `d3dref9.dll` from its `Developer Runtime\Win9x`
+folder, copied into `C:\WINDOWS\SYSTEM` of the test guest (Microsoft's files: test guests
+only, never in this repository or a package). First result on Windows 98 SE with DirectX 9.0c
+(2026-11-27): Direct3D 8, 44 of 44 pictures match; Direct3D 9, 97 of 104, the seven others
+being the point cases in the table above. With the points placed as there: 104 of 104, and
+Direct3D 7 (`tpixels`, against Microsoft's RGB rasterizer) 14 of 14 through the HAL device and
+14 of 14 through the T&L HAL device.
+
+Counting and the export are built in unless `DEVCHECKS=0` is set for `win9x/build.sh`.
+`win9x/package.sh` sets it: a release carries neither.
+
+That the counts do rise was checked with a render state from the list set on purpose
+(`D3DRS_WRAP0`) before a draw: the state count went up by one, the test named the case it
+happened in, and a second program read the same count.
+
+Not counted: what the driver passes over without a message of its own, such as a render state
+outside that list or a texture handle whose surface is gone. A count of zero says none of the
+cases in the table happened, not that everything was drawn.
 
 ## Changing a driver in the test VM
 
@@ -1055,3 +2054,44 @@ The original freeze remains unexplained.
   a ring 0 thread handle, which sits 0x50 bytes after the owner's thread information block
   (each thread's line shows it). `GetThreadSelectorEntry`, which finds that block, itself
   waits for the 16-bit lock, so dbgrun asks once per thread, early.
+
+### Texture stage state goes to OpenGL only when it changes (2026-12-02)
+
+Before a draw whose stage state or textures had changed, the HAL wrote the state of all eight
+fixed-function units to OpenGL again: seven sampler parameters for every texture it bound,
+the combiner of every stage in use (some fifteen `glTexEnv` calls each) and a disable for every
+stage that was off already, about a hundred calls a time, nearly all of them repeating what
+OpenGL had. Stack samples of 3DMark03's Wings of Fury (600 on the reference host and 600 on
+a second host) showed those calls and what Mesa does behind them in the frame. Now
+
+- a texture's OpenGL object remembers the sampler state it was last given (`sampler_same`),
+- each unit remembers its combiner (operations, arguments, texture factor) and whether its 2D
+  target is on, and a stage that has not changed costs no OpenGL call at all.
+
+The fog unit is set by its own function and counts as unknown afterwards. Reference host,
+Windows 98, USB controller off, one run each: Wings of Fury 493.8 to 518.4 fps, CPU test 1
+270.1 to 275.3, vertex shader test 147.1 to 153.4, 3DMarks 29,774 to 30,008; the other game
+tests (limited by that host's GPU) and CPU test 2 unchanged.
+
+## Windows 95: Direct3D 8 and vertex processing on the GPU (2026-12-02, #258)
+
+On Windows 95 OSR2.5 with DirectX 8.0a (the last DirectX for it) and vertex processing on the
+GPU offered, the Direct3D 8 pixel test froze the whole system at its first draw of
+untransformed vertices: no fault message, the processor busy inside the kernel. For a few hours
+the HAL withheld vertex processing on the GPU on Windows 95 (b9c1cea); that is undone.
+
+The cause: Windows 95 does not switch SSE on, so an SSE instruction there is an invalid-opcode
+fault, and Mesa compiles the first fixed-function vertex program while the runtime holds the
+Win16 lock, where the fault cannot be shown. QEMU's gdb stub with a hardware breakpoint on the
+guest's invalid-opcode handler (ring 3, not V86) caught `movd %eax,%xmm0` in the toolchain's
+`__strtof`. Mesa itself is built without SSE2, but llvm-mingw's precompiled runtime is not:
+`win9x/mesa/build.sh` now also builds gdtoa's number parsing, mingw-w64's maths (pow, exp, log,
+sin, cos, ldexp, frexp, round, fma and their float forms, the matherr hook) and its wide-string
+printf, scanf, wcstod and wcstof without SSE, ahead of the static libraries. What still uses XMM
+registers in ripplegl.dll: Mesa routines that check the processor first, and libc++/libunwind
+internals (not met by the tests).
+
+Windows 95 OSR2.5, DirectX 8.0a, KVM on an Intel host (patcher9x applied), `D3D8` = `"2"`
+(now also the default): `d8pixa` 51 of 52 with `vertex_processing=hardware` (the one failure,
+`ps_cmp`, is a 1.2 pixel shader, which the DirectX 8.0 runtime refuses before the driver sees
+it). Direct3D 9 does not exist for Windows 95.

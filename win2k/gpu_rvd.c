@@ -524,7 +524,20 @@ VP_STATUS rb_gpu_rvd_io(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
     case RB2K_RVD_OP_DESKTOP: status = gpu->ready ? rb_gl_desktop(gpu) : NO_ERROR; break;
     case RB2K_RVD_OP_HELD: status = held(gpu, packet); break;
     case RB2K_RVD_OP_PRIMARY_DIRTY:
-        status = gpu->memoryWidth ? rb_memory_primary_upload(gpu, r->a, &r->u.rect) : NO_ERROR;
+        status = NO_ERROR;
+        if (!gpu->memoryWidth) break;
+        /* GDI's drawing on the desktop's page is sent a little later, with what follows it. */
+        if (!r->a) rb_memory_primary_defer(gpu, &r->u.rect);
+        else status = rb_memory_primary_upload(gpu, r->a, &r->u.rect);
+        break;
+    case RB2K_RVD_OP_PRIMARY_READ:
+        /* Before a lock or fill of a flip chain's page: on the VGA primary, show what is held. */
+        /* With the desktop in memory the page then comes back from its resource. */
+        status = rb_gpu_present_page(gpu, r->a);
+        if (!status && gpu->memoryWidth) {
+            if (r->b && (gpu->memoryStale & 1)) rb_gl_record_reader(gpu, r->b, &r->u.rect);
+            status = rb_memory_primary_read(gpu, r->a);
+        }
         break;
     case RB2K_RVD_OP_GDI_ACCESS:
     case RB2K_RVD_OP_GDI_FLUSH: {

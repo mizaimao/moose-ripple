@@ -1,0 +1,267 @@
+diff -ru a/src/gallium/drivers/virgl/virgl_context.c b/src/gallium/drivers/virgl/virgl_context.c
+--- a/src/gallium/drivers/virgl/virgl_context.c	2026-12-02 21:03:47.836199139 -0500
++++ b/src/gallium/drivers/virgl/virgl_context.c	2026-12-02 21:03:47.848199485 -0500
+@@ -472,14 +472,16 @@
+     * (Direct3D's rule, glProvokingVertex(GL_FIRST_VERTEX_CONVENTION)) then goes to the host as
+     * last-vertex shading, and virgl_draw_vbo reorders each primitive's vertices so that the
+     * first comes last. */
++   struct pipe_rasterizer_state host = *rs_state;
+    if (rs_state->flatshade && rs_state->flatshade_first &&
+        (virgl_screen(ctx->screen)->caps.caps.v2.capability_bits & VIRGL_CAP_HOST_IS_GLES)) {
+-      struct pipe_rasterizer_state host = *rs_state;
+       host.flatshade_first = false;
+       vrs->pv_last = true;
+-      virgl_encode_rasterizer_state(vctx, vrs->handle, &host);
+-   } else
+-      virgl_encode_rasterizer_state(vctx, vrs->handle, rs_state);
++   }
++   /* clip planes done in the shaders (virgl_host_lacks_clip_distance): none on the host */
++   if (virgl_host_lacks_clip_distance(virgl_screen(ctx->screen)))
++      host.clip_plane_enable = 0;
++   virgl_encode_rasterizer_state(vctx, vrs->handle, &host);
+    return (void *)vrs;
+ }
+ 
+@@ -707,6 +709,76 @@
+    return false;
+ }
+ 
++/* moose-ripple: on a host without clip distances (virgl_host_lacks_clip_distance) the clip
++ * distances travel as two ordinary varyings. */
++#include "compiler/nir/nir_builder.h"
++#define VIRGL_CLIPDIST_SLOT VARYING_SLOT_VAR20
++
++/* The vertex (or last geometry) stage: its clip distance outputs become the two varyings, each
++ * at a driver location of its own (the lowering gives them the shader's num_outputs, which can
++ * already be taken, and two outputs at one location merge into one). */
++static void virgl_clipdist_to_generic(nir_shader *s)
++{
++   unsigned next = 0;
++   bool changed = false;
++
++   if (s->info.stage == MESA_SHADER_FRAGMENT || s->info.stage == MESA_SHADER_COMPUTE ||
++       s->info.stage == MESA_SHADER_TESS_CTRL)
++      return;
++   nir_foreach_shader_out_variable(var, s) {
++      if (var->data.location != VARYING_SLOT_CLIP_DIST0 &&
++          var->data.location != VARYING_SLOT_CLIP_DIST1)
++         next = MAX2(next, var->data.driver_location + glsl_count_attribute_slots(var->type, false));
++   }
++   nir_foreach_shader_out_variable(var, s) {
++      if ((var->data.location == VARYING_SLOT_CLIP_DIST0 ||
++           var->data.location == VARYING_SLOT_CLIP_DIST1) && !var->data.compact) {
++         var->data.location = VIRGL_CLIPDIST_SLOT + (var->data.location - VARYING_SLOT_CLIP_DIST0);
++         var->data.driver_location = next++;
++         changed = true;
++      }
++   }
++   if (changed) {
++      s->num_outputs = MAX2(s->num_outputs, next);
++      nir_shader_gather_info(s, nir_shader_get_entrypoint(s));
++      s->info.clip_distance_array_size = 0;
++   }
++}
++
++/* A fragment shader that discards what lies outside the enabled planes: their distances come
++ * in as the two varyings. */
++static void virgl_clip_discard(nir_shader *s, unsigned planes)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(s);
++   nir_builder b = nir_builder_at(nir_before_impl(impl));
++   nir_def *outside = nir_imm_false(&b);
++   unsigned next = 0, i, c;
++
++   nir_foreach_shader_in_variable(var, s)
++      next = MAX2(next, var->data.driver_location + glsl_count_attribute_slots(var->type, false));
++   for (i = 0; i < 2; i++) {
++      unsigned mask = (planes >> (4 * i)) & 0xf;
++      nir_variable *in;
++      nir_def *d;
++
++      if (!mask)
++         continue;
++      in = nir_variable_create(s, nir_var_shader_in, glsl_vec4_type(), i ? "clipdist1" : "clipdist0");
++      in->data.location = VIRGL_CLIPDIST_SLOT + i;
++      in->data.driver_location = next++;
++      in->data.interpolation = INTERP_MODE_SMOOTH;
++      d = nir_load_var(&b, in);
++      for (c = 0; c < 4; c++)
++         if (mask & (1u << c))
++            outside = nir_ior(&b, outside, nir_flt(&b, nir_channel(&b, d, c), nir_imm_float(&b, 0.0f)));
++   }
++   nir_terminate_if(&b, outside);
++   s->num_inputs = MAX2(s->num_inputs, next);
++   s->info.fs.uses_discard = true;
++   nir_metadata_preserve(impl, nir_metadata_none);
++   nir_shader_gather_info(s, impl);
++}
++
+ static void *virgl_shader_encoder(struct pipe_context *ctx,
+                                   const struct pipe_shader_state *shader,
+                                   unsigned type)
+@@ -742,6 +814,9 @@
+        * the driver owns the NIR it is given, and nir_to_tgsi_options frees it. */
+       nir_shader *s = shader->ir.nir;
+ 
++      if (virgl_host_lacks_clip_distance(rs))
++         virgl_clipdist_to_generic(s);
++
+       /* The host can't handle certain IO slots as separable, because we can't assign
+        * more than 32 IO locations explicitly, and with varyings and patches we already
+        * exhaust the possible ways of handling this for the varyings with generic names,
+@@ -809,20 +884,82 @@
+    return virgl_shader_encoder(ctx, shader, PIPE_SHADER_GEOMETRY);
+ }
+ 
++/* A fragment shader on a host without clip distances: the shader as made, and variants that
++ * discard the fragments outside the enabled clip planes, one for each set of planes. */
++struct virgl_fs {
++   uint32_t handle;
++   nir_shader *nir;     /* a copy to make the variants from; NULL for a TGSI shader */
++   unsigned num_variants;
++   struct {
++      unsigned planes;
++      uint32_t handle;
++   } variants[8];
++};
++
+ static void *virgl_create_fs_state(struct pipe_context *ctx,
+                                    const struct pipe_shader_state *shader)
+ {
+-   return virgl_shader_encoder(ctx, shader, PIPE_SHADER_FRAGMENT);
++   struct virgl_fs *fs;
++
++   if (!virgl_host_lacks_clip_distance(virgl_screen(ctx->screen)))
++      return virgl_shader_encoder(ctx, shader, PIPE_SHADER_FRAGMENT);
++   fs = CALLOC_STRUCT(virgl_fs);
++   if (!fs)
++      return NULL;
++   if (shader->type == PIPE_SHADER_IR_NIR)
++      fs->nir = nir_shader_clone(NULL, shader->ir.nir);
++   fs->handle = (uint32_t)(unsigned long)virgl_shader_encoder(ctx, shader, PIPE_SHADER_FRAGMENT);
++   if (!fs->handle) {
++      ralloc_free(fs->nir);
++      FREE(fs);
++      return NULL;
++   }
++   return fs;
++}
++
++/* The shader to bind for these enabled clip planes. */
++static uint32_t virgl_fs_variant(struct virgl_context *vctx, struct virgl_fs *fs, unsigned planes)
++{
++   struct pipe_shader_state state = { .type = PIPE_SHADER_IR_NIR };
++   uint32_t handle;
++   unsigned i;
++
++   if (!planes || !fs->nir)
++      return fs->handle;
++   for (i = 0; i < fs->num_variants; i++)
++      if (fs->variants[i].planes == planes)
++         return fs->variants[i].handle;
++   state.ir.nir = nir_shader_clone(NULL, fs->nir);
++   virgl_clip_discard(state.ir.nir, planes);
++   handle = (uint32_t)(unsigned long)virgl_shader_encoder(&vctx->base, &state, PIPE_SHADER_FRAGMENT);
++   if (!handle)
++      return fs->handle;
++   if (fs->num_variants == ARRAY_SIZE(fs->variants))    /* full: the newest goes */
++      virgl_encode_delete_object(vctx, fs->variants[--fs->num_variants].handle, VIRGL_OBJECT_SHADER);
++   fs->variants[fs->num_variants].planes = planes;
++   fs->variants[fs->num_variants++].handle = handle;
++   return handle;
+ }
+ 
+ static void
+ virgl_delete_fs_state(struct pipe_context *ctx,
+                      void *fs)
+ {
+-   uint32_t handle = (unsigned long)fs;
+    struct virgl_context *vctx = virgl_context(ctx);
+ 
+-   virgl_encode_delete_object(vctx, handle, VIRGL_OBJECT_SHADER);
++   if (virgl_host_lacks_clip_distance(virgl_screen(ctx->screen))) {
++      struct virgl_fs *f = fs;
++      unsigned i;
++      if (vctx->fs == f)
++         vctx->fs = NULL;
++      for (i = 0; i < f->num_variants; i++)
++         virgl_encode_delete_object(vctx, f->variants[i].handle, VIRGL_OBJECT_SHADER);
++      virgl_encode_delete_object(vctx, f->handle, VIRGL_OBJECT_SHADER);
++      ralloc_free(f->nir);
++      FREE(f);
++      return;
++   }
++   virgl_encode_delete_object(vctx, (uint32_t)(unsigned long)fs, VIRGL_OBJECT_SHADER);
+ }
+ 
+ static void
+@@ -908,6 +1045,12 @@
+    uint32_t handle = (unsigned long)vss;
+    struct virgl_context *vctx = virgl_context(ctx);
+ 
++   if (virgl_host_lacks_clip_distance(virgl_screen(ctx->screen))) {
++      vctx->fs = vss;
++      vctx->fs_planes = 0;
++      handle = vss ? vctx->fs->handle : 0;
++   }
++
+    virgl_encode_bind_shader(vctx, handle, PIPE_SHADER_FRAGMENT);
+ }
+ 
+@@ -1029,6 +1172,12 @@
+        !u_trim_pipe_prim(dinfo->mode, (unsigned*)&draws[0].count))
+       return;
+ 
++   if (vctx->fs && (vctx->rs_state.rs.clip_plane_enable & 0xff) != vctx->fs_planes) {
++      /* the fragment shader variant for the enabled clip planes (virgl_fs_variant) */
++      vctx->fs_planes = vctx->rs_state.rs.clip_plane_enable & 0xff;
++      virgl_encode_bind_shader(vctx, virgl_fs_variant(vctx, vctx->fs, vctx->fs_planes),
++                               PIPE_SHADER_FRAGMENT);
++   }
+    if (vctx->rs_state.pv_last && !vctx->pv_converting &&
+        dinfo->mode != MESA_PRIM_POINTS && dinfo->mode < MESA_PRIM_LINES_ADJACENCY) {
+       /* see virgl_create_rasterizer_state: the first vertex goes last */
+diff -ru a/src/gallium/drivers/virgl/virgl_context.h b/src/gallium/drivers/virgl/virgl_context.h
+--- a/src/gallium/drivers/virgl/virgl_context.h	2026-12-02 21:03:47.840199255 -0500
++++ b/src/gallium/drivers/virgl/virgl_context.h	2026-12-02 21:03:47.848199485 -0500
+@@ -99,6 +99,8 @@
+ 
+    struct primconvert_context *primconvert;
+    bool pv_converting;
++   struct virgl_fs *fs;    /* bound, on a host without clip distances */
++   unsigned fs_planes;     /* the clip planes its bound variant discards for */
+    uint32_t hw_sub_ctx_id;
+ 
+    /* The total size of staging resources used in queued copy transfers. */
+diff -ru a/src/gallium/drivers/virgl/virgl_screen.c b/src/gallium/drivers/virgl/virgl_screen.c
+--- a/src/gallium/drivers/virgl/virgl_screen.c	2026-12-02 21:03:47.836199139 -0500
++++ b/src/gallium/drivers/virgl/virgl_screen.c	2026-12-02 21:03:47.848199485 -0500
+@@ -103,6 +103,9 @@
+              !(vscreen->caps.caps.v2.capability_bits & VIRGL_CAP_HOST_IS_GLES);
+    case PIPE_CAP_TEXTURE_SWIZZLE:
+       return 1;
++   case PIPE_CAP_CLIP_PLANES:
++      /* none: the state tracker computes the distances in the vertex shader */
++      return virgl_host_lacks_clip_distance(vscreen) ? 0 : 1;
+    case PIPE_CAP_POINT_SIZE_FIXED:
+       /* OpenGL ES has no glPointSize: a point is as big as the vertex shader's gl_PointSize,
+        * and without one ANGLE on Metal (UTM on Apple silicon) draws no points at all. On a GLES
+diff -ru a/src/gallium/drivers/virgl/virgl_screen.h b/src/gallium/drivers/virgl/virgl_screen.h
+--- a/src/gallium/drivers/virgl/virgl_screen.h	2026-12-02 21:03:47.832199024 -0500
++++ b/src/gallium/drivers/virgl/virgl_screen.h	2026-12-02 21:03:47.848199485 -0500
+@@ -117,4 +117,15 @@
+  */
+ #define VIRGL_MAP_BUFFER_ALIGNMENT 64
+ 
++/* moose-ripple: an OpenGL ES host without GL_EXT_clip_cull_distance has no clip distances
++ * (ANGLE on Metal, as UTM uses on Apple silicon, offers only its own and Apple's extensions,
++ * which virglrenderer does not use). There the vertex shaders write the user clip plane
++ * distances as an ordinary varying and the fragment shaders discard (virgl_context.c). */
++static inline bool
++virgl_host_lacks_clip_distance(const struct virgl_screen *vs)
++{
++   return (vs->caps.caps.v2.capability_bits & VIRGL_CAP_HOST_IS_GLES) &&
++          !vs->caps.caps.v1.bset.has_cull;
++}
++
+ #endif

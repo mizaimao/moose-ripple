@@ -165,6 +165,80 @@ Some problems of 10.6 in QEMU show up without moose-ripple too: a panic when the
 sleep (KI-6), live snapshots that panic it (KI-5) and the pointer drifting with QEMU's USB tablet
 (KI-1). They are in [docs/known-issues.md](docs/known-issues.md), with workarounds.
 
+## Windows 2000 and XP guests
+
+This branch also holds a display driver for x86 Windows 2000 and Windows XP guests on the same
+kind of virtual GPU (QEMU's `virtio-vga-gl`): the desktop, DirectDraw, Direct3D 7, 8 and 9 and
+OpenGL, drawn by the host GPU. Its releases are tagged `win2k-vX.Y.Z`.
+
+Where you write QEMU's arguments yourself, give the device `ioeventfd=on`
+(`-device virtio-vga-gl,ioeventfd=on`), for every guest: a notification from the guest then
+returns at once instead of waiting for QEMU, which leaves it off by default. Measured with KVM
+in 3DMark03: 5 to 7% in the CPU tests on Windows XP, about 2% on Windows 98; not measured on
+Vista, 7 and Snow Leopard, nor under emulation without KVM.
+
+- **Works:** Direct3D 7 with hardware transform and lighting; Direct3D 8 and 9 with pixel
+  shaders up to 2.0 and vertex shaders on the host GPU. 3DMark 2001 SE, 3DMark03 and 3DMark05
+  run to the end on XP, and every 3DMark03 test draws the right picture (checked against
+  Microsoft's reference rasterizer and against a GeForce 9600 GT).
+- **Measured** (XP SP3, 1024x768, Intel UHD 630 host, 2026-11-27): 3DMark03 11009 and 3DMark
+  2001 SE 7220, where a GeForce 9600 GT passed through to the same kind of guest scores 33348
+  and 53913.
+- **Not yet:** that speed gap, shader model 3.0, wireframe drawing, and desktops that need more
+  than 8 MB of video memory (1920x1080 at 32 bits).
+
+Everything in detail, and how to install it: [docs/win2k/install.md](docs/win2k/install.md).
+
+## Windows 95, 98 and Me guests
+
+This branch also holds a display driver for x86 Windows 95 OSR2.5, Windows 98 Second Edition
+and Windows Me guests on the same kind of virtual GPU: the desktop, DirectDraw, Direct3D 7, 8
+and 9 and OpenGL, drawn by the host GPU. Its releases are tagged `win9x-vX.Y.Z`. Windows 98 SE
+is the guest it is developed and measured on.
+
+- **Works:** OpenGL (Mesa in the guest); Direct3D 7 with transform and lighting on the GPU;
+  Direct3D 8 and 9 with pixel shaders up to 2.0 and vertex shaders on the host GPU. 3DMark
+  2000, 3DMark 2001 SE and 3DMark03 run to the end on Windows 98 SE with every test drawing,
+  and the driver's own pixel tests match Microsoft's reference rasterizer.
+- **Set up:** switch DMA on for the guest's hard disk, one tick box in Device Manager
+  ([install guide](docs/win9x/display-driver.md#install)). Windows 9x leaves it off, and
+  Direct3D 9 programs on a small guest then take minutes to load. If the guest uses no USB
+  device, switch its USB controller off too: Windows 98's USB driver makes the guest's clock
+  lose time while the host draws, so programs run slow and benchmarks read high
+  ([why and how](docs/win9x/display-driver.md#the-guests-clock-under-load-2026-12-01)).
+- **Measured** (3DMark03 3.1.3 at its defaults, 1024x768; Windows 98 SE guest with one
+  processor and 256 MB), frames a second for each scene on two hosts, next to a GeForce 9600
+  GT passed through to a Windows XP guest:
+
+  | 3DMark03 scene | GeForce 9600 GT | Core i9-9900K, Intel UHD 630 (2026-12-01) | Core i7-1160G7, Intel Iris Xe (2026-11-27) |
+  |---|---:|---:|---:|
+  | Game test 1 | 974.0 | 439.2 | 279.6 |
+  | Game test 2 | 290.6 | 220.2 | 238.9 |
+  | Game test 3 | 194.9 | 188.0 | 163.0 |
+  | Game test 4 | 163.1 | 219.0 | 181.1 |
+  | CPU test 1 (640x480) | 462.7 | 240.7 | 142.2 |
+  | CPU test 2 (640x480) | 101.4 | 34.4 | 27.1 |
+  | 3DMarks | 33348 | 28680 | 25569 |
+
+  How these were checked, from the host: the guest's clock against the host's over each scene
+  (within 1 percent; on 1 December with the guest's USB controller off) and the driver's page
+  flips counted by the host. The 27 November runs were also checked by the GPU time the kernel
+  counts for each frame and a screenshot a second with no repeats inside a test
+  ([the whole check](docs/win9x/directdraw.md#the-result-checked-from-the-host-2026-11-27)).
+  On these runs the display got the newest frame about 57 times a second; the frames in
+  between are rendered and not shown, as with vsync off.
+- **Not yet:** speed where the guest's one processor is the limit, which is every scene above
+  (game test 1 and the CPU tests reach 34 to 52 percent of the card); shader model 3.0; a
+  Windows desktop over 8 MB of video memory (1600x1200 at 32 bits is the largest); Direct3D 8
+  and 9 on Windows 95 and Windows Me, which are not tested. Few games have been
+  run: seven demos of the time through OpenGL and Direct3D 7 (Quake III Arena, Unreal
+  Tournament, Half-Life: Uplink, Serious Sam, Expendable, Re-Volt, Tomb Raider: The Last
+  Revelation). Direct3D 8 and 9 have been run with the benchmarks above and the pixel tests
+  only, with no game yet. Most games of the time are untested.
+
+Everything in detail: [docs/win9x/display-driver.md](docs/win9x/display-driver.md) (install)
+and [docs/win9x/directdraw.md](docs/win9x/directdraw.md) (what was tested and measured).
+
 ## Getting started
 
 Mac OS X must come from your own copy; the rest is one download.

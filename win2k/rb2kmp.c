@@ -74,10 +74,20 @@ typedef struct {
  * blitted into the back buffer, so they are offered only when the key has
  * RippleDirectDrawGpuSurfaces = 1 (for tests). With native Direct3D 7, the
  * Direct3D 8 driver interface is offered too unless RippleD3D8 = 0. */
+static void show_page(PVOID context, ULONG page);
+static void present_deferred(PVOID context);
+
 static VP_STATUS registry_flag(PVOID ext, PVOID context, PWSTR name, PVOID data, ULONG bytes)
 {
     (void)ext; (void)name;
     if (bytes == sizeof(ULONG)) *(BOOLEAN *)context = *(PULONG)data != 0;
+    return NO_ERROR;
+}
+
+static VP_STATUS registry_number(PVOID ext, PVOID context, PWSTR name, PVOID data, ULONG bytes)
+{
+    (void)ext; (void)name;
+    if (bytes == sizeof(ULONG)) *(PULONG)context = *(PULONG)data;
     return NO_ERROR;
 }
 
@@ -89,7 +99,7 @@ static VP_STATUS find_adapter(PVOID ext, PVOID context, PWSTR args,
     VIDEO_ACCESS_RANGE ranges[16];
     VIDEO_ACCESS_RANGE *registers = NULL;
     PHYSICAL_ADDRESS regs, bar2Address;
-    ULONG slot = 0, i, bar0, bar2, bar2Type;
+    ULONG slot = 0, i, bar0, bar2, bar2Type, megabytes;
     VP_STATUS status;
     USHORT id;
     (void)context; (void)args;
@@ -145,18 +155,58 @@ static VP_STATUS find_adapter(PVOID ext, PVOID context, PWSTR args,
     /* Vertex shaders on the host GPU and the Direct3D 9 interface: on unless set to 0. */
     a->gpu.vertexShaders = TRUE;
     a->gpu.d3d9Ddi = TRUE;
+    a->gpu.hostBuffers = TRUE;   /* and vertex and index buffers kept on the host */
+    /* A frame's draws go to an idle host ahead of the frame's end from this many command words
+     * on (rb_gpu_frame_reserve); RippleD3D7EarlyWords = 0 keeps them for the end. */
+    a->gpu.d7EarlyWords = RB2K_D7_EARLY_WORDS;
     VideoPortGetRegistryParameters(a, L"RippleDirectDrawGpuSurfaces", FALSE, registry_flag, &a->gpu.plainSurfaces);
     VideoPortGetRegistryParameters(a, L"RippleGpuDesktop", FALSE, registry_flag, &a->gpu.glEnabled);
     VideoPortGetRegistryParameters(a, L"RippleHardwareCursor", FALSE, registry_flag, &a->gpu.cursorEnabled);
     VideoPortGetRegistryParameters(a, L"RippleNativeD3D7", FALSE, registry_flag, &a->gpu.nativeD3D7);
     VideoPortGetRegistryParameters(a, L"RippleD3D7WaitCurrent", FALSE, registry_flag, &a->gpu.d7WaitCurrent);
+    VideoPortGetRegistryParameters(a, L"RippleD3D7EarlyWords", FALSE, registry_number, &a->gpu.d7EarlyWords);
+    VideoPortGetRegistryParameters(a, L"RippleStallWait", FALSE, registry_flag, &a->gpu.stallWait);
+    VideoPortGetRegistryParameters(a, L"RippleDrawsByCopy", FALSE, registry_flag, &a->gpu.drawsByCopy);
+    VideoPortGetRegistryParameters(a, L"RippleTlPacked", FALSE, registry_flag, &a->gpu.tlPacked);
+    VideoPortGetRegistryParameters(a, L"RippleDepthMoveWait", FALSE, registry_flag, &a->gpu.depthMoveWait);
+    VideoPortGetRegistryParameters(a, L"RippleD3D7EarlyIdleOnly", FALSE, registry_flag, &a->gpu.earlyIdleOnly);
+    {
+        BOOLEAN direct = TRUE;
+        VideoPortGetRegistryParameters(a, L"RippleD3D7DirectUploads", FALSE, registry_flag, &direct);
+        a->gpu.noDirectUploads = !direct;
+        direct = TRUE;
+        VideoPortGetRegistryParameters(a, L"RippleD3D8KeepArenas", FALSE, registry_flag, &direct);
+        a->gpu.noKeptBuffers = !direct;
+    }
     VideoPortGetRegistryParameters(a, L"RippleD3D8", FALSE, registry_flag, &a->gpu.d3d8);
     VideoPortGetRegistryParameters(a, L"RippleHostDxt", FALSE, registry_flag, &a->gpu.hostDxt);
     VideoPortGetRegistryParameters(a, L"RippleVertexShaders", FALSE, registry_flag, &a->gpu.vertexShaders);
     VideoPortGetRegistryParameters(a, L"RippleD3D9", FALSE, registry_flag, &a->gpu.d3d9Ddi);
+    VideoPortGetRegistryParameters(a, L"RippleHostBuffers", FALSE, registry_flag, &a->gpu.hostBuffers);
+    /* On unless the registry says 0: every 32-bit desktop in guest memory (gpu_primary.c). */
+    a->gpu.primaryInMemory = TRUE;
     VideoPortGetRegistryParameters(a, L"RipplePrimaryInMemory", FALSE, registry_flag, &a->gpu.primaryInMemory);
-    /* The GPU desktop composes into the VGA desktop; the two do not mix. */
-    if (a->gpu.primaryInMemory) a->gpu.glEnabled = FALSE;
+    megabytes = RB2K_D7_TEXTURE_MB;
+    VideoPortGetRegistryParameters(a, L"RippleTextureMB", FALSE, registry_number, &megabytes);
+    if (megabytes < RB2K_D7_TEXTURE_MB_LEAST) megabytes = RB2K_D7_TEXTURE_MB_LEAST;
+    if (megabytes > RB2K_D7_TEXTURE_MB_MOST) megabytes = RB2K_D7_TEXTURE_MB_MOST;
+    a->gpu.textureBudget = megabytes << 20;
+    a->gpu.lock = rb_lock_create();
+    /* A fullscreen flip chain puts a frame on the screen once per interval; a timer shows the last. */
+    megabytes = 0xffffffffUL;     /* not set */
+    VideoPortGetRegistryParameters(a, L"RipplePresentIntervalMs", FALSE, registry_number, &megabytes);
+    a->gpu.presentIntervalUs = megabytes == 0xffffffffUL ? RB2K_PRESENT_INTERVAL_US :
+                               (megabytes > 100 ? 100 : megabytes) * 1000;
+    VideoPortGetRegistryParameters(a, L"RippleFrameMarks", FALSE, registry_flag, &a->gpu.frameMarks);
+    a->gpu.adapter = a;
+    a->gpu.selectPage = show_page;
+    if (a->gpu.lock && a->gpu.presentIntervalUs) a->gpu.presentDefer = rb_defer_create(present_deferred, a);
+    /* The GPU desktop composes into the VGA desktop; the two do not mix. It is asked for
+     * by name (RippleGpuDesktop), so it is the one that stays. */
+    if (a->gpu.glEnabled) a->gpu.primaryInMemory = FALSE;
+    /* GDI's drawing on a desktop in memory is sent by a worker a few milliseconds later. */
+    if (a->gpu.primaryInMemory && a->gpu.lock)
+        a->gpu.memoryDefer = rb_defer_create(rb_memory_primary_deferred, &a->gpu);
     a->gpu.ddGpuSurfaces = a->gpu.plainSurfaces || a->gpu.nativeD3D7;
     /* Map the scanout pages during adapter discovery, cached like every other
      * view of the framebuffer (rb_map_cached). BAR0 is a PCI framebuffer; its
@@ -283,7 +333,10 @@ static VP_STATUS scanout_info(ADAPTER *a, RB2K_DD_FLIP_INFO *info)
         info->pitch = info->width * sizeof(ULONG);
         info->pageBytes = info->pitch * info->height;
         info->pageCount = 2 * info->pageBytes <= a->gpu.memoryBytes ? 2 : 1;
-        info->visiblePage = a->gpu.memoryVisible;
+        /* A paced chain shows frames in whichever page is off the screen: Windows is told the
+         * page it last flipped to (as below for the VGA primary). */
+        info->visiblePage = a->gpu.memoryChain && a->gpu.presentIntervalUs && a->gpu.presentDefer ?
+                            a->gpu.logicalPage : a->gpu.memoryVisible;
         info->yOffset = info->visiblePage * info->height;
         info->flips = a->flips;
         return NO_ERROR;
@@ -302,6 +355,10 @@ static VP_STATUS scanout_info(ADAPTER *a, RB2K_DD_FLIP_INFO *info)
         view_span(info->pageBytes) <= a->gpu.primary.bytes &&
         VideoPortReadRegisterUshort(a->vbe + VbeHeight) >= 2 * info->height ? 2 : 1;
     info->yOffset = VideoPortReadRegisterUshort(a->vbe + VbeOffsetY);
+    /* A paced chain shows frames in whichever page is off the screen: Windows is told the page
+     * it last flipped to. */
+    if (a->gpu.chainLive && a->gpu.presentIntervalUs && a->gpu.presentDefer)
+        info->yOffset = a->gpu.logicalPage * info->height;
     info->visiblePage = info->yOffset == 0 ? 0 :
         (info->pageCount == 2 && info->yOffset == info->height ? 1 : (ULONG)-1);
     info->flips = a->flips;
@@ -311,20 +368,78 @@ static VP_STATUS scanout_info(ADAPTER *a, RB2K_DD_FLIP_INFO *info)
 static VP_STATUS select_page(ADAPTER *a, ULONG page, const RB2K_DD_FLIP_INFO *info)
 {
     USHORT offset;
+    LONGLONG start;
     if (page >= info->pageCount) return ERROR_INVALID_PARAMETER;
     if (a->gpu.memoryWidth) {
         VP_STATUS status;
-        if (page == info->visiblePage) return NO_ERROR;
+        /* As below: a paced chain puts frames on the screen itself. */
+        if (a->gpu.memoryChain && a->gpu.presentIntervalUs && a->gpu.presentDefer && !a->gpu.cpuPage[page]) {
+            a->gpu.logicalPage = page;
+            ++a->flips;
+            return NO_ERROR;
+        }
+        a->gpu.presentHeld = FALSE;
+        a->gpu.logicalPage = page;
+        if (page == a->gpu.memoryVisible) { a->gpu.visiblePage = page; return NO_ERROR; }
         status = rb_memory_primary_flip(&a->gpu, page);
-        if (!status) ++a->flips;
+        if (!status) { a->gpu.visiblePage = page; ++a->flips; }
         return status;
     }
+    /* A paced chain (gpu_surface.c) puts frames on the screen itself; the flip of a page the
+     * program only presented to changes what Windows is told and nothing else. */
+    if (a->gpu.chainLive && a->gpu.presentIntervalUs && a->gpu.presentDefer && !a->gpu.cpuPage[page]) {
+        a->gpu.logicalPage = page;
+        ++a->flips;
+        return NO_ERROR;
+    }
+    /* The processor wrote this page: it is what shows, not a frame held from before. */
+    a->gpu.presentHeld = FALSE;
+    a->gpu.logicalPage = page;
     offset = (USHORT)(page * info->height);
-    if (offset == info->yOffset) return NO_ERROR;
+    if (offset == VideoPortReadRegisterUshort(a->vbe + VbeOffsetY)) {
+        a->gpu.visiblePage = page;
+        return NO_ERROR;
+    }
+    start = rb_counter_ticks(NULL);
     VideoPortWriteRegisterUshort(a->vbe + VbeOffsetY, offset);
     if (VideoPortReadRegisterUshort(a->vbe + VbeOffsetY) != offset) return ERROR_WRITE_FAULT;
+    a->gpu.visiblePage = page;
+    a->gpu.queueWait.flipTicks += rb_counter_ticks(NULL) - start;
+    ++a->gpu.queueWait.flips;
     ++a->flips;
     return NO_ERROR;
+}
+
+/* A shown frame's page (present in gpu_surface.c): the VGA display start, as in select_page. */
+static void show_page(PVOID context, ULONG page)
+{
+    ADAPTER *a = context;
+    USHORT offset;
+    if (!a->modeSet || a->gpu.memoryWidth || page > 1) return;
+    offset = (USHORT)(page * modes[a->mode].height);
+    VideoPortWriteRegisterUshort(a->vbe + VbeOffsetY, offset);
+    if (VideoPortReadRegisterUshort(a->vbe + VbeOffsetY) == offset) a->gpu.visiblePage = page;
+    ++a->gpu.queueWait.flips;
+}
+
+/* The timer of a held present, in a system thread: show it if nothing newer was shown since.
+ * The transport's lock orders it with requests. */
+static void present_deferred(PVOID context)
+{
+    ADAPTER *a = context;
+    RB2K_GPU *gpu = &a->gpu;
+    rb_lock(gpu->lock);
+    gpu->presentArmed = FALSE;
+    if (gpu->presentHeld) {
+        LONGLONG hz = 0, now = rb_counter_ticks(&hz);
+        LONGLONG late = hz > 0 ? gpu->presentDue + hz * gpu->presentIntervalUs / 1000000 : 0;
+        if (hz <= 0 || now >= late - hz / 1000) rb_gpu_present_catch_up(gpu);
+        else {
+            gpu->presentArmed = TRUE;
+            rb_defer_arm(gpu->presentDefer, (ULONG)((late - now) * 1000 / hz) + 1);
+        }
+    }
+    rb_unlock(gpu->lock);
 }
 
 static VP_STATUS revoke_view(ADAPTER *a)
@@ -369,6 +484,12 @@ static VP_STATUS acquire_pages(ADAPTER *a)
     if (!a->chainProcess) return ERROR_ACCESS_DENIED;
     a->chainOwner = owner;
     clear_back_page(a, &info);
+    if (a->gpu.memoryWidth) rb_memory_primary_chain(&a->gpu, TRUE);
+    a->gpu.presentHeld = a->gpu.newestValid = FALSE;
+    a->gpu.presentDue = 0;
+    a->gpu.visiblePage = a->gpu.logicalPage = 0;
+    a->gpu.cpuPage[0] = a->gpu.cpuPage[1] = TRUE;    /* until a frame is presented to it */
+    a->gpu.chainLive = !a->gpu.memoryWidth;
     return NO_ERROR;
 }
 
@@ -377,10 +498,15 @@ static VP_STATUS release_pages(ADAPTER *a, BOOLEAN keepView)
     RB2K_DD_FLIP_INFO info;
     VP_STATUS status = keepView ? NO_ERROR : revoke_view(a);
     if (status) return status;
+    /* The chain ends: nothing held is shown any more, the desktop's page comes back. */
+    a->gpu.presentHeld = a->gpu.newestValid = FALSE;
+    a->gpu.chainLive = FALSE;
+    a->gpu.cpuPage[0] = a->gpu.cpuPage[1] = TRUE;   /* the flip back to page 0 below is a real one */
     if (!scanout_info(a, &info)) {
         status = select_page(a, 0, &info);
         if (!status) clear_back_page(a, &info);
     }
+    if (!status && a->gpu.memoryWidth) rb_memory_primary_chain(&a->gpu, FALSE);
     if (!status && a->chainProcess) {
         rb_view_close(a->chainProcess);
         a->chainProcess = NULL;
@@ -573,6 +699,8 @@ static BOOLEAN start_io(PVOID ext, PVIDEO_REQUEST_PACKET r)
     ADAPTER *a = ext;
     ULONG i;
     VP_STATUS status = ERROR_INSUFFICIENT_BUFFER;
+    /* The transport is shared with the deferred upload of a desktop in memory. */
+    rb_lock(a->gpu.lock);
     r->StatusBlock->Information = 0;
     switch (r->IoControlCode) {
     case IOCTL_RB2K_DD_FLIP_INFO:
@@ -617,11 +745,16 @@ static BOOLEAN start_io(PVOID ext, PVIDEO_REQUEST_PACKET r)
     case IOCTL_RB2K_D3D7_CLEAR:
     case IOCTL_RB2K_D3D7_DRAW:
     case IOCTL_RB2K_D3D7_DRAWS:
+    case IOCTL_RB2K_D3D7_DRAWS_AT:
     case IOCTL_RB2K_D3D7_TEXTURE:
     case IOCTL_RB2K_D3D7_ZCLEAR:
     case IOCTL_RB2K_D3D7_TEXTURE_FREE:
     case IOCTL_RB2K_D3D8_PROGRAM:
     case IOCTL_RB2K_D3D8_PROGRAM_FREE:
+    case IOCTL_RB2K_D3D8_VPROGRAM:
+    case IOCTL_RB2K_D8_BUFFER_CREATE:
+    case IOCTL_RB2K_D8_BUFFER_FREE:
+    case IOCTL_RB2K_D8_BUFFER_DIRECT:
     case IOCTL_RB2K_D7_CUBE_SYNC:
     case IOCTL_RB2K_DD_CREATE_Z16:
     case IOCTL_RB2K_DD_CREATE_Z24S8:
@@ -709,6 +842,7 @@ static BOOLEAN start_io(PVOID ext, PVIDEO_REQUEST_PACKET r)
         status = ERROR_INVALID_FUNCTION;
     }
     r->StatusBlock->Status = status;
+    rb_unlock(a->gpu.lock);
     return TRUE;
 }
 

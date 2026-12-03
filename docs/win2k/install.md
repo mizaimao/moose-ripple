@@ -6,33 +6,89 @@ desktop, DirectDraw, Direct3D 7, the Direct3D 8 and 9 driver interface and
 OpenGL (Mesa 24.3.4), drawn by the host GPU. Releases are tagged
 `win2k-vX.Y.Z`.
 
-What's tested: version 0.4.0 installed from its package on fresh Windows XP
-SP3 and Windows 2000 guests (QEMU 9.2 with KVM, virglrenderer 0.10.4, Intel
-UHD Graphics 630 with Mesa 22.3), then the project's pixel checks: all pass on
-XP; on Windows 2000, which had no DirectX 8 or 9 runtime, the Direct3D 7
-checks pass.
+What's tested: version 0.4.4 on Windows XP SP3 (QEMU with KVM, Intel UHD
+Graphics 630 host), with the project's pixel checks, which compare every
+picture with Microsoft's reference rasterizer, and with 3DMark 2001 SE,
+3DMark03 and 3DMark05. The package is install-tested on fresh Windows XP SP3
+and Windows 2000 guests; on Windows 2000, which has no DirectX 8 or 9 runtime
+of its own, the Direct3D 7 checks are the ones run.
 
 ## What works, and what not yet
 
-Works: Direct3D 7 (on by default) with hardware transform and lighting;
-Direct3D 8 and 9, also through the Direct3D 9 driver interface (on by
-default), with pixel shaders 1.1 to 1.4 and 2.0, vertex shaders 1.1 and 2.0
-with flow control on the host GPU (on by default), eight fixed-function
-stages, stencil, 24-bit depth, user clip planes, the scissor test,
-StretchRect, back buffers with alpha, full-screen devices, render targets up
-to 2048x2048 (also cube maps), DXT textures (decoded by the host GPU), cube
-and volume textures, L8, A8L8, A8 and L16 textures, 32-bit index buffers,
-lines, points and point sprites, and textures past the 64 MB the host keeps
-at once (the least recently used are uploaded again); OpenGL through Windows'
-own `opengl32.dll` on the host GPU. 3DMark 2001 SE, 3DMark03 and 3DMark05
-run to the end on XP.
+Works:
 
-Not yet: 1920x1080 at 32 bits per pixel does not fit in the device's 8 MB of
-video memory ([#121](https://github.com/mizaimao/moose-ripple/issues/121));
-point sizes from fixed-function vertices and `POINTSCALEENABLE`; some
-fixed-function texture stage combinations are not drawn. On Windows 2000,
-Direct3D 8 and 9 need the DirectX 9.0c runtime (its February 2010
-redistributable is the last that installs there). Development notes: [development.md](development.md).
+- Direct3D 7 (on by default) with hardware transform and lighting.
+- Direct3D 8 and 9, also through the Direct3D 9 driver interface (on by
+  default):
+  - pixel shaders 1.1 to 1.4 and 2.0, vertex shaders 1.1 and 2.0 with flow
+    control on the host GPU, eight fixed-function stages;
+  - stencil, 24-bit depth, user clip planes, the scissor test;
+  - full-screen devices, back buffers with alpha (in a window and
+    full-screen), render targets up to 2048x2048, also cube maps;
+  - DXT textures (decoded by the host GPU), cube and volume textures, L8,
+    A8L8, A8 and L16 textures, mipmaps of managed textures, and textures past
+    the memory the host keeps at once (the least recently used are uploaded
+    again);
+  - plain surfaces in system memory and in the default pool, `StretchRect`,
+    `ColorFill`, `UpdateSurface`, `GetFrontBufferData`;
+  - vertex and index buffers kept on the host GPU, 32-bit index buffers,
+    lines, points and point sprites.
+- OpenGL through Windows' own `opengl32.dll` on the host GPU (Mesa 24.3.4).
+- 3DMark 2001 SE, 3DMark03 and 3DMark05 run to the end on XP. Every 3DMark03
+  test draws the right picture: seven frames match the reference rasterizer's,
+  and its CPU tests match captures from a GeForce 9600 GT.
+
+Not yet:
+
+- Speed. On an Intel UHD 630 host 3DMark03 scores about a third of what a
+  GeForce 9600 GT passed through to the same kind of guest does (see
+  Measured, below). Where the host GPU does the work the driver is near the
+  card, so the time is probably lost in the guest's draw path; that has not
+  been profiled.
+- 1920x1080 at 32 bits per pixel does not fit in the device's 8 MB of video
+  memory ([#121](https://github.com/mizaimao/moose-ripple/issues/121)).
+- Wireframe and point fill modes, and some fixed-function texture stage
+  combinations, are not drawn
+  ([#269](https://github.com/mizaimao/moose-ripple/issues/269)).
+- A full-screen program that reads its back buffer before showing it gets an
+  older picture ([#327](https://github.com/mizaimao/moose-ripple/issues/327)).
+- Managed cube maps and volume textures may be drawn from their top mipmap
+  level only; plain surfaces of another depth than the desktop's in the
+  default pool are refused; no shader model 3.0
+  ([#270](https://github.com/mizaimao/moose-ripple/issues/270),
+  [#271](https://github.com/mizaimao/moose-ripple/issues/271)).
+- Frames repeat in some benchmarks, and all of them stutter now and then
+  ([#273](https://github.com/mizaimao/moose-ripple/issues/273)).
+- On Windows 2000, Direct3D 8 and 9 need the DirectX 9.0c runtime (its
+  February 2010 redistributable is the last that installs there).
+
+Development notes: [development.md](development.md).
+
+### Measured
+
+Windows XP SP3, 1024x768, one processor, the guest alone on its host, QEMU
+started with the clock option below, on 2026-11-27:
+
+| | this driver, Intel UHD 630 host | GeForce 9600 GT passed through |
+| --- | --- | --- |
+| 3DMark03 | 11009 | 33348 |
+| Wings of Fury | 187.2 fps | 974.0 |
+| Battle of Proxycon | 113.4 | 290.6 |
+| Troll's Lair | 76.4 | 194.9 |
+| Mother Nature | 47.8 | 163.1 |
+| CPU Test 1, CPU Test 2 | 64.5, 10.5 | 462.7, 101.4 |
+| Fill rate, multi-texturing | 8922.9 MTexels/s | 10643.0 |
+| Vertex Shader, Pixel Shader 2.0, Ragtroll | 83.7, 160.1, 72.7 fps | 95.8, 344.2, 103.8 |
+| 3DMark 2001 SE | 7220 | 53913 |
+
+The card's host has an Intel Core i9-9900K, this driver's an i9-10900K (QEMU
+10.0 with KVM, virglrenderer 1.1.0, Mesa 25.0). The card's guest had a Penryn
+processor model and 2 GB of memory with NVIDIA's driver 6.14.13.4052, this
+driver's a Pentium III model and 512 MB. The card's 3DMark03 run had a small
+screen capture every second running in the guest. The single-texturing fill
+rate is left out: the guest's clock is not yet checked for that one test.
+Scores of this driver published before 0.4.4 were measured without the clock
+option and are too high.
 
 ## 1. Set up the VM
 
@@ -41,13 +97,29 @@ example:
 
 ```
 qemu-system-x86_64 -accel kvm -machine pc -cpu pentium3 -m 512 \
-    -vga none -device virtio-vga-gl -display sdl,gl=on \
+    -rtc base=localtime,driftfix=slew \
+    -vga none -device virtio-vga-gl,ioeventfd=on -display sdl,gl=on \
     -drive file=winxp.qcow2,if=ide
 ```
+
+Keep `ioeventfd=on` on the device: it makes the driver faster and costs nothing. The device's
+default is off (QEMU 9.2 and 11.1), and then every notification the driver sends stops the
+guest's processor until QEMU, which may be busy drawing, has taken it. With it on, 3DMark03
+under XP on our test rig (KVM, Intel UHD 630, driver of 2 December 2026) ran faster in every
+test: CPU Test 2 44.1 against 41.1 fps (7%), CPU Test 1 222.2 against 212.5 (5%), Wings of Fury
+402.6 against 388.2, 24,107 against 23,589 3DMarks. Measured with KVM only; under emulation
+without KVM (UTM on Apple silicon) it is not measured. Proxmox VE's `vga: virtio-gl` leaves it
+off; there the line `args: -global virtio-vga-gl.ioeventfd=on` in the VM's configuration sets it
+(the form a Snow Leopard trial used; not tried with this driver).
 
 `-display gtk,gl=on` works too on some hosts (it showed a black window on an
 NVIDIA desktop where `sdl,gl=on` worked); `egl-headless` with a VNC display
 runs without a window.
+
+Keep `driftfix=slew` in the clock option. While the host draws a heavy scene
+a Windows guest misses timer interrupts, and without it the lost time is never
+made up: the guest's clock ran at 66 to 77 percent of real time through
+3DMark03's game tests, and the benchmark printed a score 29 percent too high.
 
 ## 2. Install
 
@@ -78,17 +150,25 @@ change.
 | `RippleHostDxt` | 1 | DXT textures decoded by the host GPU; 0 decodes them in the guest |
 | `RippleVertexShaders` | 1 | vertex shaders on the host GPU (DirectQ and 3DMark05 need them); 0 leaves them to the runtime |
 | `RippleD3D9` | 1 | the Direct3D 9 driver interface (with `RippleVertexShaders` 1); 0 leaves Direct3D 9 programs on the DirectX 8 level interface |
+| `RippleHostBuffers` | 1 | vertex and index buffers kept on the host GPU for draws with a vertex shader (with `RippleVertexShaders` 1); 0 sends the vertices with every draw |
+| `RippleD3D7EarlyWords` | 2048 | a frame's draw commands go to the host ahead of the frame's end once this many command words have gathered and the host is idle; 0 sends them only at the end |
+| `RipplePresentIntervalMs` | 17 (16.67) | a fullscreen Direct3D program on the default desktop puts one frame on the screen per this many milliseconds, 60 a second (the frames between are drawn but not copied to the screen); 0 copies every frame |
+| `RippleTextureMB` | 256 | host memory for Direct3D textures, in megabytes (16 to 1024); past it the textures drawn longest ago are freed and uploaded again when next drawn |
 
-`RippleHardwareCursor`, `RippleGpuDesktop`, `RippleDirectDrawGpuSurfaces` and
-`RippleD3D7WaitCurrent` are for tests and stay 0.
+`RippleHardwareCursor`, `RippleGpuDesktop`, `RippleDirectDrawGpuSurfaces`,
+`RippleD3D7WaitCurrent`, `RippleStallWait`, `RippleFrameMarks`, `RippleDrawsByCopy`,
+`RippleTlPacked`, `RippleDepthMoveWait` and `RippleD3D7EarlyIdleOnly` are for tests and stay 0.
 
-`RipplePrimaryInMemory` 1 (being built, issue 121) keeps every 32-bit desktop in
-guest memory instead of the 8 MB of VGA memory, which adds 1920x1080 and
-1920x1200 (with page flipping, for full-screen programs, at every size). It
-takes 18 MB of the guest's memory.
+`RipplePrimaryInMemory` (1 by default) keeps every 32-bit desktop in guest
+memory instead of the 8 MB of VGA memory. A full-screen Direct3D program's
+frames then reach the screen by a copy on the host instead of a read back into
+the guest, which is faster (3DMark03: 5 to 6% more 3DMarks), and 1920x1080 and
+1920x1200 are offered, with page flipping at every size. It takes 18 MB of the
+guest's memory. 0 puts the desktop back into VGA memory; `RippleGpuDesktop` 1
+does the same.
 
 ## Licences
 
 The driver is MIT licensed (`LICENSE.TXT`). `ripplegl.dll` is Mesa 24.3.4,
-the same build as in the Windows 9x package; its notices are in
+built from `win9x/mesa` in this repository; its notices are in
 `THIRDPTY.TXT`.

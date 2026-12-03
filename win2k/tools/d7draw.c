@@ -3,9 +3,63 @@
  * set aside and uploaded. */
 #include <windows.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "rb2kd3d7.h"
 
-int main(void)
+static int report(void);
+
+/* d7draw -watch FILE SECONDS: once a second, for SECONDS or until FILE.stop exists, one line of
+ * the counters that say whether frames are drawn, copied to the screen and shown, appended to
+ * FILE; once a minute the whole report as well. Run it beside a full-screen program
+ * whose picture stops changing: the counters of a display mode are gone when the program
+ * leaves it. Counts are totals since the mode was set (display driver) or since boot
+ * (miniport); flip is the newest page flip: the surface shown before, the one shown after,
+ * their images and the result. */
+static int watch(const char *file, int seconds)
+{
+    char stop[MAX_PATH];
+    DWORD start = GetTickCount();
+    int n;
+    _snprintf(stop, sizeof(stop) - 1, "%s.stop", file);
+    stop[sizeof(stop) - 1] = 0;
+    if (!freopen(file, "a", stdout)) return 1;
+    for (n = 0; n < seconds && GetFileAttributesA(stop) == INVALID_FILE_ATTRIBUTES; ++n) {
+        static RB2K_D7_DRAWSTATS s;
+        static RB2K_D7_PROFILE p;
+        HDC dc = CreateDCA("DISPLAY", NULL, NULL, NULL);
+        printf("D7WATCH ms=%lu", GetTickCount() - start);
+        if (dc && ExtEscape(dc, RB2K_D3D7_DRAW_ESCAPE, 0, NULL, sizeof(s), (LPSTR)&s) > 0 &&
+            s.version == RB2K_D7_DRAWSTATS_VERSION) {
+            const ULONG *l = s.flipLog[(s.flips - 1) & 7];
+            printf(" dp2=%lu dp2_failed=%lu last_failure=%08lx last_op=%lu skipped=%lu draw_failed=%lu flips=%lu "
+                   "flip_copies=%lu targets=%lu target_failed=%lu", s.dp2Calls, s.dp2Failures, s.lastFailure,
+                   s.lastFailureOp, s.skippedCalls, s.drawFailures, s.flips, s.flipPresents, s.targets, s.targetFailures);
+            if (s.flips) printf(" flip=%lx,%lx,%lx,%lx,%08lx", l[0], l[1], l[2], l[3], l[4]);
+        } else printf(" display=none");
+        if (dc && ExtEscape(dc, RB2K_D3D7_PROFILE_ESCAPE, 0, NULL, sizeof(p), (LPSTR)&p) > 0)
+            printf(" mp_draws=%lu mp_draw_submits=%lu mp_clears=%lu mp_presents=%lu mp_present_failed=%lu "
+                   "mp_uploads=%lu refused=%lu requests_failed=%lu commands_failed=%lu page_copies=%lu "
+                   "page_copy_failed=%lu pages_stale=%lu chain=%lu", p.op[RB2K_D7_DRAW].calls,
+                   p.op[RB2K_D7_DRAW].submits, p.op[RB2K_D7_CLEAR].calls, p.op[RB2K_D7_PRESENT].calls,
+                   p.op[RB2K_D7_PRESENT].failed, p.op[RB2K_D7_UPLOAD].calls, p.failCount, p.requestFailures,
+                   p.commandFailures, p.memoryPresents, p.memoryFailures, p.memoryStale, p.memoryChain);
+        printf("\n");
+        if (dc) DeleteDC(dc);
+        if (n % 60 == 59) report();
+        fflush(stdout);
+        Sleep(1000);
+    }
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 4 && !strcmp(argv[1], "-watch")) return watch(argv[2], atoi(argv[3]));
+    return report();
+}
+
+static int report(void)
 {
     static const char *const skips[RB2K_D7_SKIPS] = {
         "fill", "stencil", "stage1", "vertex", "texture", "combiner", "primitive", "clear"
@@ -51,6 +105,11 @@ int main(void)
                s.states[i].colorStage, s.states[i].alphaStage, s.states[i].blend, s.states[i].alphaTest,
                s.states[i].depthState, s.states[i].cull, s.states[i].shade, s.states[i].fvf, s.states[i].texFormat,
                s.states[i].transform);
+    printf("D7DRAW surface_refusals=%lu small_depth_draws=%lu last_why=%lu target=%lx %lux%lu depth=%lx %lux%lu ztest=%lu "
+           "zwrite=%lu stencil=%lu\n", s.surfaceRefusals, s.smallDepthDraws,
+           s.surfaceRefusal[0], s.surfaceRefusal[1], s.surfaceRefusal[2] >> 16,
+           s.surfaceRefusal[2] & 0xffff, s.surfaceRefusal[3], s.surfaceRefusal[4] >> 16, s.surfaceRefusal[4] & 0xffff,
+           s.surfaceRefusal[5] & 1, (s.surfaceRefusal[5] >> 1) & 1, (s.surfaceRefusal[5] >> 2) & 1);
     printf("D7DRAW state_overflow=%lu past_window_calls=%lu skipped_triangles=%lu\n", s.stateOverflow, s.beyondCalls,
            s.beyondVertices);
     printf("D7XFORM types");
@@ -117,6 +176,55 @@ int main(void)
            s.vsCreated, s.vsTranslated, s.vsDraws, s.vsStageDraws, s.stageFailed, s.vsLastDetail);
     for (i = 0; i < 8; ++i) printf(" %lu", s.vsFailed[i]);
     printf("\n");
+    /* Draws from host buffers; left: shade, program, stream, buffer, index, range, read, user memory. */
+    printf("D8HOST draws=%lu buffers=%lu summed_chunks=%lu uploads=%lu upload_bytes=%lu scans=%lu scan_hits=%lu "
+           "rewrites=%lu streamed=%lu arenas=%lu sum_skips=%lu stream_hits=%lu direct=%lu asked=%lu refused=%lu left",
+           s.hostDraws, s.hostBuffers, s.hostSummed, s.hostUploads, s.hostUploadBytes, s.hostScans, s.hostScanHits,
+           s.hostRewrites, s.hostStreamed, s.hostArenas, s.hostSumSkips, s.hostStreamHits,
+           s.hostDirect[0], s.hostDirect[1], s.hostDirect[2]);
+    for (i = 0; i < 8; ++i) printf(" %lu", s.hostLeft[i]);
+    printf("\n");
+    {
+        RB2K_D8_WRITESTATS w;
+        if (ExtEscape(dc, RB2K_D3D7_DRAW_ESCAPE, 0, NULL, sizeof(w), (LPSTR)&w) > 0)
+            printf("D8WRITES created=%lu tracked=%lu locks=%lu unlocks=%lu blits=%lu clean_chunks=%lu\n",
+                   w.created, w.tracked, w.locks, w.unlocks, w.blits, w.cleanChunks);
+    }
+    {
+        RB2K_D7_BATCHSTATS b = { 0 };
+        BOOL hasGpu = ExtEscape(dc, RB2K_D3D7_DRAW_ESCAPE, 0, NULL, sizeof(b), (LPSTR)&b) > 0;
+        if (hasGpu || ExtEscape(dc, RB2K_D3D7_DRAW_ESCAPE, 0, NULL, FIELD_OFFSET(RB2K_D7_BATCHSTATS, gpuDraws), (LPSTR)&b) > 0) {
+            printf("D7BATCH full=%lu target=%lu request=%lu dp2_end=%lu bytes=%I64u fixed=%lu shader=%lu buffered=%lu uploads=%lu\n",
+                   b.flush[RbBatchFull], b.flush[RbBatchTarget], b.flush[RbBatchRequest], b.flush[RbBatchReturn],
+                   b.bytes, b.records7, b.records8, b.buffered, b.uploads);
+            printf("D8TL draws=%lu index16=%lu index32=%lu user_stream=%lu gathered=%lu sparse=%lu range=%I64u emitted=%I64u\n",
+                   b.tlDraws, b.indexed16, b.indexed32, b.userDraws, b.gatheredDraws, b.sparseDraws,
+                   b.rangeVertices, b.emittedVertices);
+            if (hasGpu) printf("D8TLGPU draws=%I64u input=%I64u packed=%I64u\n", b.gpuDraws, b.inputVertices, b.packedVertices);
+        }
+    }
+    {
+        /* Vertex shaders with no program for host buffers: by the translator's reason (version, truncated,
+         * opcode, register, modifier, overflow, other), then refused by the miniport or without elements. */
+        ULONG k;
+        printf("D8HOSTPROG fails=%lu last_detail=%lx last_elements=%lu last_bytes=%lu reasons", s.hostProgramFails,
+               s.hostProgramDetail, s.hostProgramElements, s.hostProgramBytes);
+        for (i = 0; i < 9; ++i) printf(" %lu", s.hostProgramReasons[i]);
+        printf("\n");
+        for (i = 0; i < s.hostProgramFails && i < 4; ++i) {
+            printf("D8HOSTPROG %lu decl", i);
+            for (k = 0; k < 24 && s.hostProgramDecl[i][k] != 0xffffffff; ++k) printf(" %08lx", s.hostProgramDecl[i][k]);
+            printf("\n");
+        }
+        /* The last events, oldest first: what each word is, is in host_log (display_d3d7.c). */
+        static const char *const kinds[7] = { "?", "register", "release", "made", "upload", "draw", "rewritten" };
+        ULONG n = s.hostLogCount < 48 ? s.hostLogCount : 48, first = s.hostLogCount - n;
+        for (i = 0; i < n; ++i) {
+            const ULONG *t = s.hostLog[(first + i) % 48];
+            printf("D8HOSTLOG %lu %s %lx %lx %lx %lx %lx %lx %lx\n", first + i, kinds[t[0] < 7 ? t[0] : 0],
+                   t[1], t[2], t[3], t[4], t[5], t[6], t[7]);
+        }
+    }
     for (i = 0; i < s.vsCreated && i < 4; ++i) {
         ULONG k, words = (s.vsLog[i][1] + s.vsLog[i][2]) / 4;
         printf("D8VS %lu handle=%lx decl=%lu code=%lu w=", i, s.vsLog[i][0], s.vsLog[i][1], s.vsLog[i][2]);
@@ -174,6 +282,61 @@ int main(void)
                        p.caches[i][2]);
             printf("D7SHADERS made=%lu text_bytes=%lu\n", p.shaders, p.shaderBytes);
             printf("D7CODE miniport_frame_reserve=%08lx\n", p.codeAt);
+            printf("D7BUFFERS made=%lu freed=%lu uploads=%lu upload_bytes=%lu draws=%lu\n", p.buffersMade, p.buffersFreed,
+                   p.bufferUploads, p.bufferBytes, p.bufferDraws);
+            {
+                RB2K_QUEUE_WAIT_STATS w;
+                if (ExtEscape(dc, RB2K_D3D7_PROFILE_ESCAPE, 0, NULL, sizeof(w), (LPSTR)&w) > 0 && w.frequency > 0)
+                    printf("D7WAIT readbacks=%lu attach_us=%I64d transfer_us=%I64d detach_us=%I64d copy_us=%I64d "
+                           "kicks=%lu kick_us=%I64d nudges=%lu nudge_us=%I64d polls=%lu flips=%lu flip_us=%I64d "
+                           "early_submits=%lu presents_held=%lu presents_late=%lu presents_shown=%lu\n", w.readbacks, w.attachTicks * 1000000 / w.frequency,
+                           w.transferTicks * 1000000 / w.frequency, w.detachTicks * 1000000 / w.frequency,
+                           w.copyTicks * 1000000 / w.frequency, w.kicks, w.kickTicks * 1000000 / w.frequency,
+                           w.nudges, w.nudgeTicks * 1000000 / w.frequency, w.polls, w.flips,
+                           w.flipTicks * 1000000 / w.frequency, w.earlySubmits, w.presentsHeld, w.presentsLate, w.presentsShown);
+            }
+            {
+                RB2K_PS_CONSTANT_STATS c;
+                if (ExtEscape(dc, RB2K_D3D7_PROFILE_ESCAPE, 0, NULL, sizeof(c), (LPSTR)&c) > 0)
+                    printf("D8PSCONST writes=%lu reused=%lu bytes_avoided=%I64u\n", c.writes, c.reused, c.bytesAvoided);
+            }
+            /* Frame pacing: for each stretch of presents (a test of a benchmark), its scene frames,
+             * their average rate, and how long they took: half of them at most median, 95% and 99%
+             * at most those times (upper ends of the counting buckets), the longest, and how many
+             * took more than about 33 and 100 ms. Light frames (menus, loading screens) are only
+             * counted, with the time they took together. */
+            if (p.frequency > 0) {
+                ULONG seg, k;
+                for (seg = 0; seg <= p.paceSegment && seg < RB2K_PACE_SEGMENTS; ++seg) {
+                    const RB2K_PACE_SEGMENT *s = &p.pace[seg];
+                    ULONG times = 0, sum = 0, over33 = 0, over100 = 0;
+                    LONGLONG at[3] = { 0, 0, 0 };
+                    for (k = 0; k < RB2K_PACE_BUCKETS; ++k) times += s->buckets[k];
+                    if (s->frames < 20) continue;   /* a dialog, a mode change */
+                    for (k = 0; k < RB2K_PACE_BUCKETS && times; ++k) {
+                        ULONG h = RB2K_PACE_FIRST_SHIFT + (k ? (k - 1) / 2 : 0), half = k ? (k - 1) & 1 : 0;
+                        LONGLONG lower = !k ? 0 : half ? (LONGLONG)3 << (h - 1) : (LONGLONG)1 << h;
+                        LONGLONG upper = !k ? (LONGLONG)1 << h : half ? (LONGLONG)2 << h : (LONGLONG)3 << (h - 1);
+                        LONGLONG lowerUs = lower * 1000000 / p.frequency;
+                        sum += s->buckets[k];
+                        if (!at[0] && sum * 2 >= times) at[0] = upper;
+                        if (!at[1] && (LONGLONG)sum * 100 >= (LONGLONG)times * 95) at[1] = upper;
+                        if (!at[2] && (LONGLONG)sum * 100 >= (LONGLONG)times * 99) at[2] = upper;
+                        if (lowerUs >= 33000) over33 += s->buckets[k];
+                        if (lowerUs >= 100000) over100 += s->buckets[k];
+                    }
+                    printf("D7PACE stretch=%lu at_s=%I64d presents=%lu scene_frames=%lu scene_s=%I64d.%I64d fps_x10=%I64d "
+                           "median_ms<=%I64d p95_ms<=%I64d p99_ms<=%I64d longest_ms=%I64d over_33ms=%lu over_100ms=%lu "
+                           "long_with_uploads=%lu long_with_shaders=%lu long_other=%lu light_frames=%lu light_s=%I64d.%I64d\n", seg,
+                           (s->start - p.pace[0].start) / p.frequency, s->frames, times,
+                           s->total / p.frequency, s->total * 10 / p.frequency % 10,
+                           s->total ? (LONGLONG)times * 10 * p.frequency / s->total : 0,
+                           at[0] * 1000 / p.frequency, at[1] * 1000 / p.frequency, at[2] * 1000 / p.frequency,
+                           s->longest * 1000 / p.frequency, over33, over100, s->longUploads, s->longShaders, s->longOther,
+                           s->lightFrames,
+                           s->lightTotal / p.frequency, s->lightTotal * 10 / p.frequency % 10);
+                }
+            }
         }
         if (ExtEscape(dc, RB2K_D3D7_PROFILE_ESCAPE, 0, NULL, sizeof(p), (LPSTR)&p) > 0)
             printf("D7REFUSED site=%lu status=%lu stage=%lu count=%lu first_site=%lu first_status=%lu first_stage=%lu\n",
