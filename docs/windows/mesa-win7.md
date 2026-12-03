@@ -2347,6 +2347,25 @@ tests (94 to 104% of the performance counter) and not in the feature tests (40 t
 whose figures are left out. Still open: in the CPU tests upload buffers are hardly reused
 (54,679 allocations of 66 GB in one run).
 
+CPU test 2 after that (timed runs the same day, one guest alone, `ioeventfd=on`, one run
+each):
+
+| change | CPU test 2 | CPU test 1 |
+| --- | ---: | ---: |
+| as above | 24.5 | 141.0 |
+| commands handed over after 32 MB instead of 128 MB | 24.4 | 132.2 |
+| an indexed draw from memory copies only the vertices its indices use | 34.0 | 138.6 |
+| the last transformed-vertex shader is remembered with what its code depends on | 38.0 | 146.0 |
+| the same without the driver's timing report | 38.7 | 153.5 |
+
+The game tests move 2 to 6% between such runs and the score between 22,446 and 22,826.
+The 32 MB hand-over cut the allocations of the CPU tests to a tenth and changed no figure.
+Tried and dropped: waiting briefly for a cached upload buffer instead of making a new one
+(allocations 38,812 to 9,103, CPU test 2 34.0 to 23.6: the wait holds the program back more
+than the kernel calls cost). Found with 150 stack dumps of the main thread during the test
+(`pstacks.exe` in a loop): a third of them were in writing shader code, once for every draw
+of transformed vertices, only to find the kept shader by comparing that code.
+
 What the guest's processors do at the host's device registers was counted again for one
 guest alone (`tools/win7-debug/rig/pioports.sh` with the guest's processor threads): 6,700
 port accesses a second while the benchmark draws, 6,100 of them the real-time clock's two
