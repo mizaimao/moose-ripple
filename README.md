@@ -181,11 +181,31 @@ Vista, 7 and Snow Leopard, nor under emulation without KVM.
   shaders up to 2.0 and vertex shaders on the host GPU. 3DMark 2001 SE, 3DMark03 and 3DMark05
   run to the end on XP, and every 3DMark03 test draws the right picture (checked against
   Microsoft's reference rasterizer and against a GeForce 9600 GT).
-- **Measured** (XP SP3, 1024x768, Intel UHD 630 host, 2026-11-27): 3DMark03 11009 and 3DMark
-  2001 SE 7220, where a GeForce 9600 GT passed through to the same kind of guest scores 33348
-  and 53913.
-- **Not yet:** that speed gap, shader model 3.0, wireframe drawing, and desktops that need more
-  than 8 MB of video memory (1920x1080 at 32 bits).
+- **Measured** (3DMark03 3.1.3 at its defaults, 1024x768; Windows XP SP3 guest with one
+  processor and 512 MB under KVM), frames a second for each scene, next to a GeForce 9600 GT
+  passed through to a Windows XP guest:
+
+  | 3DMark03 scene | GeForce 9600 GT | Core i9-9900K, Intel UHD 630 (2026-12-03) |
+  |---|---:|---:|
+  | Game test 1 | 974.0 | 635.3 |
+  | Game test 2 | 290.6 | 245.7 |
+  | Game test 3 | 194.9 | 203.7 |
+  | Game test 4 | 163.1 | 224.1 |
+  | CPU test 1 (640x480) | 462.7 | 260.9 |
+  | CPU test 2 (640x480) | 101.4 | 45.5 |
+  | 3DMarks | 33348 | 31993 |
+
+  Conditions: one run, the guest alone on the host, `ioeventfd=on` on the device, the host
+  GPU's lowest clock raised to 1200 MHz and the processor governor at performance. How it was
+  checked: the guest's clock against the host's over the run (516.83 of 516.87 seconds); the
+  driver's count of draws, clears and states it had to leave out (none); the driver's frame
+  counts against 3DMark's; and a second run of the same driver with a picture every 12
+  seconds, each test showing its scene (31969 3DMarks). The card's guest had a different
+  virtual processor model and 2 GB. 3DMark 2001 SE was last measured on 27 November 2026,
+  before this work: 7220, where the card scores 53913.
+- **Not yet:** speed where the guest's one processor is the limit (game test 1 and the CPU
+  tests reach 45 to 65 percent of the card), shader model 3.0, wireframe drawing, and desktops
+  that need more than 8 MB of video memory (1920x1080 at 32 bits).
 
 Everything in detail, and how to install it: [docs/win2k/install.md](docs/win2k/install.md).
 
