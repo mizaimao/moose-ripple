@@ -545,6 +545,7 @@ static u32 tsc_lo(void)
    updates are waited for again until the next start. tsc_per_ms is measured against
    Windows' clock at the desktop (vgpu_desktop_tick), before any of that can happen. */
 static u32 tsc_per_ms, tsc_cal_tsc, tsc_cal_ms, tsc_cal_on;
+extern u32 clock_skip_cycles, clock_skips;      /* ripplevd.asm, RippleVD_ClockHook */
 static u32 slow_kicks, last_slow_ms, flush_waited;
 static u32 flush_flying;
 #define SLOW_KICKS 3
@@ -572,9 +573,17 @@ static void kick(void)
 
 static void tsc_calibrate(void)
 {
+    static u32 skips_said, skips_when;
     u32 now = vmm_time_ms(), t = tsc_lo();
-    if (tsc_per_ms)
+    if (tsc_per_ms) {
+        if (clock_skips != skips_said && now - skips_when >= 30000) {
+            skips_said = clock_skips;
+            skips_when = now;
+            dbg("rvd: clock calls answered without the timer chip "); dbg_hex(skips_said);
+            dbg("\r\n");
+        }
         return;
+    }
     if (!tsc_cal_on || now - tsc_cal_ms > 900) {  /* (the low half wraps after about a second) */
         tsc_cal_on = 1;
         tsc_cal_ms = now;
@@ -582,6 +591,7 @@ static void tsc_calibrate(void)
     } else if (now - tsc_cal_ms >= 250) {
         tsc_per_ms = (t - tsc_cal_tsc) / (now - tsc_cal_ms);
         dbg("rvd: counter cycles a millisecond "); dbg_hex(tsc_per_ms); dbg("\r\n");
+        clock_skip_cycles = tsc_per_ms / 8;      /* RippleVD_ClockHook: an eighth of a ms */
     }
 }
 

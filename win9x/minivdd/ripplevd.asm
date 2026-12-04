@@ -19,6 +19,7 @@
         .386p
         .xlist
         include vmm.inc
+        include vtd.inc
         include minivdd.inc
         .list
 
@@ -54,6 +55,14 @@ VIndex          dw      0               ; the private copy: index register
 VRegs           dw      VBE_REGS dup (0);                   and the registers behind it
 VramBlocks      dw      0               ; the card's memory in 64 KB blocks, read once
 Int10Hooked     db      0
+; The clock hook (RippleVD_ClockHook): VTD's previous service, the counter at its last real
+; call, and the window in counter cycles inside which a call is answered by the last (vgpu.c
+; sets it once the counter is measured; 0 lets every call through). Calls answered so.
+ClockPrev       dd      0
+ClockLast       dd      0
+        public  _clock_skip_cycles, _clock_skips
+_clock_skip_cycles dd   0
+_clock_skips    dd      0
 LoadedMsg       db      'rvd: moose-ripple mini-VDD loaded', 13, 10, 0
 MsgInit         db      'rvd: mini-VDD starting', 13, 10, 0
 MsgNotCard      db      'rvd: not loading: the card''s ID register is not a VBE one', 13, 10, 0
@@ -712,6 +721,38 @@ BeginProc RippleVD_RefreshEvent
         ret
 EndProc RippleVD_RefreshEvent
 
+;; VTD_Update_System_Clock, as Windows 98 calls it for every timeGetTime: VTD reads the timer
+;; chip (a latch and two reads, three trips out of a virtual machine to its host) and moves the
+;; system clock on by the whole milliseconds since its own base. 3DMark03 asks for the time about
+;; 200 times a frame (105,000 a second in its first game test on the reference host, 13.6% of
+;; the guest's processor in those trips). A call within _clock_skip_cycles of the last that went
+;; through returns at once: nothing is lost, because VTD counts from its base and the next call
+;; that goes through catches up; the clock is behind by at most that window (an eighth of a
+;; millisecond). Registers and flags as they came, as the service keeps them.
+BeginProc RippleVD_ClockHook, HOOK_PROC, ClockPrev
+        pushfd
+        push    eax
+        push    edx
+        db      0Fh, 31h                ; RDTSC: EDX:EAX = the time-stamp counter
+        mov     edx, eax
+        sub     eax, ClockLast
+        cmp     eax, _clock_skip_cycles
+        jb      short ch_skip
+        cmp     ClockPrev, 0            ; (hooked, its predecessor not yet stored: once, at start)
+        je      short ch_skip
+        mov     ClockLast, edx
+        pop     edx
+        pop     eax
+        popfd
+        jmp     [ClockPrev]
+ch_skip:
+        inc     _clock_skips
+        pop     edx
+        pop     eax
+        popfd
+        ret
+EndProc RippleVD_ClockHook
+
 VxD_LOCKED_CODE_ENDS
 
 ; ---- Initialisation ---------------------------------------------------------------------------
@@ -771,6 +812,13 @@ BeginProc MiniVDD_Dynamic_Init
         jc      short di_iret_done
         mov     Int10Hooked,1
 di_iret_done:
+
+        GetVxDServiceOrdinal eax, VTD_Update_System_Clock
+        mov     esi, OFFSET32 RippleVD_ClockHook
+        VMMCall Hook_Device_Service
+        jc      short di_noclock
+        mov     ClockPrev, esi
+di_noclock:
 
         mov     esi, OFFSET32 LoadedMsg         ; a line on QEMU's debug port
 di_msg: lodsb

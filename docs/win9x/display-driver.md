@@ -395,6 +395,33 @@ tests 2 to 4 the guest clock ran 0.990 to 0.994 of the host's with the change (0
 before), so their Details figures are about 1% high there. An earlier build without the
 notification timing gave the same with `ioeventfd=on` (31,717).
 
+## Clock calls without the timer chip (2026-12-03)
+
+Every `timeGetTime` in a Windows 98 program ends in VTD's `VTD_Update_System_Clock` (service 1,
+through VTDAPI), which reads the timer chip (`out 43h`, two `in 40h`, three trips to QEMU) and
+moves Windows' millisecond clock on from its own base. 3DMark03 calls it about 105,000 times a
+second in Wings of Fury (some 200 a frame), 13.6% of the guest processor on the reference host
+(KVM exit trace, 3 December). The mini-VDD hooks the service (`RippleVD_ClockHook` in
+`ripplevd.asm`, locked code) and returns at once when it is called within an eighth of a
+millisecond (`clock_skip_cycles`, time-stamp counter cycles, set at the calibration of the
+section above) of the last call that went through. VTD counts from its base, so no time is
+lost; the clock can lag by at most that eighth. Until calibration nothing is skipped. The
+debug log says how many calls were answered, every 30 seconds at most ("clock calls answered
+without the timer chip"): 39.3 million in one 3DMark03 run.
+
+Reference host, `ioeventfd=on`, one run each, skips 0, 3DMark03 Details figures; the line
+above it is the display update change alone:
+
+| | Wings | Proxycon | Troll's Lair | Mother Nature | 3DMarks | CPU test 1 | CPU test 2 | CPU score |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| GeForce 9600 GT (XP) | 974.0 | 290.6 | 194.9 | 163.1 | 33,348 | 462.7 | 101.4 | 4,917 |
+| Display update not waited for | 565.8 | 242.3 | 205.0 | 231.4 | 31,706 | 297.9 | 47.6 | 2,680 |
+| And clock calls without the timer chip | 627.7 | 242.2 | 205.2 | 231.7 | 32,170 | 340.1 | 47.8 | 2,878 |
+
+By the host's clock (flips a host second in the middle of each test) Wings gained 17.4%
+(514.8 to 604.1), CPU test 1 9.4%, single-texture fill rate 3.9%, the other tests -0.9 to +1.2%; the guest clock ran 0.992 to
+1.000 of the host's in every test, so the Details figures are not raised by a slow clock.
+
 ## Things learnt the hard way
 
 - **A selector for the frame buffer:** `AllocSelector(0)` gives an empty descriptor that can't
