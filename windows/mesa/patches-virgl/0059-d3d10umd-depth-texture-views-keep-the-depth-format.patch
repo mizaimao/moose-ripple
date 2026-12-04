@@ -1,0 +1,38 @@
+Direct3D 10: a shader's view of a depth texture keeps the texture's depth format. Programs
+make a shadow map R32_TYPELESS, draw depth into it as D32_FLOAT and read it as R32_FLOAT;
+the view went to the host as a colour view of a depth texture, and a comparison read
+through it gave nothing (RaycastTerrain: everything in shadow).
+
+diff --color -u -r a/src/gallium/frontends/d3d10umd/Shader.cpp b/src/gallium/frontends/d3d10umd/Shader.cpp
+--- a/src/gallium/frontends/d3d10umd/Shader.cpp
++++ b/src/gallium/frontends/d3d10umd/Shader.cpp
+@@ -1479,6 +1479,14 @@
+    memset(&desc, 0, sizeof desc);
+    resource = CastPipeResource(pCreateSRView->hDrvResource);
+    format = FormatTranslate(pCreateSRView->Format, false);
++   /* moose-ripple: a depth texture is read through a view with a colour name (R32_FLOAT on a
++    * texture made R32_TYPELESS for depth: every shadow map). The host has no colour view of
++    * a depth texture, and a comparison through such a view gave nothing: the view keeps the
++    * texture's own depth format. */
++   if (resource && util_format_is_depth_or_stencil(resource->format) &&
++       !util_format_is_depth_or_stencil(format)) {
++      format = resource->format;
++   }
+ 
+    u_sampler_view_default_template(&desc,
+                                    resource,
+@@ -1561,6 +1569,14 @@
+    memset(&desc, 0, sizeof desc);
+    resource = CastPipeResource(pCreateSRView->hDrvResource);
+    format = FormatTranslate(pCreateSRView->Format, false);
++   /* moose-ripple: a depth texture is read through a view with a colour name (R32_FLOAT on a
++    * texture made R32_TYPELESS for depth: every shadow map). The host has no colour view of
++    * a depth texture, and a comparison through such a view gave nothing: the view keeps the
++    * texture's own depth format. */
++   if (resource && util_format_is_depth_or_stencil(resource->format) &&
++       !util_format_is_depth_or_stencil(format)) {
++      format = resource->format;
++   }
+ 
+    u_sampler_view_default_template(&desc,
+                                    resource,

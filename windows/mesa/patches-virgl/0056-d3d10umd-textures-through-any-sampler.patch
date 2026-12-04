@@ -1,0 +1,320 @@
+Direct3D 10: a texture is read through any sampler. Direct3D 10 names the texture and the
+sampler of a read apart; the host has both in one unit. The frontend read the unit of the
+sampler's number with the texture's kind, so a read of texture 1 through sampler 0 got
+texture 0 (logged as unsupported; six of the DirectX SDK's samples do it, and so does any
+program that uses one sampler for several textures). The translator now gives each
+(texture, sampler) pair a unit, the texture's own for the first sampler it is used with
+and a free one for further samplers, and the draw binds the pair's texture and sampler
+there.
+
+diff --color -u -r a/src/gallium/frontends/d3d10umd/Draw.cpp b/src/gallium/frontends/d3d10umd/Draw.cpp
+diff --color -u -r a/src/gallium/frontends/d3d10umd/Draw.cpp b/src/gallium/frontends/d3d10umd/Draw.cpp
+--- a/src/gallium/frontends/d3d10umd/Draw.cpp
++++ b/src/gallium/frontends/d3d10umd/Draw.cpp
+@@ -187,8 +187,11 @@
+       pDevice->vbuffers_changed = false;
+    }
+ 
+-   /* moose-ripple: constant buffers past the host's limit (Shader_cb_views) */
++   /* moose-ripple: textures read through a sampler of another number, and constant buffers
++    * past the host's limit (Shader_cb_views) */
++   UpdateTexPairs(pDevice, false);
+    UpdateCbViews(pDevice);
++   UpdateTexPairs(pDevice, true);
+ 
+    /* moose-ripple: the clip distances of the last shader before the rasterizer are all in
+     * force in Direct3D 10. A hardware driver clips by those the rasterizer state names. */
+diff --color -u -r a/src/gallium/frontends/d3d10umd/Shader.cpp b/src/gallium/frontends/d3d10umd/Shader.cpp
+--- a/src/gallium/frontends/d3d10umd/Shader.cpp
++++ b/src/gallium/frontends/d3d10umd/Shader.cpp
+@@ -285,6 +285,72 @@
+    }
+ }
+ 
++/* moose-ripple: the bound shaders' (texture, sampler) pairs (Shader_cb_views). Before
++ * UpdateCbViews, units no pair needs any more get their own slot's view and sampler back;
++ * after it (bind), each pair's unit gets the pair's texture and sampler. */
++void
++UpdateTexPairs(Device *pDevice, bool bind)
++{
++   struct pipe_context *pipe = pDevice->pipe;
++
++   for (unsigned type = 0; type < PIPE_SHADER_TYPES; type++) {
++      const enum pipe_shader_type stage = (enum pipe_shader_type)type;
++      const Shader *shader = pDevice->bound_shaders[type];
++      const struct Shader_cb_views *p = shader ? &shader->cb_views : NULL;
++      unsigned need_view = 0, need_samp = 0;
++
++      if (p) {
++         for (unsigned i = 0; i < p->pair_count; i++) {
++            if (p->pair_tex[i] != p->pair_unit[i])
++               need_view |= 1u << p->pair_unit[i];
++            if (p->pair_samp[i] != p->pair_unit[i])
++               need_samp |= 1u << p->pair_unit[i];
++         }
++      }
++
++      if (!bind) {
++         unsigned stale = pDevice->pair_view_mask[type] & ~need_view;
++         while (stale) {
++            const unsigned u = u_bit_scan(&stale);
++            pipe->set_sampler_views(pipe, stage, u, 1, 0, false,
++                                    &pDevice->sampler_views[type][u]);
++            pDevice->pair_view_mask[type] &= ~(1u << u);
++         }
++         stale = pDevice->pair_samp_mask[type] & ~need_samp;
++         while (stale) {
++            const unsigned u = u_bit_scan(&stale);
++            pipe->bind_sampler_states(pipe, stage, u, 1, &pDevice->samplers[type][u]);
++            pDevice->pair_samp_mask[type] &= ~(1u << u);
++         }
++         continue;
++      }
++
++      if (!p) {
++         continue;
++      }
++      for (unsigned i = 0; i < p->pair_count; i++) {
++         const unsigned u = p->pair_unit[i];
++         const unsigned bit = 1u << u;
++         if (need_view & bit) {
++            struct pipe_sampler_view *view = pDevice->sampler_views[type][p->pair_tex[i]];
++            if (!(pDevice->pair_view_mask[type] & bit) || pDevice->pair_view[type][u] != view) {
++               pipe->set_sampler_views(pipe, stage, u, 1, 0, false, &view);
++               pDevice->pair_view_mask[type] |= bit;
++               pDevice->pair_view[type][u] = view;
++            }
++         }
++         if (need_samp & bit) {
++            void *samp = pDevice->samplers[type][p->pair_samp[i]];
++            if (!(pDevice->pair_samp_mask[type] & bit) || pDevice->pair_samp[type][u] != samp) {
++               pipe->bind_sampler_states(pipe, stage, u, 1, &samp);
++               pDevice->pair_samp_mask[type] |= bit;
++               pDevice->pair_samp[type][u] = samp;
++            }
++         }
++      }
++   }
++}
++
+ static void
+ SetConstantBuffers(enum pipe_shader_type shader_type,    // IN
+                    D3D10DDI_HDEVICE hDevice,             // IN
+@@ -339,6 +405,8 @@
+    }
+ 
+    pipe->bind_sampler_states(pipe, shader_type, 0, PIPE_MAX_SAMPLERS, samplers);
++   /* moose-ripple: every unit has its own slot's sampler again (UpdateTexPairs) */
++   pDevice->pair_samp_mask[shader_type] = 0;
+ }
+ 
+ 
+@@ -386,6 +454,7 @@
+                            0, false, sampler_views);
+    /* moose-ripple: buffer views of ours there are gone; UpdateCbViews binds them again */
+    pDevice->cb_bound_mask[shader_type] = 0;
++   pDevice->pair_view_mask[shader_type] = 0;
+    memset(pDevice->cb_bound[shader_type], 0, sizeof pDevice->cb_bound[shader_type]);
+ }
+ 
+diff --color -u -r a/src/gallium/frontends/d3d10umd/ShaderParse.h b/src/gallium/frontends/d3d10umd/ShaderParse.h
+--- a/src/gallium/frontends/d3d10umd/ShaderParse.h
++++ b/src/gallium/frontends/d3d10umd/ShaderParse.h
+@@ -173,12 +173,22 @@
+  * The caller gives the limit and the sampler view to start at; the translator says which slots
+  * and through which views. */
+ #define SHADER_MAX_CB_VIEWS 4
++#define SHADER_MAX_TEX_PAIRS 16
+ struct Shader_cb_views {
+    unsigned max_const_buffers;   /* in: PIPE_SHADER_CAP_MAX_CONST_BUFFERS, 0 = no limit */
+    unsigned view_base;           /* in: the first such slot's sampler view; the next count down */
+    unsigned count;               /* out */
+    unsigned slot[SHADER_MAX_CB_VIEWS];
+    unsigned view[SHADER_MAX_CB_VIEWS];
++   /* moose-ripple: Direct3D 10 reads any texture through any sampler; the host has texture
++    * and sampler together in one unit. Out: each (texture, sampler) pair the shader samples
++    * with, and the unit it reads it from. The draw binds texture and sampler there. A pair
++    * has the texture's own unit when it is the first for that texture, so most shaders need
++    * only a sampler moved. */
++   unsigned pair_count;
++   unsigned char pair_unit[SHADER_MAX_TEX_PAIRS];
++   unsigned char pair_tex[SHADER_MAX_TEX_PAIRS];
++   unsigned char pair_samp[SHADER_MAX_TEX_PAIRS];
+ };
+ 
+ const struct tgsi_token *
+diff --color -u -r a/src/gallium/frontends/d3d10umd/ShaderTGSI.c b/src/gallium/frontends/d3d10umd/ShaderTGSI.c
+--- a/src/gallium/frontends/d3d10umd/ShaderTGSI.c
++++ b/src/gallium/frontends/d3d10umd/ShaderTGSI.c
+@@ -258,6 +258,9 @@
+    struct ureg_src cb_sview[PIPE_MAX_CONSTANT_BUFFERS];
+    uint32_t used_view_mask;   /* sampler and resource registers the shader declares */
+    bool cb_views_assigned;
++   /* moose-ripple: (texture, sampler) pairs and their units (Shader_cb_views) */
++   uint32_t pair_home_mask;   /* textures whose own unit a pair has */
++   struct ureg_src pair_reg[SHADER_MAX_TEX_PAIRS];
+ 
+    struct {
+       bool declared;
+@@ -1080,6 +1083,50 @@
+    return ureg_src(value);
+ }
+ 
++/* moose-ripple: the sampler register a texture is sampled through with a sampler state
++ * (Shader_cb_views, pair_*). The first sampler a texture is used with gets the texture's own
++ * unit; another sampler for the same texture gets the highest unit nothing else has. */
++static struct ureg_src
++pair_sampler(struct Shader_xlate *sx, unsigned tex, unsigned samp)
++{
++   struct Shader_cb_views *views = sx->cb_views;
++   unsigned unit;
++
++   if (!views || tex >= 32 || samp >= 32) {
++      LOG_UNSUPPORTED(tex != samp);
++      return sx->samplers[samp];
++   }
++   for (unsigned i = 0; i < views->pair_count; i++) {
++      if (views->pair_tex[i] == tex && views->pair_samp[i] == samp)
++         return sx->pair_reg[i];
++   }
++   if (views->pair_count == SHADER_MAX_TEX_PAIRS) {
++      LOG_UNSUPPORTED(true);
++      return sx->samplers[samp];
++   }
++   if (!(sx->pair_home_mask & (1u << tex))) {
++      unit = tex;
++      sx->pair_home_mask |= 1u << tex;
++   } else {
++      int next = (int)views->view_base;
++      while (next >= 0 && (sx->used_view_mask & (1u << next)))
++         next--;
++      if (next < 0) {
++         LOG_UNSUPPORTED(true);
++         return sx->samplers[samp];
++      }
++      unit = next;
++   }
++   sx->used_view_mask |= 1u << unit;
++
++   const unsigned i = views->pair_count++;
++   views->pair_unit[i] = unit;
++   views->pair_tex[i] = tex;
++   views->pair_samp[i] = samp;
++   sx->pair_reg[i] = ureg_DECL_sampler(sx->ureg, unit);
++   return sx->pair_reg[i];
++}
++
+ /* moose-ripple: once the shader's own declarations are in (they all come before the first
+  * instruction), each constant buffer read as a buffer texture gets the highest sampler view
+  * from the caller's base down that the shader does not declare as a resource or sampler */
+@@ -1102,6 +1149,7 @@
+       const unsigned slot = views->slot[i];
+       views->view[i] = next;
+       taken |= 1u << next;
++      sx->used_view_mask |= 1u << next;
+       ureg_DECL_sampler_view(sx->ureg, next, TGSI_TEXTURE_BUFFER,
+                              TGSI_RETURN_TYPE_UINT, TGSI_RETURN_TYPE_UINT,
+                              TGSI_RETURN_TYPE_UINT, TGSI_RETURN_TYPE_UINT);
+@@ -1574,8 +1622,10 @@
+ 
+    memset(&sx, 0, sizeof sx);
+    sx.cb_views = cb_views;
+-   if (cb_views)
++   if (cb_views) {
+       cb_views->count = 0;
++      cb_views->pair_count = 0;
++   }
+ 
+    Shader_parse_init(&parser, code);
+ 
+@@ -1873,14 +1923,13 @@
+             assert(opcode.src[1].base.index_dim == 1);
+             assert(opcode.src[1].base.index[0].imm < SHADER_MAX_RESOURCES);
+ 
+-            LOG_UNSUPPORTED(opcode.src[1].base.index[0].imm != opcode.src[2].base.index[0].imm);
+-
+             ureg_TEX(ureg,
+                      translate_dst_operand(&sx, &opcode.dst[0],
+                                            opcode.saturate),
+                      sx.resources[opcode.src[1].base.index[0].imm].target,
+                      translate_src_operand(&sx, &opcode.src[0], OF_FLOAT),
+-                     translate_src_operand(&sx, &opcode.src[2], OF_FLOAT));
++                     pair_sampler(&sx, opcode.src[1].base.index[0].imm,
++                                  opcode.src[2].base.index[0].imm));
+          }
+          else {
+             struct ureg_src srcreg[3];
+@@ -1927,7 +1976,8 @@
+                                            opcode.saturate),
+                      sx.resources[opcode.src[1].base.index[0].imm].target,
+                      ureg_src(r0),
+-                     translate_src_operand(&sx, &opcode.src[2], OF_FLOAT));
++                     pair_sampler(&sx, opcode.src[1].base.index[0].imm,
++                                  opcode.src[2].base.index[0].imm));
+ 
+             ureg_release_temporary(ureg, r0);
+          }
+@@ -1978,7 +2028,8 @@
+                                            opcode.saturate),
+                      sx.resources[opcode.src[1].base.index[0].imm].target,
+                      ureg_src(r0),
+-                     translate_src_operand(&sx, &opcode.src[2], OF_FLOAT));
++                     pair_sampler(&sx, opcode.src[1].base.index[0].imm,
++                                  opcode.src[2].base.index[0].imm));
+ 
+             ureg_release_temporary(ureg, r0);
+          }
+@@ -2017,7 +2068,8 @@
+                                            opcode.saturate),
+                      sx.resources[opcode.src[1].base.index[0].imm].target,
+                      ureg_src(r0),
+-                     translate_src_operand(&sx, &opcode.src[2], OF_FLOAT));
++                     pair_sampler(&sx, opcode.src[1].base.index[0].imm,
++                                  opcode.src[2].base.index[0].imm));
+ 
+             ureg_release_temporary(ureg, r0);
+          }
+@@ -2047,7 +2099,8 @@
+                      translate_src_operand(&sx, &opcode.src[0], OF_FLOAT),
+                      translate_src_operand(&sx, &opcode.src[3], OF_FLOAT),
+                      translate_src_operand(&sx, &opcode.src[4], OF_FLOAT),
+-                     translate_src_operand(&sx, &opcode.src[2], OF_FLOAT));
++                     pair_sampler(&sx, opcode.src[1].base.index[0].imm,
++                                  opcode.src[2].base.index[0].imm));
+          }
+          else {
+             struct ureg_src srcreg[5];
+@@ -2085,7 +2138,8 @@
+                                            opcode.saturate),
+                      sx.resources[opcode.src[1].base.index[0].imm].target,
+                      ureg_src(r0),
+-                     translate_src_operand(&sx, &opcode.src[2], OF_FLOAT));
++                     pair_sampler(&sx, opcode.src[1].base.index[0].imm,
++                                  opcode.src[2].base.index[0].imm));
+ 
+             ureg_release_temporary(ureg, r0);
+          }
+diff --color -u -r a/src/gallium/frontends/d3d10umd/State.h b/src/gallium/frontends/d3d10umd/State.h
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -126,6 +126,12 @@
+    struct pipe_sampler_view *cb_sviews[PIPE_SHADER_TYPES][SHADER_MAX_CB_VIEWS];
+    unsigned cb_bound_mask[PIPE_SHADER_TYPES];           /* where ours are bound now */
+    struct pipe_sampler_view *cb_bound[PIPE_SHADER_TYPES][16];
++   /* moose-ripple: units where a (texture, sampler) pair of the bound shader put another
++    * view or sampler than the Direct3D slot of that number has (UpdateTexPairs) */
++   unsigned pair_view_mask[PIPE_SHADER_TYPES];
++   unsigned pair_samp_mask[PIPE_SHADER_TYPES];
++   struct pipe_sampler_view *pair_view[PIPE_SHADER_TYPES][32];
++   void *pair_samp[PIPE_SHADER_TYPES][32];
+ 
+    unsigned max_dual_source_render_targets;
+    
+@@ -147,6 +153,7 @@
+ 
+ /* moose-ripple: before each draw (Shader.cpp) */
+ void UpdateCbViews(Device *pDevice);
++void UpdateTexPairs(Device *pDevice, bool bind);
+ 
+ 
+ static inline Device *

@@ -1,0 +1,60 @@
+Direct3D 10: stream output starts at the offset given with its target. The offset was
+dropped and every pass wrote from the buffer's start; a program that writes one part
+behind another (SubD10: one kind of patch behind the other) had the first part
+overwritten. The target is now made at that offset.
+
+diff --color -u -r a/src/gallium/frontends/d3d10umd/Shader.cpp b/src/gallium/frontends/d3d10umd/Shader.cpp
+--- a/src/gallium/frontends/d3d10umd/Shader.cpp
++++ b/src/gallium/frontends/d3d10umd/Shader.cpp
+@@ -1180,6 +1180,11 @@
+ 
+    assert(SOTargets + ClearTargets <= PIPE_MAX_SO_BUFFERS);
+ 
++   /* moose-ripple: what the context is told per target: 0 "from the target's start", -1 "go
++    * on where it stopped". The byte offset itself is in the target (below). */
++   unsigned so_offsets[PIPE_MAX_SO_BUFFERS];
++   memset(so_offsets, 0, sizeof so_offsets);
++
+    for (i = 0; i < SOTargets; ++i) {
+       Resource *resource = CastResource(phResource[i]);
+       struct pipe_resource *buffer = CastPipeResource(phResource[i]);
+@@ -1195,18 +1200,27 @@
+           * off the end of the buffer after a few frames: a new target each time. */
+          const bool restart = !pOffsets || pOffsets[i] != (UINT)-1;
+ 
++         /* moose-ripple: an offset other than 0 is where in the buffer the output starts
++          * (SubD10 writes one kind of patch behind the other). It was dropped, so the second
++          * pass wrote over the first: the target starts there. */
++         unsigned start = (pOffsets && pOffsets[i] != (UINT)-1) ? pOffsets[i] : 0;
++         if (start >= buffer_size) {
++            start = 0;
++         }
++         so_offsets[i] = restart ? 0 : (unsigned)-1;
++
+          if (restart) {
+             resource->so_vertices = 0;
+          }
+          if (!so_target || restart ||
+              so_target->buffer != buffer ||
+-             so_target->buffer_size != buffer_size) {
++             so_target->buffer_size != buffer_size - start) {
+             if (so_target) {
+                pipe_so_target_reference(&so_target, NULL);
+             }
+             so_target = pipe->create_stream_output_target(pipe, buffer,
+-                                                          0,/*buffer offset*/
+-                                                          buffer_size);
++                                                          start,
++                                                          buffer_size - start);
+             resource->so_target = so_target;
+          }
+       }
+@@ -1238,7 +1252,7 @@
+ 
+    pDevice->so_count = set;
+    pipe->set_stream_output_targets(pipe, set, pDevice->so_targets,
+-                                   pOffsets);
++                                   so_offsets);
+ }
+ 
+ 

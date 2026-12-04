@@ -1,0 +1,19 @@
+Direct3D 10: SV_VertexID is sent as the vertex id the host renderer knows (the one that
+includes the base vertex). The other one made the host answer "unsupported system value"
+and the shader read nothing. The two differ only in an indexed draw with a base vertex.
+
+diff --color -u -r a/src/gallium/frontends/d3d10umd/ShaderTGSI.c b/src/gallium/frontends/d3d10umd/ShaderTGSI.c
+--- a/src/gallium/frontends/d3d10umd/ShaderTGSI.c
++++ b/src/gallium/frontends/d3d10umd/ShaderTGSI.c
+@@ -358,7 +358,10 @@
+    case D3D10_SB_NAME_INSTANCE_ID:
+       return TGSI_SEMANTIC_INSTANCEID;
+    case D3D10_SB_NAME_VERTEX_ID:
+-      return TGSI_SEMANTIC_VERTEXID_NOBASE;
++      /* moose-ripple: the host renderer knows only the vertex id that includes the base
++       * vertex ("unsupported system value" for the other, and the shader then read
++       * nothing). The two differ only in an indexed draw with a base vertex. */
++      return TGSI_SEMANTIC_VERTEXID;
+    case D3D10_SB_NAME_VIEWPORT_ARRAY_INDEX:
+       return TGSI_SEMANTIC_VIEWPORT_INDEX;
+    case D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX:

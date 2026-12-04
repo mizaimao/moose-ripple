@@ -1,0 +1,135 @@
+Direct3D 10: sample instructions keep their texel offset on the path used with the host
+renderer. It was dropped there, so a shader that reads a texel's neighbours (Sample or
+Load with an offset) read one texel each time. HDRFormats10 averages its picture that
+way to find its brightness and came out far too bright.
+
+diff --color -u -r a/src/gallium/frontends/d3d10umd/ShaderTGSI.c b/src/gallium/frontends/d3d10umd/ShaderTGSI.c
+--- a/src/gallium/frontends/d3d10umd/ShaderTGSI.c
++++ b/src/gallium/frontends/d3d10umd/ShaderTGSI.c
+@@ -1839,6 +1839,54 @@
+                  src, num_src);
+ }
+ 
++/* moose-ripple: the sample instructions of the path used with the host renderer (TEX, TXL,
++ * TXB, TXD, TXF) with the instruction's texel offset. It was dropped there, so a shader
++ * that reads the neighbours of a texel (Sample with an offset, as every downscale pass of
++ * HDRFormats10 does) read the same texel each time. */
++static void
++tex_emit_n(struct Shader_xlate *sx, struct Shader_opcode *opcode, unsigned tgsi_opcode,
++           struct ureg_dst dst, unsigned target, struct ureg_src *src, unsigned num_src)
++{
++   unsigned num_offsets = 0;
++   struct tgsi_texture_offset texoffsets;
++
++   memset(&texoffsets, 0, sizeof texoffsets);
++   if (opcode->imm_texel_offset.u ||
++       opcode->imm_texel_offset.v ||
++       opcode->imm_texel_offset.w) {
++      struct ureg_src offsetreg = ureg_imm3i(sx->ureg,
++                                             opcode->imm_texel_offset.u,
++                                             opcode->imm_texel_offset.v,
++                                             opcode->imm_texel_offset.w);
++      num_offsets = 1;
++      texoffsets.File = offsetreg.File;
++      texoffsets.Index = offsetreg.Index;
++      texoffsets.SwizzleX = offsetreg.SwizzleX;
++      texoffsets.SwizzleY = offsetreg.SwizzleY;
++      texoffsets.SwizzleZ = offsetreg.SwizzleZ;
++   }
++   ureg_tex_insn(sx->ureg, tgsi_opcode, &dst, 1, (enum tgsi_texture_type)target,
++                 TGSI_RETURN_TYPE_UNKNOWN, &texoffsets, num_offsets, src, num_src);
++}
++
++static void
++tex_emit2(struct Shader_xlate *sx, struct Shader_opcode *opcode, unsigned tgsi_opcode,
++          struct ureg_dst dst, unsigned target, struct ureg_src coord,
++          struct ureg_src sampler)
++{
++   struct ureg_src src[2] = { coord, sampler };
++   tex_emit_n(sx, opcode, tgsi_opcode, dst, target, src, 2);
++}
++
++static void
++tex_emit4(struct Shader_xlate *sx, struct Shader_opcode *opcode, unsigned tgsi_opcode,
++          struct ureg_dst dst, unsigned target, struct ureg_src coord,
++          struct ureg_src ddx, struct ureg_src ddy, struct ureg_src sampler)
++{
++   struct ureg_src src[4] = { coord, ddx, ddy, sampler };
++   tex_emit_n(sx, opcode, tgsi_opcode, dst, target, src, 4);
++}
++
+ typedef void (*unary_ureg_func)(struct ureg_program *ureg, struct ureg_dst dst,
+                                 struct ureg_src src);
+ static void
+@@ -2079,7 +2127,7 @@
+                   ureg_DECL_sampler(ureg, resource);
+             }
+ 
+-            ureg_TXF(ureg,
++            tex_emit2(&sx, &opcode, TGSI_OPCODE_TXF,
+                      tex_dst(&sx, &opcode),
+                      sx.resources[resource].target,
+                      translate_src_operand(&sx, &opcode.src[0], OF_FLOAT),
+@@ -2216,7 +2264,7 @@
+             assert(opcode.src[1].base.index_dim == 1);
+             assert(opcode.src[1].base.index[0].imm < SHADER_MAX_RESOURCES);
+ 
+-            ureg_TEX(ureg,
++            tex_emit2(&sx, &opcode, TGSI_OPCODE_TEX,
+                      tex_dst(&sx, &opcode),
+                      sx.resources[opcode.src[1].base.index[0].imm].target,
+                      translate_src_operand(&sx, &opcode.src[0], OF_FLOAT),
+@@ -2262,7 +2310,7 @@
+             /* XXX: Pass explicit Lod=0 in D3D10_SB_OPCODE_SAMPLE_C_LZ case.
+              */
+ 
+-            ureg_TEX(ureg,
++            tex_emit2(&sx, &opcode, TGSI_OPCODE_TEX,
+                      tex_dst(&sx, &opcode),
+                      shadow_target,
+                      ureg_src(r0),
+@@ -2323,7 +2371,7 @@
+             }
+ 
+             if (ref_mask == TGSI_WRITEMASK_Z) {
+-               ureg_TXL(ureg,
++               tex_emit2(&sx, &opcode, TGSI_OPCODE_TXL,
+                         tex_dst(&sx, &opcode),
+                         shadow_target,
+                         ureg_src(r0),
+@@ -2331,7 +2379,7 @@
+                                      opcode.src[2].base.index[0].imm));
+                tex_finish(&sx, &opcode);
+             } else {
+-               ureg_TEX(ureg,
++               tex_emit2(&sx, &opcode, TGSI_OPCODE_TEX,
+                         tex_dst(&sx, &opcode),
+                         shadow_target,
+                         ureg_src(r0),
+@@ -2372,7 +2420,7 @@
+                      ureg_writemask(r0, TGSI_WRITEMASK_W),
+                      translate_src_operand(&sx, &opcode.src[3], OF_FLOAT));
+ 
+-            ureg_TXL(ureg,
++            tex_emit2(&sx, &opcode, TGSI_OPCODE_TXL,
+                      tex_dst(&sx, &opcode),
+                      sx.resources[opcode.src[1].base.index[0].imm].target,
+                      ureg_src(r0),
+@@ -2401,7 +2449,7 @@
+             assert(opcode.src[1].base.index_dim == 1);
+             assert(opcode.src[1].base.index[0].imm < SHADER_MAX_RESOURCES);
+ 
+-            ureg_TXD(ureg,
++            tex_emit4(&sx, &opcode, TGSI_OPCODE_TXD,
+                      tex_dst(&sx, &opcode),
+                      sx.resources[opcode.src[1].base.index[0].imm].target,
+                      translate_src_operand(&sx, &opcode.src[0], OF_FLOAT),
+@@ -2442,7 +2490,7 @@
+                      ureg_writemask(r0, TGSI_WRITEMASK_W),
+                      translate_src_operand(&sx, &opcode.src[3], OF_FLOAT));
+ 
+-            ureg_TXB(ureg,
++            tex_emit2(&sx, &opcode, TGSI_OPCODE_TXB,
+                      tex_dst(&sx, &opcode),
+                      sx.resources[opcode.src[1].base.index[0].imm].target,
+                      ureg_src(r0),

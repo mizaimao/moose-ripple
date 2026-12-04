@@ -2436,7 +2436,11 @@ driver has no remedy; what makes QEMU deliver them late is not shown.
 
 Stack dumps of the main thread inside CPU test 2 (1,700 of them, debugger attached): 23% in
 the copy of vertex data into upload buffers, 8% in giving allocations back to Windows, 6%
-waiting at the buffer cache's size limit, 7% in shader code writing that is left. The test
+waiting at the buffer cache's size limit. (An earlier reading of these dumps gave 7% to
+shader code writing: that came from old return addresses lower on the stack. Counted in the
+driver, the vertex shader for transformed vertices has its code written for 8,654 of 1.24
+million draws in the test, and at the instruction pointer the shader writer is 2 dumps in
+1,700.) The test
 makes about 1.7 million copies of 45 KB on average (76 GB) into 28,000 to 41,000 buffers of
 1 MB that are created and destroyed. QEMU's main thread stands at 100% through both CPU tests
 while the host's graphics card is at 6 to 13%: the host's side of every draw is the tighter
@@ -2446,6 +2450,105 @@ Tried and not kept: the last 16 copies of a frame remembered by a hash of their 
 draw of the same data uses the buffer again. A third of the draws repeat (800,809 of 2.5
 million), but they are the small ones (576 bytes on average, 0.6% of the bytes), and the hash
 over every copy costs more than they save: 37.2 frames a second against 41.0 and 41.7.
+
+### Deep Freeze with `ioeventfd=on`: where the guest's processors wait (3 Dec)
+
+3DMark06 on Windows 7, first host alone, one run each, frame rates from the driver's timing
+report over each test's 256-frame blocks (tick clock 100% in Deep Freeze in every run):
+
+| run | Return to Proxycon | Firefly Forest | Canyon Flight | Deep Freeze |
+| --- | ---: | ---: | ---: | ---: |
+| `ioeventfd=on` | 38.0 | 28.4 | 37.5 | 51.0 |
+| off | 37.5 | 28.2 | 40.1 | 56.3 |
+| `ioeventfd=on`, release kernel driver | 36.9 | 26.6 | 39.7 | 50.8 |
+
+`tools/win7-debug/rig/exittime.sh` times every stay of a guest processor outside guest mode,
+from the kernel's `kvm_exit` to the next `kvm_entry`, by the port or device register it left
+for (`exitwatch.sh` runs it for 8 seconds in every 30 through a run). In Deep Freeze, per
+second of real time, all four processors added:
+
+| left for | `ioeventfd=on` | off |
+| --- | --- | --- |
+| read of the virtio GPU's interrupt status register | 52 to 56 times, 10.5 to 12.8 ms each: 590 to 670 ms | 49 to 54 times, 10.7 to 13.8 ms each: 580 to 670 ms |
+| read of the clock's port 0x71 | 2,047 times: 160 to 220 ms | 2,047 times: 130 to 200 ms |
+| notification of the control queue | none (the host's kernel takes it) | 154 to 697 times: 360 to 670 ms |
+
+The status register is read by the line interrupt's handler, once a frame. QEMU raises the
+interrupt when the first of the buffers it holds is finished and goes on drawing the next
+ones with its lock held; the read waits for that lock, with the processor at device
+interrupt level. The other three graphics tests show the same (440 to 720 ms a second).
+
+With `ioeventfd=on` the guest waits less and the test is slower, so the guest's waiting does
+not decide the frame rate here: QEMU's drawing thread is at 100% of a processor in both runs.
+
+Four trial kernel drivers (three rows; the fourth is the first form of the third) against
+the release driver, `ioeventfd=on`, one run each, the same afternoon. None is kept.
+
+| kernel driver | Return to Proxycon | Firefly Forest | Canyon Flight | Deep Freeze | tick clock |
+| --- | ---: | ---: | ---: | ---: | --- |
+| release | 36.9 | 26.6 | 39.7 | 50.8 | 98 to 100% |
+| a nudge every 2 ms, not every half millisecond | 39.0 | 26.3 | 37.4 | 52.1 | 97 to 100% |
+| control queue looked at by a 1 ms timer, its interrupt off | 39.8 | not comparable | 38.1 | 47.6 | 30% in the first test, which ran 348 s for 104 |
+| the work thread never takes the fine timer | 36.0 | 26.5 | 37.4 | 49.5 | 97 to 100% |
+
+- The nudge rate is not what the gap comes from, and neither is the timer rate: without the
+  driver's fine timer the clock interrupts at the benchmark's own 1,024 a second (2,048 reads
+  of port 0x71 a second, not 4,096) and Deep Freeze is no faster.
+- Without the interrupt the status register is no longer read (under 10 ms a second), and
+  the whole wait moves to the clock's port 0x71: 540 to 790 ms a second, and the tick clock
+  loses two ticks in three in the first test. The message interrupt failed the same way on
+  2 Dec (tick clock 72%). The processor that takes the GPU's line interrupt does the waiting
+  for QEMU; when it does not, the clock's acknowledgements do, and ticks are lost. So the
+  status register read stays, and the message interrupt stays off, on a host like this one.
+- A first form of that trial, with the work thread looking at the queue, stood still in the
+  first test: the work thread itself waits for room in a full ring, which only its own look
+  would have made.
+
+None of these driver changes closes the gap between `ioeventfd=on` and off in Deep Freeze. What is left
+is on the host: how QEMU's drawing thread spends its time in the two cases, which needs a
+host with a profiler.
+
+### Vertex shader constants are most of 3DMark03's command stream, and not its cost (3 Dec)
+
+Counted with a trial build (render calls and their bytes, constant sets asked and sent), one
+untimed 3DMark03 run on Windows 7 with `ioeventfd=on`:
+
+| Test | Command bytes | Of them vertex shader constants | Bytes a set |
+|---|---|---|---|
+| Wings of Fury | 777 MB | 238 MB (31%) | 125 |
+| Battle of Proxycon | 7.61 GB | 6.98 GB (92%) | 2,355 |
+| Troll's Lair | 7.65 GB | 6.93 GB (91%) | 2,171 |
+| Mother Nature | 6.41 GB | 5.97 GB (93%) | 3,552 |
+
+Pixel shader constants are 2 to 9 MB a test; the CPU tests send no vertex constants. A second
+count: of the rows sent, 30% differ from the set before in Battle of Proxycon and Troll's
+Lair and 11% in Mother Nature, and the changed rows are spread over the whole set; fewer
+than one set in ten equals one of the 32 sent before it. So a set cannot be shortened to
+"the rows that changed" or recalled from a short memory without a per-row protocol.
+
+Two timed runs, the host alone, then asked what these bytes cost. Frames a second by the
+performance counter (`testrate.pl`); the driver before, in earlier runs of the same day, gave
+the range in the last column:
+
+| Test | Probe: sets cut to 8 rows | Constants in a bound buffer | Before |
+|---|---|---|---|
+| Wings of Fury | 341.1 | 326.4 | 319 to 350 |
+| Battle of Proxycon | 203.0 | 177.6 | 179 to 201 |
+| Troll's Lair | 136.8 | 152.5 | 155 to 161 |
+| Mother Nature | 153.7 | 159.7 | 187 to 197 |
+
+- **The probe** cut every vertex set to 8 rows (wrong pictures on purpose): Battle of
+  Proxycon's stream fell from 5.9 GB to 1.36 GB and its rate stayed at the top of the range it
+  had before. That is the most any way of sending fewer constant bytes could give there. (The
+  other tests' pictures were too wrong to compare: the geometry filled the screen.)
+- **The real change** put a translated vertex shader's constants into the upload buffer and
+  bound that place as constant buffer 1, so that the stream names 16 bytes where it carried
+  2.3 to 3.6 KB. The pictures were right (looked at over VNC every 5 s, no host renderer
+  error), and no test gained; Mother Nature was 15% below the earlier range, which one run
+  without a same-evening run of the old driver does not prove to be a loss.
+
+The change is not in the driver. The bytes of the stream are cheap next to what each draw
+costs on the host, which a host without a profiler cannot break down further.
 
 ## Clip planes, Fetch4 and points on Windows 7 (2026-11-25)
 

@@ -1,0 +1,42 @@
+Direct3D 10: every error the driver reports to the runtime is written to the driver's log,
+with the function that reports it. A program that gives up at start often does so on one
+of these, and nothing said which call it was.
+
+diff --color -u -r a/src/gallium/frontends/d3d10umd/State.h b/src/gallium/frontends/d3d10umd/State.h
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -40,6 +40,7 @@
+ #include <d3dukmdt.h>
+ #include "gdikmt_d3dddi.h"
+ #include "ShaderParse.h"
++#include "RippleLog.h"
+ 
+ #define SUPPORT_MSAA 0
+ #define SUPPORT_D3D10_1 0
+@@ -187,13 +188,25 @@
+ 
+ 
+ static inline void
+-SetError(D3D10DDI_HDEVICE hDevice, HRESULT hr)
++SetErrorQuiet(D3D10DDI_HDEVICE hDevice, HRESULT hr)
+ {
+    if (FAILED(hr)) {
+       Device *pDevice = CastDevice(hDevice);
+       pDevice->UMCallbacks.pfnSetErrorCb(pDevice->hRTCoreLayer, hr);
+    }
+ }
++
++/* moose-ripple: every error handed to the runtime is written to the driver's log with the
++ * function that reports it. A program that gives up at start often does so on one of
++ * these, and without the line nothing said which call it was. */
++#define SetError(hDevice, hr) \
++   do { \
++      HRESULT ripple_hr_ = (hr); \
++      if (FAILED(ripple_hr_)) \
++         ripple_logf("d3d10: %s reports error 0x%08lx to the runtime", __func__, \
++                     (unsigned long)ripple_hr_); \
++      SetErrorQuiet((hDevice), ripple_hr_); \
++   } while (0)
+ 
+ 
+ struct Resource

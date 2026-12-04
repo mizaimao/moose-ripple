@@ -1,0 +1,227 @@
+Direct3D 10: clip distances are counted by component and switched on. A shader output
+register holds up to four clip distances (float3 SV_ClipDistance is three); the frontend
+counted registers, so the host declared an array of one and refused a geometry shader that
+read the others (FixedFuncEMU of the DirectX SDK). And nothing told the driver to clip by
+them: Gallium clips by the distances its rasterizer state names, Direct3D 10 by all a
+shader writes. The count is now four for each register (the host renderer reads all four
+of a register in a geometry shader), and the draw binds the rasterizer state with as many
+distances switched on as the last shader before the rasterizer writes. Cull distances are
+left as they were.
+
+diff --color -u -r a/src/gallium/frontends/d3d10umd/Draw.cpp b/src/gallium/frontends/d3d10umd/Draw.cpp
+--- a/src/gallium/frontends/d3d10umd/Draw.cpp
++++ b/src/gallium/frontends/d3d10umd/Draw.cpp
+@@ -189,6 +189,31 @@
+ 
+    /* moose-ripple: constant buffers past the host's limit (Shader_cb_views) */
+    UpdateCbViews(pDevice);
++
++   /* moose-ripple: the clip distances of the last shader before the rasterizer are all in
++    * force in Direct3D 10. A hardware driver clips by those the rasterizer state names. */
++   RasterizerState *rs = pDevice->rasterizer;
++   if (rs) {
++      const Shader *last = pDevice->bound_shaders[PIPE_SHADER_GEOMETRY];
++      if (!last) {
++         last = pDevice->bound_vs;
++      }
++      const unsigned planes = last && last->state.tokens ? last->clip_planes : 0;
++      if (planes != pDevice->rasterizer_clip) {
++         struct pipe_context *pipe = pDevice->pipe;
++         void *handle = rs->handle;
++         if (planes) {
++            if (!rs->clip_handle[planes - 1]) {
++               struct pipe_rasterizer_state state = rs->state;
++               state.clip_plane_enable = (1u << planes) - 1;
++               rs->clip_handle[planes - 1] = pipe->create_rasterizer_state(pipe, &state);
++            }
++            handle = rs->clip_handle[planes - 1];
++         }
++         pipe->bind_rasterizer_state(pipe, handle);
++         pDevice->rasterizer_clip = planes;
++      }
++   }
+ }
+ 
+ 
+diff --color -u -r a/src/gallium/frontends/d3d10umd/Rasterizer.cpp b/src/gallium/frontends/d3d10umd/Rasterizer.cpp
+--- a/src/gallium/frontends/d3d10umd/Rasterizer.cpp
++++ b/src/gallium/frontends/d3d10umd/Rasterizer.cpp
+@@ -235,6 +235,8 @@
+    state.line_width = 1.0f;
+    state.line_rectangular = 0;
+ 
++   pRasterizerState->state = state;
++   memset(pRasterizerState->clip_handle, 0, sizeof pRasterizerState->clip_handle);
+    pRasterizerState->handle = pipe->create_rasterizer_state(pipe, &state);
+ }
+ 
+@@ -260,6 +262,16 @@
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    RasterizerState *pRasterizerState = CastRasterizerState(hRasterizerState);
+ 
++   Device *pDevice = CastDevice(hDevice);
++   if (pDevice->rasterizer == pRasterizerState) {
++      pDevice->rasterizer = NULL;
++      pDevice->rasterizer_clip = 0;
++   }
++   for (unsigned i = 0; i < 8; ++i) {
++      if (pRasterizerState->clip_handle[i]) {
++         pipe->delete_rasterizer_state(pipe, pRasterizerState->clip_handle[i]);
++      }
++   }
+    pipe->delete_rasterizer_state(pipe, pRasterizerState->handle);
+ }
+ 
+@@ -282,6 +294,11 @@
+ 
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    void *state = CastPipeRasterizerState(hRasterizerState);
++
++   /* moose-ripple: the draw switches the clip distances on (ResolveState) */
++   Device *pDevice = CastDevice(hDevice);
++   pDevice->rasterizer = CastRasterizerState(hRasterizerState);
++   pDevice->rasterizer_clip = 0;
+ 
+    pipe->bind_rasterizer_state(pipe, state);
+ }
+diff --color -u -r a/src/gallium/frontends/d3d10umd/Shader.cpp b/src/gallium/frontends/d3d10umd/Shader.cpp
+--- a/src/gallium/frontends/d3d10umd/Shader.cpp
++++ b/src/gallium/frontends/d3d10umd/Shader.cpp
+@@ -40,6 +40,7 @@
+ #include "Format.h"
+ 
+ #include "tgsi/tgsi_ureg.h"
++#include "tgsi/tgsi_scan.h"
+ #include "util/u_gen_mipmap.h"
+ #include "util/u_sampler.h"
+ #include "util/format/u_format.h"
+@@ -65,6 +66,31 @@
+    return pShaderResourceView->handle;
+ }
+ 
++/* moose-ripple: how many clip distances a vertex or geometry shader writes. Direct3D 10
++ * clips by every one of them; Gallium wants them switched on in the rasterizer state. */
++static unsigned
++ShaderClipPlanes(const struct tgsi_token *tokens)
++{
++   struct tgsi_shader_info info;
++   unsigned written = 0;
++
++   if (!tokens) {
++      return 0;
++   }
++   tgsi_scan_shader(tokens, &info);
++   if (info.properties[TGSI_PROPERTY_NUM_CULLDIST_ENABLED]) {
++      /* with cull distances the property is the exact number (ShaderTGSI.c) */
++      return MIN2(info.properties[TGSI_PROPERTY_NUM_CLIPDIST_ENABLED], 8);
++   }
++   for (unsigned i = 0; i < info.num_outputs; ++i) {
++      if (info.output_semantic_name[i] == TGSI_SEMANTIC_CLIPDIST) {
++         written += util_bitcount(info.output_usagemask[i] & 0xf);
++      }
++   }
++   return MIN2(written, 8);
++}
++
++
+ /*
+  * ----------------------------------------------------------------------
+  *
+@@ -682,6 +708,7 @@
+    pShader->state.tokens = Shader_tgsi_translate(pCode, pShader->output_mapping,
+                                                  &pShader->cb_views);
+ 
++   pShader->clip_planes = ShaderClipPlanes(pShader->state.tokens);
+    pShader->handle = pipe->create_vs_state(pipe, &pShader->state);
+ 
+ }
+@@ -823,6 +850,7 @@
+    pShader->state.tokens = Shader_tgsi_translate(pShaderCode, pShader->output_mapping,
+                                                  &pShader->cb_views);
+ 
++   pShader->clip_planes = ShaderClipPlanes(pShader->state.tokens);
+    pShader->handle = pipe->create_gs_state(pipe, &pShader->state);
+ }
+ 
+@@ -996,6 +1024,7 @@
+                                                     &pShader->cb_views);
+    }
+    pShader->output_resolved = (pShader->state.tokens != NULL);
++   pShader->clip_planes = ShaderClipPlanes(pShader->state.tokens);
+ 
+    for (unsigned i = 0; i < pData->NumEntries; ++i) {
+       CONST D3D10DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY* pOutputStreamDecl =
+diff --color -u -r a/src/gallium/frontends/d3d10umd/ShaderTGSI.c b/src/gallium/frontends/d3d10umd/ShaderTGSI.c
+--- a/src/gallium/frontends/d3d10umd/ShaderTGSI.c
++++ b/src/gallium/frontends/d3d10umd/ShaderTGSI.c
+@@ -277,6 +277,7 @@
+    } clip_distance_mapping[2], cull_distance_mapping[2];
+    uint num_clip_distances_declared;
+    uint num_cull_distances_declared;
++   uint clip_components;   /* moose-ripple: clip distances, counted by component */
+ 
+    struct Shader_call *calls;
+    uint num_calls;
+@@ -2432,14 +2433,29 @@
+                opcode.dst[0].base.index[0].imm;
+             sx.clip_distance_mapping[numcliporcull].tgsi = numcliporcull;
+             if (opcode.dcl_siv_name == D3D10_SB_NAME_CLIP_DISTANCE) {
++               /* moose-ripple: a register holds up to four clip distances (float3
++                * SV_ClipDistance is three); this counted registers. Without cull
++                * distances the number is four for each register: the host renderer reads
++                * all four of a register in a geometry shader, and those the shader does
++                * not write are never switched on (ResolveState). */
++               const unsigned mask =
++                  opcode.dst[0].mask >> D3D10_SB_OPERAND_4_COMPONENT_MASK_SHIFT;
+                ++sx.num_clip_distances_declared;
++               sx.clip_components += (mask & 1) + ((mask >> 1) & 1) +
++                                     ((mask >> 2) & 1) + ((mask >> 3) & 1);
+                /* re-emit should be safe... */
+                ureg_property(ureg, TGSI_PROPERTY_NUM_CLIPDIST_ENABLED,
+-                             sx.num_clip_distances_declared);
++                             sx.num_cull_distances_declared ?
++                             sx.clip_components :
++                             4 * sx.num_clip_distances_declared);
+             } else {
+                ++sx.num_cull_distances_declared;
+                ureg_property(ureg, TGSI_PROPERTY_NUM_CULLDIST_ENABLED,
+                              sx.num_cull_distances_declared);
++               if (sx.num_clip_distances_declared) {
++                  ureg_property(ureg, TGSI_PROPERTY_NUM_CLIPDIST_ENABLED,
++                                sx.clip_components);
++               }
+             }
+          } else if (0 && opcode.dcl_siv_name == D3D10_SB_NAME_CULL_DISTANCE) {
+             sx.cull_distance_mapping[sx.num_cull_distances_declared].d3d =
+diff --color -u -r a/src/gallium/frontends/d3d10umd/State.h b/src/gallium/frontends/d3d10umd/State.h
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -74,6 +74,8 @@
+    unsigned serial;
+    void *so_vs_handle;
+    unsigned so_vs_serial;
++   /* moose-ripple: how many clip distances the shader writes (vertex and geometry) */
++   unsigned clip_planes;
+ };
+ 
+ struct Query;
+@@ -111,6 +113,8 @@
+    unsigned so_count;
+    struct Resource *draw_so_resource;
+    unsigned shader_serial;
++   struct RasterizerState *rasterizer;   /* the one set now */
++   unsigned rasterizer_clip;             /* clip distances switched on in what is bound */
+    void *so_vs_bound;   /* the vertex shader variant bound now, if one is */
+    Shader *bound_empty_gs;
+    Shader *bound_vs;
+@@ -331,6 +335,10 @@
+ struct RasterizerState
+ {
+    void *handle;
++   /* moose-ripple: the same state with the first 1 to 8 clip distances switched on, made
++    * when a shader that writes that many is drawn with */
++   struct pipe_rasterizer_state state;
++   void *clip_handle[8];
+ };
+ 
+ 

@@ -1,0 +1,28 @@
+Direct3D 10: a present shows an sRGB back buffer's values as stored. The present blit named
+the back buffer by its sRGB format and the screen by its plain one, and the host converts
+in a blit with an sRGB format on either side: every program with an sRGB back buffer (the
+DirectX SDK samples' default) came out too dark. Against Microsoft's reference rasterizer:
+BasicHLSL10's background 0 64 64 instead of 0 137 137. Both sides are now named by their
+linear formats, so the values are copied.
+
+diff --color -u -r a/src/gallium/frontends/d3d10umd/DxgiFns.cpp b/src/gallium/frontends/d3d10umd/DxgiFns.cpp
+--- a/src/gallium/frontends/d3d10umd/DxgiFns.cpp
++++ b/src/gallium/frontends/d3d10umd/DxgiFns.cpp
+@@ -350,11 +350,15 @@
+    memset(&info, 0, sizeof info);
+    info.src.resource = src;
+    info.src.level = src_level;
+-   info.src.format = src->format;
++   /* moose-ripple: a present shows the stored values as they are. With an sRGB format on
++    * either side the host converts in the blit, and a picture drawn into an sRGB back
++    * buffer came out dark (its values were made linear on the way to the screen): both
++    * sides are named by their linear formats. */
++   info.src.format = util_format_linear(src->format);
+    u_box_3d(0, 0, (int)src_layer, src_width, src_height, 1, &info.src.box);
+    info.dst.resource = dst;
+    info.dst.level = dst_level;
+-   info.dst.format = dst->format;
++   info.dst.format = util_format_linear(dst->format);
+    u_box_3d((int)Blt->DstLeft, (int)Blt->DstTop, (int)dst_layer, dst_width, dst_height, 1,
+             &info.dst.box);
+    info.mask = PIPE_MASK_RGBA;
