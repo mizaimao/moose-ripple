@@ -30,12 +30,14 @@ Dashboard widget sets off the ripple, drawn by the Mac's GPU.*
 | Guest | Benchmark | GeForce 9600 GT | moose-ripple on Intel UHD 630 | Of the card |
 |---|---|---:|---:|---:|
 | Windows 98 SE | 3DMark03 | 33,348 | 32,170 | 96% |
+| Windows XP SP3 | 3DMark03 | 33,348 | 31,993 | 96% |
 
 The same PC, a Core i9-9900K: a real GeForce 9600 GT (2008) passed through to a Windows XP VM,
-against a Windows 98 SE VM with one virtual CPU on moose-ripple, drawn by the host's integrated
-Intel UHD 630. 3DMark03 at its defaults (1024x768), measured on 3 December 2026 with the
+against Windows 98 SE and Windows XP VMs, each with one virtual CPU, on moose-ripple, drawn by
+the host's integrated Intel UHD 630. 3DMark03 at its defaults (1024x768), measured on 3 December 2026 with the
 drivers on the `windows` branch, which are newer than the latest release. Per-scene
-numbers: [Windows 95, 98 and Me on the `windows` branch](https://github.com/mizaimao/moose-ripple/blob/windows/README.md#windows-95-98-and-me-guests).
+numbers on the `windows` branch: [Windows 95, 98 and Me](https://github.com/mizaimao/moose-ripple/blob/windows/README.md#windows-95-98-and-me-guests) and
+[Windows 2000 and XP](https://github.com/mizaimao/moose-ripple/blob/windows/README.md#windows-2000-and-xp-guests).
 The other systems follow once their numbers are final.
 
 ## How it works
