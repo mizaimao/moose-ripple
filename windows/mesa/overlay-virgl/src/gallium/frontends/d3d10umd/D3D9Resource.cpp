@@ -3903,8 +3903,17 @@ D3D9Lock(HANDLE hDevice, D3DDDIARG_LOCK *data)
          data->pSurfData = sub->data + offset;
          data->Pitch = 0;
          data->SlicePitch = 0;
+         if (!data->Flags.ReadOnly) {
+            if (sub->notify_only_locked && sub->notify_only_write) {
+               sub->notify_only_first = MIN2(sub->notify_only_first, offset);
+               sub->notify_only_end = MAX2(sub->notify_only_end, offset + size);
+            } else {
+               sub->notify_only_first = offset;
+               sub->notify_only_end = offset + size;
+            }
+         }
          sub->notify_only_locked = true;
-         sub->notify_only_write = !data->Flags.ReadOnly;
+         sub->notify_only_write = sub->notify_only_write || !data->Flags.ReadOnly;
          sub->notify_only_full_mip_chain = false;
          return S_OK;
       }
@@ -4244,6 +4253,24 @@ D3D9UploadWatchedBuffer(D3D9Device *device, D3D9Resource *resource, size_t size)
    return S_OK;
 }
 
+/* A notify-only lock of a buffer named the bytes the program writes. When nothing else of the
+ * buffer waits to be sent, send those bytes alone. False: the caller sends the whole buffer. */
+static bool
+D3D9UploadNotifiedRange(D3D9Device *device, D3D9Resource *resource, D3D9SubResource *sub)
+{
+   if (!device || !device->pipe || !device->pipe->buffer_subdata ||
+       !resource->pipe_resource || resource->pipe_resource->target != PIPE_BUFFER ||
+       sub->cpu_dirty || !sub->data || D3D9PoolNeedsReadback(resource->pool))
+      return false;
+   const unsigned first = sub->notify_only_first, end = sub->notify_only_end;
+   if (first >= end || end > sub->size || (first == 0 && end == sub->size))
+      return false;
+   device->pipe->buffer_subdata(device->pipe, resource->pipe_resource,
+                                PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE,
+                                first, end - first, sub->data + first);
+   return true;
+}
+
 HRESULT APIENTRY
 D3D9Unlock(HANDLE hDevice, const D3DDDIARG_UNLOCK *data)
 {
@@ -4266,9 +4293,11 @@ D3D9Unlock(HANDLE hDevice, const D3DDDIARG_UNLOCK *data)
              subresource_index == 0 && D3D9HasContiguousMipData(resource));
          if (full_mip_chain)
             D3D9MarkMipChainCpuDirty(resource);
+         else if (D3D9UploadNotifiedRange(device, resource, sub))
+            ;
          else
             sub->cpu_dirty = true;
-         if (resource->pipe_resource &&
+         if (resource->pipe_resource && (full_mip_chain || sub->cpu_dirty) &&
              !(full_mip_chain ?
                D3D9UploadDirtyTextureSubResources(device, resource) :
                D3D9UploadSubResource(device, resource, subresource_index)))
@@ -4276,6 +4305,7 @@ D3D9Unlock(HANDLE hDevice, const D3DDDIARG_UNLOCK *data)
       }
       sub->notify_only_locked = false;
       sub->notify_only_write = false;
+      sub->notify_only_first = sub->notify_only_end = 0;
       sub->notify_only_full_mip_chain = false;
       return S_OK;
    }
