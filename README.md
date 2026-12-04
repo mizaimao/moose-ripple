@@ -254,8 +254,10 @@ is the guest it is developed and measured on.
   between are rendered and not shown, as with vsync off.
 - **Not yet:** speed where the guest's one processor is the limit, which is every scene above
   (game test 1 and the CPU tests reach 47 to 73 percent of the card); shader model 3.0; a
-  Windows desktop over 8 MB of video memory (1600x1200 at 32 bits is the largest); Direct3D 8
-  and 9 on Windows 95 and Windows Me, which are not tested. Few games have been
+  Windows desktop over 8 MB of video memory (1600x1200 at 32 bits is the largest). On Windows
+  Me the driver's checks, the pixel tests, 3DMark 2001 SE and the Quake III demo pass; on
+  Windows 95 the Quake III demo stops after loading its map, and 3DMark 2001 SE and 3DMark03
+  need a DirectX newer than 8.0a, the last for Windows 95. Few games have been
   run: seven demos of the time through OpenGL and Direct3D 7 (Quake III Arena, Unreal
   Tournament, Half-Life: Uplink, Serious Sam, Expendable, Re-Volt, Tomb Raider: The Last
   Revelation). Direct3D 8 and 9 have been run with the benchmarks above and the pixel tests

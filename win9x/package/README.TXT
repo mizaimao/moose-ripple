@@ -4,8 +4,16 @@ Windows 95 OSR2.5, Windows 98 Second Edition and Windows Me
 Install or update
 
 1. Configure the VM with QEMU's virtio-vga-gl display and enable host 3D
-   acceleration. Attach the ISO as a CD or extract the ZIP to a folder
-   Windows can read. Both contain the same eight files.
+   acceleration. Where you write QEMU's arguments yourself, add
+   ioeventfd=on to that device (-device virtio-vga-gl,ioeventfd=on):
+   without it the guest's clock loses time while the host draws, and
+   the driver then waits for every display update. Give the VM a
+   Pentium II or newer processor model (QEMU's -cpu pentium2,
+   pentium3 or later); RIPPLEGL.DLL stops at its first draw on an
+   older one. If the guest uses no USB device, give the VM no USB
+   controller: Windows 98's USB driver also makes its clock lose time.
+   Attach the ISO as a CD or extract the ZIP to a folder Windows can
+   read. Both contain the same eight files.
 2. In Control Panel > System > Device Manager, find the PCI display
    adapter with vendor ID 1AF4 and device ID 1050. If a fresh installation
    shows only generic VGA and there is no PCI bus under System devices,
@@ -33,7 +41,9 @@ default: pixel shaders 1.1 to 1.3 and 2.0, vertex shaders 1.1 and 2.0
 (without flow control), fixed-function vertex processing on the GPU,
 DXT, cube, volume and bump map textures. Programs need Microsoft's
 DirectX 8.1 runtime, or DirectX 9.0c (December 2006 is the last that
-installs on Windows 98 and Me) for Direct3D 9.
+installs on Windows 98 and Me) for Direct3D 9. On Windows 95 the last
+runtime is DirectX 8.0a, so programs that ask for 8.1 or 9 (3DMark 2001
+SE and 3DMark03, for example) do not install there.
 
 To go back to the behaviour of earlier releases, where the DirectX
 runtime processes vertices itself and drives the Direct3D 7 interface,
@@ -51,7 +61,8 @@ DirectDraw and Direct3D acceleration need DirectX 7 or later. With the
 DirectX 6.1 that ships with Windows 98 SE, DirectDraw offers no video
 memory or page flipping. On Windows 98 SE and Me, install DirectX 9.0c
 (December 2006) and restart. On Windows 95 OSR2.5, install DirectX 7 or
-8.1 and restart; it also supplies DirectInput and MSVCRT.DLL. The
+8.0a (the last for Windows 95) and restart; it also supplies DirectInput
+and MSVCRT.DLL. The
 Internet Explorer 4 installation included with OSR2.5 also supplies
 MSVCRT.DLL for OpenGL. OpenGL itself needs no DirectX.
 
@@ -82,19 +93,32 @@ Unreal Tournament, Half-Life: Uplink, Serious Sam, Expendable, Re-Volt,
 Tomb Raider: The Last Revelation) and the project's own pixel tests,
 which are compared with Microsoft's reference rasterizer.
 
-Not tested: Direct3D 8 and 9 on Windows 95 and Windows Me, and
-Direct3D 8 and 9 games (those paths have run benchmarks and tests
-only). Most games of the time have not been tried.
+Windows Me, tested for this release: the driver's own checks, the
+Quake III Arena demo and 3DMark 2001 SE, every test drawing; the pixel
+tests passed there with the build of 3 December (Direct3D 9 125 of 125,
+Direct3D 8 52 of 52 against the reference rasterizer).
+
+Windows 95 OSR2.5, tested for this release: the driver's own checks,
+OpenGL, DirectDraw and Direct3D 7, and the Direct3D 8 pixel tests with
+DirectX 8.0a (51 of 52 on 2 December; the last case needs 8.1). Known
+there: the Quake III Arena demo starts and draws its menu, but its
+timedemo stops with "Disconnected from server" right after the map
+loads (also with the previous Windows 95 build; the cause is not
+known), and a DirectDraw program's switch to a 16-bit mode fails.
+
+Not tested: Direct3D 8 and 9 games (those paths have run benchmarks and
+tests only). Most games of the time have not been tried.
 
 Speed: 3DMark03 3.1.3 at its defaults on a Windows 98 SE guest with one
 processor and 256 MB, frames a second on a Core i9-9900K with Intel
-UHD 630 (a GeForce 9600 GT in a Windows XP guest in brackets): game
-tests 289.0, 197.9, 176.2, 205.9 (974.0, 290.6, 194.9, 163.1), CPU tests
-189.2 and 31.7 (462.7, 101.4), 25698 3DMarks (33348). The guest's one
-processor is the limit in every scene, not the host's GPU. The display
-is updated about 57 times a second; frames in between are rendered and
-not shown, as with vsync off. docs/win9x/directdraw.md has the whole
-check.
+UHD 630, ioeventfd=on and no USB controller (a GeForce 9600 GT in a
+Windows XP guest in brackets): game tests 627.7, 242.2, 205.2, 231.7
+(974.0, 290.6, 194.9, 163.1), CPU tests 340.1 and 47.8 (462.7, 101.4),
+32170 3DMarks (33348). The guest's one processor is the limit in game
+test 1 and the CPU tests, not the host's GPU. The display is updated
+about 57 times a second; frames in between are rendered and not shown,
+as with vsync off. docs/win9x/display-driver.md and directdraw.md have
+the checks behind these figures.
 
 Known gaps: no shader model 3.0; no Windows desktop over 8 MB of video
 memory (1600x1200 at 32 bits is the largest); Direct3D 8 programs
