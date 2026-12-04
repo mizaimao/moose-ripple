@@ -2496,6 +2496,33 @@ all rows together, look at the host: QEMU's main thread asleep on the GPU
 holds QEMU's lock, and the guest stands still at its next port access.
 `psample` names the system call its samples are in (`PSAMPLE call`).
 
+### Requests without I/O request packets (December 2026)
+
+The display driver reaches the miniport with `EngDeviceIoControl`, and Windows completes each
+such I/O request packet with a kernel APC to the calling thread. On XP's ACPI APIC HAL an APC
+is asked for with an interrupt the processor sends itself: a read, a write and a read of the
+local APIC's command register and an end-of-interrupt write. Under KVM on a host processor
+without APIC virtualization each of those leaves the guest (EPT violation with an emulated
+access), plus one poll call from QEMU's patch ROM: six exits a request. Measured with KVM's
+trace events on the test rig in 3DMark03: 11,290 such interrupts a second in CPU test 2, 8.4%
+of the time in those exits.
+
+So the miniport hands out its request routine (`IOCTL_RB2K_DIRECT`, `direct_call` in
+`rb2kmp.c`: the same `start_io` under the same lock), and `rb_miniport()` in `display.c`
+calls it for the Direct3D and DirectDraw requests. A request with input only or output only
+passes the caller's buffer; one with both is copied through one small buffer, as the I/O
+manager does for a buffered request, and goes the old way when it is over 1,024 bytes. Mode
+setting, memory mapping, the cursor and OpenGL still use request packets.
+
+After it: 3 such interrupts a second in CPU test 2; 3DMark03 31,915 to 32,235, Wings of Fury
+626.9 to 667.5, CPU test 1 259.6 to 297.6, CPU test 2 45.4 to 47.2, the rest unchanged.
+Not explained: Wings of Fury keeps about 10,700 of these interrupts a second after the
+change, so they have another source there. How to count them: `kvm_apic` events with
+`apic_write APIC_ICR = 0x4003d` (vector 0x3d is the APC level, 0x41 the DPC level).
+
+The clock is not a cost on XP: the ACPI timer is read about 720 times a second and the RTC
+2,048 times in 3DMark03, the timer chip and the HPET never.
+
 Baseline, a 7.7-minute benchmark run: the caches never replaced an entry
 (268 fragment shaders made in all), so host shaders were not remade per
 draw. The guest spent 295 s in DrawPrimitives2, 238 s of it in draw requests

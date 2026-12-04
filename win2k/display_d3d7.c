@@ -383,9 +383,9 @@ static ULONG flush_draws(ULONG reason)
         RB2K_D7_DRAWS_AT at;
         at.queue = drawQueue;
         at.bytes = drawQueueBytes;
-        error = EngDeviceIoControl(d->miniport, IOCTL_RB2K_D3D7_DRAWS_AT, &at, sizeof(at), NULL, 0, &written);
+        error = rb_miniport(d, IOCTL_RB2K_D3D7_DRAWS_AT, &at, sizeof(at), NULL, 0, &written);
     } else
-        error = EngDeviceIoControl(d->miniport, IOCTL_RB2K_D3D7_DRAWS, drawQueue, drawQueueBytes, NULL, 0, &written);
+        error = rb_miniport(d, IOCTL_RB2K_D3D7_DRAWS, drawQueue, drawQueueBytes, NULL, 0, &written);
     end = cycles();
     d->d7draw.drawTicks += end - start;
     ++d->d7draw.drawRequests;
@@ -411,7 +411,7 @@ static ULONG miniport(DISPLAY *d, ULONG code, PVOID in, ULONG inSize, PVOID out,
 {
     flush_draws(RbBatchRequest);
     *written = 0;
-    return EngDeviceIoControl(d->miniport, code, in, inSize, out, outSize, written);
+    return rb_miniport(d, code, in, inSize, out, outSize, written);
 }
 
 static BOOL request(DISPLAY *d, ULONG code, PVOID in, ULONG inSize, PVOID out, ULONG outSize)
@@ -6901,7 +6901,7 @@ ULONG rb_d7_stats(DISPLAY *d, ULONG bytes, PVOID out)
     if (d->d7.nativeEnabled) {
         RB2K_D3D7_COMPLETED completed;
         ULONG written = 0;
-        if (EngDeviceIoControl(d->miniport, IOCTL_RB2K_D3D7_COMPLETED, NULL, 0,
+        if (rb_miniport(d, IOCTL_RB2K_D3D7_COMPLETED, NULL, 0,
                                &completed, sizeof(completed), &written) || written != sizeof(completed)) {
             EngReleaseSemaphore(d->ddLock);
             EngReleaseSemaphore(registry);

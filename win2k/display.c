@@ -393,6 +393,43 @@ ULONG DrvEscape(SURFOBJ *surface, ULONG code, ULONG inSize, PVOID in,
     return 1;
 }
 
+enum { DirectBufferBytes = 1024 };
+
+ULONG rb_miniport(DISPLAY *display, ULONG code, PVOID in, ULONG inSize, PVOID out, ULONG outSize, ULONG *written)
+{
+    UCHAR buffer[DirectBufferBytes];
+    ULONG status;
+    if (!display->directState) {
+        RB2K_DIRECT direct;
+        ULONG returned = 0;
+        display->directState = 2;
+        if (!EngDeviceIoControl(display->miniport, IOCTL_RB2K_DIRECT, NULL, 0, &direct, sizeof(direct), &returned) &&
+            returned == sizeof(direct) && direct.call) {
+            display->directContext = direct.context;
+            display->directCall = direct.call;
+            display->directState = 1;
+        }
+    }
+    if (display->directState != 1) return EngDeviceIoControl(display->miniport, code, in, inSize, out, outSize, written);
+    *written = 0;
+    /* A request with input only or output only uses the caller's buffer as it is (the miniport
+     * does not write into input it returns nothing for). */
+    if (!outSize) return display->directCall(display->directContext, code, in, inSize, 0, written);
+    if (!inSize) {
+        status = display->directCall(display->directContext, code, out, 0, outSize, written);
+        if (*written > outSize) *written = outSize;
+        return status;
+    }
+    if (inSize > sizeof(buffer) || outSize > sizeof(buffer))
+        return EngDeviceIoControl(display->miniport, code, in, inSize, out, outSize, written);
+    /* Both: one buffer, as the I/O manager gives a buffered request. */
+    RtlCopyMemory(buffer, in, inSize);
+    status = display->directCall(display->directContext, code, buffer, inSize, outSize, written);
+    if (*written > outSize) *written = outSize;
+    if (*written) RtlCopyMemory(out, buffer, *written);
+    return status;
+}
+
 static DRVFN callbacks[] = {
     { INDEX_DrvGetModes, (PFN)DrvGetModes },
     { INDEX_DrvEnablePDEV, (PFN)DrvEnablePDEV },
