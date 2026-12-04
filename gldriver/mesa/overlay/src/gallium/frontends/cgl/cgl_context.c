@@ -339,7 +339,8 @@ direct_again(struct ripple_cgl_context *ctx)
  * format asked for, and programs of the time draw into them (Blender saves and restores window
  * contents there). Mesa has none; Mesa patch 0017 lets a window-system framebuffer name its
  * color attachment slots 0..3 as GL_AUX0..3, and they are filled here: RGBA8 renderbuffers,
- * which Mesa resizes with the drawable. The drawable's depth and stencil buffers are shared. */
+ * which Mesa resizes with the drawable. The drawable's depth and stencil buffers are shared,
+ * unless the pixel format asked for their own (below). */
 static void
 attach_aux_buffers(struct ripple_cgl_context *ctx)
 {
@@ -368,6 +369,32 @@ attach_aux_buffers(struct ripple_cgl_context *ctx)
             break;
          }
          _mesa_attach_and_own_rb(fb, BUFFER_COLOR0 + i, rb);
+         added = true;
+      }
+      /* Depth and stencil buffers of their own (kCGLPFAAuxDepthStencil, issue 325): one
+       * renderbuffer for each auxiliary buffer in slot 4 + i, which Mesa patch 0018 binds as
+       * the depth and stencil buffer while the draw buffer is GL_AUXi. Only where the drawable
+       * has a depth or stencil buffer itself. */
+      GLenum ds = !ctx->pf.aux_depth_stencil || !ctx->visual.depth_stencil_format ? GL_NONE :
+                  ctx->pf.stencil_bits ? GL_DEPTH24_STENCIL8 :
+                  ctx->pf.depth_bits > 16 ? GL_DEPTH_COMPONENT24 : GL_DEPTH_COMPONENT16;
+      for (unsigned i = 0; ds != GL_NONE && i < n; i++) {
+         if (!fb->Attachment[BUFFER_COLOR0 + i].Renderbuffer ||
+             fb->Attachment[BUFFER_COLOR4 + i].Renderbuffer)
+            continue;
+         struct gl_renderbuffer *rb = CALLOC_STRUCT(gl_renderbuffer);
+         if (!rb)
+            break;
+         _mesa_init_renderbuffer(rb, 0);
+         rb->InternalFormat = ds;
+         rb->NumSamples = rb->NumStorageSamples = ctx->visual.samples;
+         if (fb->Width && fb->Height && !rb->AllocStorage(gl, rb, ds, fb->Width, fb->Height)) {
+            _mesa_reference_renderbuffer(&rb, NULL);
+            ripple_gl_skip("auxiliary buffers' own depth and stencil asked, shared given",
+                           "no storage");
+            break;
+         }
+         _mesa_attach_and_own_rb(fb, BUFFER_COLOR4 + i, rb);
          added = true;
       }
       if (added)

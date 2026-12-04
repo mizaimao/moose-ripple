@@ -109,6 +109,7 @@ _Static_assert(offsetof(struct gld_pixel_format, display_mask) == 0x30, "pixel f
 #define GLD_FLAG_FALLBACK       (1u << 7)    /* inferred: can stand in as fallback renderer */
 #define GLD_FLAG_ACCELERATED    (1u << 8)
 #define GLD_FLAG_COMPLIANT      (1u << 10)
+#define GLD_FLAG_AUX_DEPTH_STENCIL (1u << 11) /* pixel formats: kCGLPFAAuxDepthStencil (found by trial) */
 #define GLD_FLAG_QUARTZ_EXTREME (1u << 12)    /* Apple's drivers set it; documented by VMsvga2 */
 #define GLD_FLAG_PBUFFER        (1u << 13)
 #define GLD_FLAG_GPU_VERTEX     (1u << 14)
@@ -362,7 +363,7 @@ gldChoosePixelFormat(struct gld_pixel_format **out, const uint32_t *attrs)
    uint32_t flags = GLD_FLAG_ACCELERATED | GLD_FLAG_COMPLIANT | GLD_FLAG_ROBUST;
    uint32_t buffer_mode = 0, depth = 0, stencil = 0, aux = 0, mask = lib_display_mask;
    uint32_t sample_buffers = 0, samples = 0;
-   bool minimum = false, ok = true, sample_alpha = false, over_max = false;
+   bool minimum = false, ok = true, sample_alpha = false, over_max = false, aux_ds = false;
 
    if (ripple_gld_dbg_file()) {
       fprintf(ripple_gld_dbg_file(), "RippleGLDriver: gldChoosePixelFormat attrs:");
@@ -389,13 +390,10 @@ gldChoosePixelFormat(struct gld_pixel_format **out, const uint32_t *attrs)
       case kCGLPFAStencilSize:  stencil = *++a; ok = stencil <= 8; break;
       /* Auxiliary buffers (Blender 2.49, Halo, Call of Duty 2): up to 4, given as
        * renderbuffers on the drawable's framebuffer (cgl_context.c, Mesa patch 0017; issue
-       * 303). Their own depth and stencil buffers are not given: the drawable's are shared,
-       * and asking for them counts as a skip. */
+       * 303), with depth and stencil buffers of their own when asked (Cinebench R11.5; Mesa
+       * patch 0018, issue 325), else sharing the drawable's. */
       case kCGLPFAAuxBuffers:   aux = *++a; break;
-      case kCGLPFAAuxDepthStencil:
-         ripple_gl_skip("auxiliary buffers' own depth and stencil asked, shared given",
-                        "kCGLPFAAuxDepthStencil");
-         break;
+      case kCGLPFAAuxDepthStencil: aux_ds = true; break;
       case kCGLPFAAccumSize:    ok = *++a == 0; break;
       /* Multisampling (issue 325): kCGLPFASamples is a lower bound; more than the renderer's
        * maximum is no match, as on any renderer, and not a skip (Cinebench R11.5 asks for 1 to
@@ -452,6 +450,12 @@ gldChoosePixelFormat(struct gld_pixel_format **out, const uint32_t *attrs)
       aux = 4;
    }
    pf->aux_buffers = (uint16_t)aux;
+   /* Auxiliary buffers with depth and stencil of their own: OpenGL drops a node without this
+    * flag when the program asked for them. It then wants a fallback renderer for the format
+    * unless the node says it can be one itself; Apple's software renderer has no such format,
+    * and without the fallback bit the whole choice came back empty (VM 210, 2026-12-04). */
+   if (aux && aux_ds)
+      pf->flags |= GLD_FLAG_AUX_DEPTH_STENCIL | GLD_FLAG_FALLBACK;
    if (sample_buffers) {
       /* A sample buffer with no count named: the fewest samples there are (a guess at what
        * Apple's renderers give; not checked against one). */
@@ -671,6 +675,7 @@ gldCreateContext(struct gld_context **out, const struct gld_pixel_format *pf,
    rpf.stencil_bits = pf->stencil_mode & kCGL8Bit ? 8 : 0;
    rpf.double_buffer = pf->buffer_mode == kCGLDoubleBufferBit;
    rpf.aux_buffers = pf->aux_buffers;
+   rpf.aux_depth_stencil = (pf->flags & GLD_FLAG_AUX_DEPTH_STENCIL) != 0;
    rpf.samples = pf->sample_buffers ? pf->samples : 0;   /* issue 325 */
 
    if (shared)

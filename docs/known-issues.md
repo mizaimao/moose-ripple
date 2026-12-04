@@ -415,20 +415,23 @@ affected: the depth test works. `gl-feature-check depth` shows it.
 
 **Workaround.** None. No program is known yet that needs it.
 
-## KI-20: Auxiliary buffers share the drawable's depth buffer
+## KI-20: No multisampling, and auxiliary buffers shared the drawable's depth buffer (fixed after 0.6.2)
 
-GitHub issue: [#325](https://github.com/mizaimao/moose-ripple/issues/325). Found on 2026-11-27.
+GitHub issue: [#325](https://github.com/mizaimao/moose-ripple/issues/325). Found on 2026-11-27,
+fixed on 2026-12-04.
 
-**Symptom.** A program that asks for auxiliary buffers with their own depth and stencil
-buffers (`kCGLPFAAuxDepthStencil`) gets the auxiliary buffers, but they share the drawable's
-depth and stencil. Cinebench R11.5 asks for it; its OpenGL test still passes its own picture
-check. The driver counts the request as a skip in its development builds.
+**Symptom.** A program that asked for a multisampled pixel format got none and drew without
+smoothing, and one that asked for auxiliary buffers with their own depth and stencil buffers
+(`kCGLPFAAuxDepthStencil`) got auxiliary buffers that shared the drawable's. Cinebench R11.5
+asks for both (132 counted skips in a run, none now).
 
-Multisampled pixel formats (`kCGLPFASampleBuffers`, `kCGLPFASamples` up to 8) are given since
-issue 325: the driver takes the nearest sample count the host has. A host without multisampled
-colour buffers gives none, and the driver counts that as a skip ("multisampling asked, the
-host has none"); a host with fewer samples than asked gives its most ("fewer samples than
-asked"). `kCGLPFASupersample` gets multisampling (also a skip). `gl-feature-check msaa` checks
-it.
+**Now.** Multisampled pixel formats (`kCGLPFASampleBuffers`, `kCGLPFASamples` up to 8) are
+given: the driver takes the nearest sample count the host has. A host without multisampled
+colour buffers (UTM on Apple silicon) gives none, and the driver counts that as a skip
+("multisampling asked, the host has none"); a host with fewer samples than asked gives its most
+("fewer samples than asked"). `kCGLPFASupersample` gets multisampling (also a skip). Each
+auxiliary buffer has depth and stencil buffers of its own when the pixel format asks for
+them. `gl-feature-check msaa` and `gl-feature-check auxdepth` check both.
 
-**Workaround.** None needed for the programs tried so far.
+**Left.** `glReadPixels` of depth or stencil values while the read buffer is an auxiliary
+buffer with its own returns the drawable's values (counted as a skip; no program known).
