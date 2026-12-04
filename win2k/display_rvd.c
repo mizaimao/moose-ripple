@@ -19,7 +19,7 @@ void rb_rvd_init(void)
 static BOOL request(DISPLAY *d, RB2K_RVD_REQUEST *r, PVOID out, ULONG outSize)
 {
     ULONG returned = 0;
-    return !EngDeviceIoControl(d->miniport, IOCTL_RB2K_RVD, r, sizeof(*r), out, outSize, &returned) &&
+    return !rb_miniport(d, IOCTL_RB2K_RVD, r, sizeof(*r), out, outSize, &returned) &&
            returned == outSize;
 }
 
@@ -265,7 +265,7 @@ ULONG DrvDrawEscape(SURFOBJ *surface, ULONG code, CLIPOBJ *clip, RECTL *window,
     if (!out.count) return 1;
     bytes = FIELD_OFFSET(RB2K_GL_FRAME, rects) + out.count * sizeof(out.rects[0]);
     EngAcquireSemaphore(lock);
-    ok = EngDeviceIoControl(d->miniport, IOCTL_RB2K_GL_FRAME, &out, bytes, NULL, 0, &returned) == 0;
+    ok = rb_miniport(d, IOCTL_RB2K_GL_FRAME, &out, bytes, NULL, 0, &returned) == 0;
     /* The GPU desktop keeps its books in the GDI hooks. A desktop in guest memory has the
      * frame on the host only: that area of its page is read back when GDI next touches it
      * (rb_gl_cpu_access). */

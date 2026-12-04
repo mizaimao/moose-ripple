@@ -2511,14 +2511,18 @@ So the miniport hands out its request routine (`IOCTL_RB2K_DIRECT`, `direct_call
 `rb2kmp.c`: the same `start_io` under the same lock), and `rb_miniport()` in `display.c`
 calls it for the Direct3D and DirectDraw requests. A request with input only or output only
 passes the caller's buffer; one with both is copied through one small buffer, as the I/O
-manager does for a buffered request, and goes the old way when it is over 1,024 bytes. Mode
-setting, memory mapping, the cursor and OpenGL still use request packets.
+manager does for a buffered request, and goes the old way when it is over 1,024 bytes. The
+surface access requests of `display_rvd.c` (a lock of the screen or of a Direct3D 7 surface)
+and the OpenGL frame request go the same way. Mode setting, memory mapping, the cursor and
+the palette still use request packets.
 
-After it: 3 such interrupts a second in CPU test 2; 3DMark03 31,915 to 32,235, Wings of Fury
-626.9 to 667.5, CPU test 1 259.6 to 297.6, CPU test 2 45.4 to 47.2, the rest unchanged.
-Not explained: Wings of Fury keeps about 10,700 of these interrupts a second after the
-change, so they have another source there. How to count them: `kvm_apic` events with
-`apic_write APIC_ICR = 0x4003d` (vector 0x3d is the APC level, 0x41 the DPC level).
+After it: 9 such interrupts a second in CPU test 2 and 138 in Wings of Fury (10,546 before,
+nearly all of them surface access requests); 3DMark03 31,915 to 32,235, Wings of Fury 626.9
+to 667.5, CPU test 1 259.6 to 297.6, CPU test 2 45.4 to 47.2, the rest unchanged. Wings of
+Fury did not gain from its surface access requests (667.5 without them, 668.5 with): the
+guest's processor is halted 17% of the time there, waiting for the host. How to count them:
+`kvm_apic` events with `apic_write APIC_ICR = 0x4003d` (vector 0x3d is the APC level, 0x41
+the DPC level).
 
 The clock is not a cost on XP: the ACPI timer is read about 720 times a second and the RTC
 2,048 times in 3DMark03, the timer chip and the HPET never.
