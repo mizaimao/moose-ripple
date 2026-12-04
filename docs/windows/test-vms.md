@@ -659,3 +659,15 @@ title-bar drag stayed at 155 to 170 positions. How it was found: `tools/win7-deb
 
 This is for test guests on an emulated processor. A guest that runs on the host's own
 processor (VM 220, Hog) keeps Windows' default: there the switch of page tables is cheap.
+
+## Host renderer errors of a guest started by hand
+
+A guest started with `qm start` leaves QEMU's and the host renderer's messages in the host's
+journal. A QEMU started by a script with `-D FILE -daemonize` writes them to that file
+instead, and the journal stays empty: read the file after every run before saying that the
+host reported no error. The renderer names the command it refused ("failed to dispatch
+DRAW_VBO") but not why. Where the host's GL library is Mesa, `MESA_DEBUG=1
+MESA_LOG_FILE=/some/file` in the environment of that one QEMU adds the reason of every GL
+error ("GL_INVALID_OPERATION in glBeginTransformFeedback(no varyings to record)"); the
+start-up lines about texture formats are the renderer probing and mean nothing. The
+renderer's own `VREND_DEBUG` does nothing in a distribution build.

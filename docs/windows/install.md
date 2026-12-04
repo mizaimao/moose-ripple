@@ -27,9 +27,9 @@ Both systems also get Direct3D 10 where the host's renderer offers OpenGL 3.2
 or later (a Linux host with a desktop GPU). On a host that offers OpenGL ES
 (UTM on Apple silicon) there is no Direct3D 10, and Aero runs on the
 Direct3D 9 part. On Vista, Direct3D 10 is new and little tested: a triangle and
-texture updates in a test program, and one windowed sample of the DirectX SDK (CubeMapGS,
-which draws a cube map with a geometry shader). Two other samples run but do not
-show their picture yet (BasicHLSL10 a black window, ParticlesGS coloured noise); no game yet. On the test guest (Vista SP2
+texture updates in a test program, and two windowed samples of the DirectX SDK (BasicHLSL10, and CubeMapGS,
+which draws a cube map with a geometry shader). A third, ParticlesGS, runs but shows only
+its two emitters and none of the particles they stream out; no game yet. On the test guest (Vista SP2
 without the Platform Update) Windows refuses B8G8R8A8 and B8G8R8X8 textures in Direct3D 10
 before the driver is asked.
 
