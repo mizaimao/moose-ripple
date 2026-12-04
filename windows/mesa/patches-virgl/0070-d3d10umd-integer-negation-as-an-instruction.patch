@@ -1,0 +1,84 @@
+Direct3D 10: a negated source of an integer instruction is negated by an instruction of
+its own. The host renderer writes the minus of a negated source inside the cast of the
+register's bits, which negates it as a float: only the top bit flips, and -1 became
+0x80000001. SubD10 computes an index with such an add (2 - (i & 1)) in the shader that
+makes its tangent patches, so the patches around extraordinary vertices were lit wrongly.
+
+--- a/src/gallium/frontends/d3d10umd/ShaderTGSI.c
++++ b/src/gallium/frontends/d3d10umd/ShaderTGSI.c
+@@ -37,6 +37,7 @@
+ #include "pipe/p_state.h"
+ #include "tgsi/tgsi_ureg.h"
+ #include "tgsi/tgsi_dump.h"
++#include "tgsi/tgsi_info.h"
+ #include "RippleLog.h"
+ #include <stdlib.h>
+ #include <string.h>
+@@ -1465,6 +1466,21 @@
+    return reg;
+ }
+ 
++/* moose-ripple: a negated source of an integer instruction. virglrenderer writes the minus
++ * inside the cast of the register's bits (floatBitsToInt(-temp)): a float negation, which
++ * only flips the top bit. SubD10 adds a negated integer and got 0x80000001 for -1. The
++ * negation is done by an instruction of its own, into a temporary. */
++static struct ureg_src
++int_negate(struct Shader_xlate *sx, struct ureg_src reg)
++{
++   if (!reg.Negate || reg.Absolute)
++      return reg;
++   struct ureg_dst t = insn_temp(sx);
++   reg.Negate = 0;
++   ureg_INEG(sx->ureg, t, reg);
++   return ureg_src(t);
++}
++
+ static uint
+ translate_resource_dimension(D3D10_SB_RESOURCE_DIMENSION dim)
+ {
+@@ -2035,8 +2051,8 @@
+          struct ureg_dst a = ureg_DECL_temporary(ureg);
+          struct ureg_dst b = ureg_DECL_temporary(ureg);
+          struct ureg_dst hi = a, lo = a;
+-         ureg_MOV(ureg, a, translate_src_operand(&sx, &opcode.src[0], OF_INT));
+-         ureg_MOV(ureg, b, translate_src_operand(&sx, &opcode.src[1], OF_INT));
++         ureg_MOV(ureg, a, int_negate(&sx, translate_src_operand(&sx, &opcode.src[0], OF_INT)));
++         ureg_MOV(ureg, b, int_negate(&sx, translate_src_operand(&sx, &opcode.src[1], OF_INT)));
+          if (want_hi)
+             hi = translate_dst_operand(&sx, &opcode.dst[0], opcode.saturate);
+          if (want_lo)
+@@ -2565,8 +2581,8 @@
+       case D3D10_SB_OPCODE_UDIV: {
+          struct ureg_dst src0 = ureg_DECL_temporary(ureg);
+          struct ureg_dst src1 = ureg_DECL_temporary(ureg);
+-         ureg_MOV(ureg, src0, translate_src_operand(&sx, &opcode.src[0], OF_UINT));
+-         ureg_MOV(ureg, src1, translate_src_operand(&sx, &opcode.src[1], OF_UINT));
++         ureg_MOV(ureg, src0, int_negate(&sx, translate_src_operand(&sx, &opcode.src[0], OF_UINT)));
++         ureg_MOV(ureg, src1, int_negate(&sx, translate_src_operand(&sx, &opcode.src[1], OF_UINT)));
+          /* moose-ripple: every operand is taken before either result is written: a source,
+           * or a destination's run-time index, may be the register the other result goes to */
+          const bool want_q = opcode.dst[0].base.type != D3D10_SB_OPERAND_TYPE_NULL;
+@@ -2592,8 +2608,8 @@
+          struct ureg_dst a = ureg_DECL_temporary(ureg);
+          struct ureg_dst b = ureg_DECL_temporary(ureg);
+          struct ureg_dst hi = a, lo = a;
+-         ureg_MOV(ureg, a, translate_src_operand(&sx, &opcode.src[0], OF_UINT));
+-         ureg_MOV(ureg, b, translate_src_operand(&sx, &opcode.src[1], OF_UINT));
++         ureg_MOV(ureg, a, int_negate(&sx, translate_src_operand(&sx, &opcode.src[0], OF_UINT)));
++         ureg_MOV(ureg, b, int_negate(&sx, translate_src_operand(&sx, &opcode.src[1], OF_UINT)));
+          if (want_hi)
+             hi = translate_dst_operand(&sx, &opcode.dst[0], opcode.saturate);
+          if (want_lo)
+@@ -3087,6 +3103,12 @@
+             /* Source operands. */
+             for (i = 0; i < opcode.num_src; i++) {
+                src[i] = translate_src_operand(&sx, &opcode.src[i], ox->format);
++               if (ox->tgsi_opcode < TGSI_OPCODE_LAST) {
++                  enum tgsi_opcode_type st =
++                     tgsi_opcode_infer_src_type((enum tgsi_opcode)ox->tgsi_opcode, i);
++                  if (st == TGSI_TYPE_SIGNED || st == TGSI_TYPE_UNSIGNED)
++                     src[i] = int_negate(&sx, src[i]);
++               }
+             }
+ 
+             /* Try to re-route output depth to Z channel. */
