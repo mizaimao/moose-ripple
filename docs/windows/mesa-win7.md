@@ -2374,6 +2374,79 @@ ports, three for each of 2,049 clock interrupts a second, and 600 to 800 the ACP
 68,000 to 216,000; that was another guest. A trace of this kind has to be limited to the
 guest's own threads (`set_event_pid`).
 
+### Vertex buffer unlocks in Wings of Fury, and a guest clock that does not hold (3 Dec)
+
+The timing report of a 3DMark03 run showed 1.2 to 1.9 ms of a 4.3 to 5.2 ms frame of Wings of
+Fury inside `Unlock`, nearly all of it in putting the write watch back on the vertex buffer's
+shadow (`ResetWriteWatch`): 36 microseconds a call in this guest, 30 to 80 calls a frame.
+
+- Naming only the written pages in that call gained nothing (236.2 against 238.5 frames a
+  second, the cost per call unchanged), so the cost is the call itself.
+- **Kept:** a lock that names a part of the buffer sends that part at the unlock and asks
+  neither which pages were written nor for the watch again. Every watched unlock of the game
+  tests names a part (944,022 in Wings of Fury; 8,851 unlocks without one in the whole run,
+  all in Troll's Lair). A second lock before the first unlock, and a lock that only reads, go
+  the old way.
+
+With it the guest draws faster than its tick clock can follow. The run's own figures are then
+wrong, so the gain is given in frames a second by the performance counter, over the blocks of
+the driver's timing report in which the test draws (`tools/win7-debug/rig/testrate.pl`; where
+the clock held, that is within 5% of the benchmark's figure). Four runs without the change
+and five with it, `ioeventfd=on`, one guest alone:
+
+| Test | without | with the change |
+|---|---|---|
+| Wings of Fury | 236 to 242 | 319 to 350 |
+| Battle of Proxycon | 183 to 190 | 179 to 201 |
+| Troll's Lair | 154 to 157 | 155 to 161 |
+| Mother Nature | 173 to 178 | 187 to 197 |
+
+Wings of Fury gains a third, Mother Nature about 8%; the other two do not change. (Four of the
+five runs with it also carried a trial described below or in the next section; none of them
+moved a game test out of these ranges. A first table here counted the loading pictures in,
+which run at over a thousand frames a second, and was too high.)
+
+**The tick clock.** In every run of this guest the tick clock stands at about half speed while
+a test loads and catches up afterwards (QEMU's `-rtc driftfix=slew`); over a whole game test
+it came to 96 to 100% before. With the change it was 73% over Wings of Fury, 64% over Troll's
+Lair and 10 to 340% later, and the benchmark printed 475 frames a second for Wings of Fury
+and 13.5 for CPU test 2. Read the tick clock's share of every test before quoting its figure.
+
+Tried against it: the kernel driver's tick clock check with a fine timer (`TickClockKeepsUp`)
+on every host instead of only where the processor is emulated. It gave the fine timer up once
+(500 ms of ticks in 1,546 ms); Wings of Fury then kept its clock (100%, 308.7 frames a second
+by the benchmark, 238.5 before the change) and both CPU tests did (160.6 and 39.8), but
+Troll's Lair still ran at 69%, and the game tests drew 0 to 10% fewer frames than with the
+fine timer. One run; not kept. The lost ticks are open.
+
+Also tried, in the test guest only: Hyper-V's timers in the processor flags
+(`hv_synic,hv_stimer`). Windows 7 starts with them and the clock is no better (94% over Wings
+of Fury, 69% over Troll's Lair). The tick comes from a timer that QEMU itself keeps (the
+real-time clock), and QEMU's main thread is the one that draws.
+
+Counted with `tools/win7-debug/rig/pioports.sh` in one more run: the guest acknowledges the
+real-time clock 1,800 times a second in Wings of Fury and 1,145 times in Troll's Lair, where
+2,048 are due with the driver's half-millisecond timer. And the timer rate the driver asks for
+is not what decides it: in the run with the kernel check the fine timer was given up during
+the first game test, and Troll's Lair, with only the program's own timer rate left, still ran
+at 69%. So the ticks are lost on the host's side while QEMU's main thread is busy, and the
+driver has no remedy; what makes QEMU deliver them late is not shown.
+
+### CPU test 2 after that: where the time is (3 Dec)
+
+Stack dumps of the main thread inside CPU test 2 (1,700 of them, debugger attached): 23% in
+the copy of vertex data into upload buffers, 8% in giving allocations back to Windows, 6%
+waiting at the buffer cache's size limit, 7% in shader code writing that is left. The test
+makes about 1.7 million copies of 45 KB on average (76 GB) into 28,000 to 41,000 buffers of
+1 MB that are created and destroyed. QEMU's main thread stands at 100% through both CPU tests
+while the host's graphics card is at 6 to 13%: the host's side of every draw is the tighter
+limit.
+
+Tried and not kept: the last 16 copies of a frame remembered by a hash of their bytes, so a
+draw of the same data uses the buffer again. A third of the draws repeat (800,809 of 2.5
+million), but they are the small ones (576 bytes on average, 0.6% of the bytes), and the hash
+over every copy costs more than they save: 37.2 frames a second against 41.0 and 41.7.
+
 ## Clip planes, Fetch4 and points on Windows 7 (2026-11-25)
 
 The clean-install check of release 0.4.0 ran Vista's screen-space pixel tests

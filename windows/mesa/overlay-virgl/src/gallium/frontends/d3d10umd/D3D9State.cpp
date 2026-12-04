@@ -10,6 +10,7 @@
 #include "D3D9Host.h"
 
 void d3dddi_log_allocation_totals(const char *when);
+void D3D9LogWatchedLocks(void);
 
 #include "util/u_gen_mipmap.h"
 
@@ -1579,6 +1580,7 @@ D3D9DestroyDevice(HANDLE hDevice)
     * allocations released by Gallium below. */
    device->gdi_device.base.runtime_destroying = true;
    d3dddi_log_allocation_totals("d3d9: device destroyed");
+   D3D9LogWatchedLocks();
 
    while (device->queries)
       D3D9DestroyQuery(device, device->queries);

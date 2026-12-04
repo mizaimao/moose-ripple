@@ -4013,6 +4013,12 @@ D3D9Lock(HANDLE hDevice, D3DDDIARG_LOCK *data)
          resource->watched_append = data->Flags.NoOverwrite && !data->Flags.Discard;
          if (data->Flags.Discard)
             resource->watched_discard = true;
+         /* not for a second lock before the unlock of the first (one unlock would send one
+          * part only), and not for a lock that only reads */
+         resource->watched_range = !sub->cpu_locked && !data->Flags.ReadOnly &&
+            data->Flags.RangeValid && box.width > 0 && (size_t)box.width < sub->size;
+         resource->watched_first = (size_t)box.x;
+         resource->watched_end = (size_t)box.x + (size_t)box.width;
          data->pSurfData = resource->watched_buffer + box.x;
          data->Pitch = data->SlicePitch = 0;
          sub->cpu_locked = true;
@@ -4148,6 +4154,17 @@ D3D9Lock(HANDLE hDevice, D3DDDIARG_LOCK *data)
  * copy left in the queue would land after later appends to the same page and undo them.
  * A lock with neither promise keeps the ordered copy, and so does every upload after it
  * until the next discard, so that none overtakes it. */
+static unsigned long long watched_unlocks_range, watched_unlocks_pages;
+
+void
+D3D9LogWatchedLocks(void)
+{
+   if (watched_unlocks_range || watched_unlocks_pages)
+      ripple_logf("d3d9: watched buffer unlocks: %llu of a named part, %llu by written pages",
+                  watched_unlocks_range, watched_unlocks_pages);
+   watched_unlocks_range = watched_unlocks_pages = 0;
+}
+
 static HRESULT
 D3D9UploadWatchedBuffer(D3D9Device *device, D3D9Resource *resource, size_t size)
 {
@@ -4158,7 +4175,20 @@ D3D9UploadWatchedBuffer(D3D9Device *device, D3D9Resource *resource, size_t size)
    size_t first = 0, end = size;
    const bool timed = D3D9TimesOn();
    unsigned long long start = timed ? D3D9TimesNow() : 0;
-   if (GetWriteWatch(0, base, size, pages, &count, &granularity) == 0 &&
+   /* A lock that named a part of the buffer wrote there and nowhere else: that part is
+    * sent, and the pages are neither asked for nor watched again. Each of the two questions
+    * is a system call, and putting the watch back cost 36 microseconds a time in a guest
+    * (Wings of Fury: 1.3 ms of a 4.3 ms frame for some 33 unlocks). */
+   const bool by_range = resource->watched_range && resource->watched_end <= size;
+   if (by_range) {
+      first = resource->watched_first;
+      end = resource->watched_end;
+      watched_unlocks_range++;
+   } else {
+      watched_unlocks_pages++;
+   }
+   if (by_range) {
+   } else if (GetWriteWatch(0, base, size, pages, &count, &granularity) == 0 &&
        count < ARRAYSIZE(pages)) {
       if (!count)
          return S_OK;
@@ -4207,7 +4237,8 @@ D3D9UploadWatchedBuffer(D3D9Device *device, D3D9Resource *resource, size_t size)
       resource->watched_ordered = true;
    if (timed)
       start = D3D9TimesNow();
-   ResetWriteWatch(base, size);
+   if (!by_range)
+      ResetWriteWatch(base, size);
    if (timed)
       D3D9TimesCallback(D3D9_TIMED_BUFFER_REWATCH, start);
    return S_OK;
