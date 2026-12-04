@@ -1,0 +1,30 @@
+Direct3D 10: a list of empty stream output targets means none. A program takes its
+targets away by setting empty ones, and the runtime does the same when it clears the
+state. The driver passed the list on with its count; the host renderer then began
+transform feedback at the next draw with a program that records nothing (GL_INVALID_OPERATION
+in glBeginTransformFeedback, "no varyings to record"), dropped that draw and drew nothing
+more for the device: a black or stale window in every DirectX SDK sample tried.
+
+--- a/src/gallium/frontends/d3d10umd/Shader.cpp
++++ b/src/gallium/frontends/d3d10umd/Shader.cpp
+@@ -1091,7 +1091,19 @@
+       return;
+    }
+ 
+-   pipe->set_stream_output_targets(pipe, SOTargets, pDevice->so_targets,
++   /* moose-ripple: only as many as are set. A program takes its targets away by setting a
++    * list of empty ones (and so does the runtime when it clears the state); passed on with
++    * that count, the host renderer took stream output for on and began transform feedback
++    * at the next draw, with a program that records nothing: a GL error, after which it
++    * drew nothing more for this device. */
++   unsigned set = 0;
++   for (i = 0; i < SOTargets; ++i) {
++      if (pDevice->so_targets[i]) {
++         set = i + 1;
++      }
++   }
++
++   pipe->set_stream_output_targets(pipe, set, pDevice->so_targets,
+                                    pOffsets);
+ }
+ 
