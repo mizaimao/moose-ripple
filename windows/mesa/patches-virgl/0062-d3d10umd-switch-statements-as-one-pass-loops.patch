@@ -1,0 +1,269 @@
+Direct3D 10: a switch statement is sent to the host as a loop that runs once. The host
+renderer has no switch ("failed to convert opcode") and such a shader was lost. Each label
+tests the value and opens a block that runs once a label has matched, so falling through
+works; default runs when no case value matches, wherever it stands; break leaves the
+loop; a continue meant for a loop around the switch sets a flag, leaves the one-pass loop
+and is done behind it.
+
+diff --color -u -r a/src/gallium/frontends/d3d10umd/ShaderTGSI.c b/src/gallium/frontends/d3d10umd/ShaderTGSI.c
+--- a/src/gallium/frontends/d3d10umd/ShaderTGSI.c
++++ b/src/gallium/frontends/d3d10umd/ShaderTGSI.c
+@@ -205,6 +205,9 @@
+    uint target;   /* TGSI_TEXTURE_x */
+ };
+ 
++#define SHADER_MAX_SWITCH_DEPTH 8
++#define SHADER_MAX_NEST 64
++
+ struct Shader_xlate {
+    struct ureg_program *ureg;
+ 
+@@ -266,7 +269,21 @@
+    struct ureg_dst tex_tmp;
+    bool tex_tmp_used;
+ 
++   /* moose-ripple: switch statements, see switch_begin(). */
+    struct {
++      struct ureg_dst val;      /* the value switched on */
++      struct ureg_dst fall;     /* all ones once a label has matched: the body runs */
++      struct ureg_dst nomatch;  /* all ones when no case value matches */
++      bool if_open;
++      bool had_continue;
++   } sw[SHADER_MAX_SWITCH_DEPTH];
++   unsigned sw_depth;
++   struct ureg_dst sw_cont;     /* all ones while a "continue" leaves a switch */
++   bool sw_cont_declared;
++   char nest[SHADER_MAX_NEST];  /* 'L' loop, 'S' switch, innermost last */
++   unsigned nest_depth;
++
++   struct {
+       bool declared;
+       uint writemask;
+       uint siv_name;
+@@ -1533,6 +1550,188 @@
+ }
+ 
+ 
++/* moose-ripple: the host renderer has no switch statement (it answers "failed to convert
++ * opcode" and the shader is lost), so a switch is sent as a loop that runs once:
++ *
++ *    switch (v)            val = v; fall = 0; nomatch = no case value equals v
++ *                          loop {
++ *    case a:                  fall |= (val == a); if (fall) {
++ *       ...; break;              ...; break;  (leaves the loop)
++ *    default:                 } fall |= nomatch; if (fall) {
++ *       ...                      ...
++ *    endswitch                } break; }
++ *
++ * Falling through works because fall stays set. A "continue" inside the switch, meant for
++ * a loop around it, sets a flag and leaves the one-pass loop; behind it the flag is
++ * tested and the continue done (or passed on outwards, for a switch within a switch). */
++static void
++nest_push(struct Shader_xlate *sx, char kind)
++{
++   if (sx->nest_depth < SHADER_MAX_NEST)
++      sx->nest[sx->nest_depth] = kind;
++   sx->nest_depth++;
++}
++
++static void
++nest_pop(struct Shader_xlate *sx)
++{
++   if (sx->nest_depth)
++      sx->nest_depth--;
++}
++
++static bool
++nest_innermost_is_switch(const struct Shader_xlate *sx)
++{
++   return sx->nest_depth && sx->nest_depth <= SHADER_MAX_NEST &&
++          sx->nest[sx->nest_depth - 1] == 'S';
++}
++
++static bool
++switch_begin(struct Shader_xlate *sx, const struct Shader_parser *parser,
++             struct Shader_opcode *opcode)
++{
++   struct ureg_program *ureg = sx->ureg;
++   struct Shader_parser ahead = *parser;
++   struct Shader_opcode next;
++   struct ureg_dst t;
++   unsigned depth = 0;
++   unsigned d = sx->sw_depth;
++
++   if (d >= SHADER_MAX_SWITCH_DEPTH)
++      return false;
++
++   sx->sw[d].val = ureg_DECL_temporary(ureg);
++   sx->sw[d].fall = ureg_DECL_temporary(ureg);
++   sx->sw[d].nomatch = ureg_DECL_temporary(ureg);
++   sx->sw[d].if_open = false;
++   sx->sw[d].had_continue = false;
++   if (!sx->sw_cont_declared) {
++      sx->sw_cont = ureg_DECL_temporary(ureg);
++      sx->sw_cont_declared = true;
++   }
++
++   ureg_MOV(ureg, ureg_writemask(sx->sw[d].val, TGSI_WRITEMASK_X),
++            ureg_scalar(translate_src_operand(sx, &opcode->src[0], OF_UINT),
++                        TGSI_SWIZZLE_X));
++   ureg_MOV(ureg, ureg_writemask(sx->sw[d].fall, TGSI_WRITEMASK_X), ureg_imm1u(ureg, 0));
++   ureg_MOV(ureg, ureg_writemask(sx->sw[d].nomatch, TGSI_WRITEMASK_X),
++            ureg_imm1u(ureg, ~0u));
++   ureg_MOV(ureg, ureg_writemask(sx->sw_cont, TGSI_WRITEMASK_X), ureg_imm1u(ureg, 0));
++
++   /* Read ahead to this switch's end for its case values. */
++   t = ureg_DECL_temporary(ureg);
++   while (Shader_parse_opcode(&ahead, &next)) {
++      bool end = false;
++
++      if (next.type == D3D10_SB_OPCODE_SWITCH) {
++         depth++;
++      } else if (next.type == D3D10_SB_OPCODE_ENDSWITCH) {
++         if (depth == 0)
++            end = true;
++         else
++            depth--;
++      } else if (next.type == D3D10_SB_OPCODE_CASE && depth == 0) {
++         ureg_USNE(ureg, ureg_writemask(t, TGSI_WRITEMASK_X),
++                   ureg_scalar(ureg_src(sx->sw[d].val), TGSI_SWIZZLE_X),
++                   ureg_scalar(translate_src_operand(sx, &next.src[0], OF_UINT),
++                               TGSI_SWIZZLE_X));
++         ureg_AND(ureg, ureg_writemask(sx->sw[d].nomatch, TGSI_WRITEMASK_X),
++                  ureg_scalar(ureg_src(sx->sw[d].nomatch), TGSI_SWIZZLE_X),
++                  ureg_scalar(ureg_src(t), TGSI_SWIZZLE_X));
++      }
++      Shader_opcode_free(&next);
++      if (end)
++         break;
++   }
++   ureg_release_temporary(ureg, t);
++
++   {
++      unsigned label = 0;
++      ureg_BGNLOOP(ureg, &label);
++   }
++   sx->sw_depth++;
++   nest_push(sx, 'S');
++   return true;
++}
++
++static void
++switch_label(struct Shader_xlate *sx, struct Shader_opcode *opcode)
++{
++   struct ureg_program *ureg = sx->ureg;
++   unsigned d = sx->sw_depth - 1;
++   unsigned label = 0;
++
++   if (sx->sw[d].if_open)
++      ureg_ENDIF(ureg);
++
++   if (opcode->type == D3D10_SB_OPCODE_CASE) {
++      struct ureg_dst t = ureg_DECL_temporary(ureg);
++      ureg_USEQ(ureg, ureg_writemask(t, TGSI_WRITEMASK_X),
++                ureg_scalar(ureg_src(sx->sw[d].val), TGSI_SWIZZLE_X),
++                ureg_scalar(translate_src_operand(sx, &opcode->src[0], OF_UINT),
++                            TGSI_SWIZZLE_X));
++      ureg_OR(ureg, ureg_writemask(sx->sw[d].fall, TGSI_WRITEMASK_X),
++              ureg_scalar(ureg_src(sx->sw[d].fall), TGSI_SWIZZLE_X),
++              ureg_scalar(ureg_src(t), TGSI_SWIZZLE_X));
++      ureg_release_temporary(ureg, t);
++   } else {
++      ureg_OR(ureg, ureg_writemask(sx->sw[d].fall, TGSI_WRITEMASK_X),
++              ureg_scalar(ureg_src(sx->sw[d].fall), TGSI_SWIZZLE_X),
++              ureg_scalar(ureg_src(sx->sw[d].nomatch), TGSI_SWIZZLE_X));
++   }
++
++   ureg_UIF(ureg, ureg_scalar(ureg_src(sx->sw[d].fall), TGSI_SWIZZLE_X), &label);
++   sx->sw[d].if_open = true;
++}
++
++static void
++switch_continue(struct Shader_xlate *sx)
++{
++   struct ureg_program *ureg = sx->ureg;
++
++   if (!nest_innermost_is_switch(sx)) {
++      ureg_CONT(ureg);
++      return;
++   }
++   sx->sw[sx->sw_depth - 1].had_continue = true;
++   ureg_MOV(ureg, ureg_writemask(sx->sw_cont, TGSI_WRITEMASK_X), ureg_imm1u(ureg, ~0u));
++   ureg_BRK(ureg);
++}
++
++static void
++switch_end(struct Shader_xlate *sx)
++{
++   struct ureg_program *ureg = sx->ureg;
++   unsigned d = sx->sw_depth - 1;
++   unsigned label = 0;
++
++   if (sx->sw[d].if_open)
++      ureg_ENDIF(ureg);
++   ureg_BRK(ureg);
++   ureg_ENDLOOP(ureg, &label);
++   nest_pop(sx);
++
++   if (sx->sw[d].had_continue) {
++      label = 0;
++      ureg_UIF(ureg, ureg_scalar(ureg_src(sx->sw_cont), TGSI_SWIZZLE_X), &label);
++      if (nest_innermost_is_switch(sx)) {
++         /* A switch within a switch: the outer one passes it on. */
++         sx->sw[d - 1].had_continue = true;
++         ureg_BRK(ureg);
++      } else {
++         ureg_MOV(ureg, ureg_writemask(sx->sw_cont, TGSI_WRITEMASK_X),
++                  ureg_imm1u(ureg, 0));
++         ureg_CONT(ureg);
++      }
++      ureg_ENDIF(ureg);
++   }
++
++   ureg_release_temporary(ureg, sx->sw[d].val);
++   ureg_release_temporary(ureg, sx->sw[d].fall);
++   ureg_release_temporary(ureg, sx->sw[d].nomatch);
++   sx->sw_depth--;
++}
++
+ /* moose-ripple: Direct3D 10 puts a swizzle on the texture operand of a sample or load, and
+  * the result reaches the destination through it ("sample r5, r6.yzyy, t0.zwxy, s0" gives
+  * r5.x the texture's z). The lookups below dropped it, so such a shader read every
+@@ -1743,7 +1942,28 @@
+       assert(opcode.type < D3D10_SB_NUM_OPCODES);
+       ox = &opcode_xlate[opcode.type];
+ 
++      if (opcode.type == D3D10_SB_OPCODE_LOOP)
++         nest_push(&sx, 'L');
++      else if (opcode.type == D3D10_SB_OPCODE_ENDLOOP)
++         nest_pop(&sx);
++
+       switch (opcode.type) {
++      case D3D10_SB_OPCODE_SWITCH:
++         if (!switch_begin(&sx, &parser, &opcode))
++            LOG_UNSUPPORTED(true);
++         break;
++      case D3D10_SB_OPCODE_CASE:
++      case D3D10_SB_OPCODE_DEFAULT:
++         if (sx.sw_depth)
++            switch_label(&sx, &opcode);
++         break;
++      case D3D10_SB_OPCODE_ENDSWITCH:
++         if (sx.sw_depth)
++            switch_end(&sx);
++         break;
++      case D3D10_SB_OPCODE_CONTINUE:
++         switch_continue(&sx);
++         break;
+       case D3D10_SB_OPCODE_EXP:
+          expand_unary_to_scalarf(ureg, ureg_EX2, &sx, &opcode);
+          break;
+@@ -2726,7 +2946,7 @@
+             ureg_RET(ureg);
+             break;
+          case D3D10_SB_OPCODE_CONTINUEC:
+-            ureg_CONT(ureg);
++            switch_continue(&sx);
+             break;
+          case D3D10_SB_OPCODE_CALLC: {
+             unsigned label = opcode.src[1].base.index[0].imm;
