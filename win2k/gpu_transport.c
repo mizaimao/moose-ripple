@@ -39,12 +39,15 @@ typedef struct { USHORT flags, index, ring[QueueEntries]; } AVAILABLE;
 typedef struct { ULONG id, length; } USED_ENTRY;
 typedef struct { USHORT flags, index; USED_ENTRY ring[QueueEntries]; } USED_RING;
 /* Each scene packet buffer holds one SUBMIT_3D packet and, at its end, the reply. */
-enum { FrameFirstDesc = 16 - 2*RB2K_D7_FLIGHT_SLOTS, FramePacketBytes = 262144,
-       FrameReplyOffset = FramePacketBytes - 64 };
+enum { FramePacketBytes = 262144, FrameReplyOffset = FramePacketBytes - 64 };
 /* Up to three requests that are sent together and not waited for (rb_gpu_async_begin): a descriptor
  * pair each, and one buffer that holds the requests and, behind them, the replies. */
-enum { AsyncFirstDesc = 16, AsyncRequests = 3, AsyncRequestBytes = 2560, AsyncBytes = 8192,
-       AsyncReplies = AsyncRequests * AsyncRequestBytes };
+enum { AsyncRequests = 3, AsyncFirstDesc = QueueEntries - 2*AsyncRequests, AsyncRequestBytes = 2560,
+       AsyncBytes = 8192, AsyncReplies = AsyncRequests * AsyncRequestBytes };
+/* The frame packets' descriptor pairs lie below those. A waited-for request with many extents
+ * reaches up into them from descriptor 0 and waits for the slots it covers (rb_gpu_request). */
+enum { FrameFirstDesc = AsyncFirstDesc - 2*RB2K_D7_FLIGHT_SLOTS };
+typedef char frames_leave_a_request[FrameFirstDesc >= 2 ? 1 : -1];
 typedef char async_fits[AsyncReplies + AsyncRequests * sizeof(struct virtio_gpu_ctrl_hdr) <= AsyncBytes &&
                         AsyncFirstDesc + 2 * AsyncRequests <= QueueEntries ? 1 : -1];
 typedef char frame_fits[sizeof(struct virtio_gpu_cmd_submit) + RB2K_D7_FRAME_WORDS*sizeof(ULONG) <= FrameReplyOffset ? 1 : -1];
@@ -378,8 +381,8 @@ VP_STATUS rb_gpu_cursor_command(RB2K_GPU *gpu, const void *request, ULONG bytes)
     return submit_chain(gpu, CursorQueue, 1, CursorEntries, &gpu->cursorIndex, gpu->cursorDoorbell, 0, &received);
 }
 
-/* The control queue has one ordinary request (head 0) and at most two
- * pending native scenes. Used entries can arrive in a different order. */
+/* The control queue has one ordinary request (head 0), the unwaited requests and up to
+ * RB2K_D7_FLIGHT_SLOTS pending native scenes. Used entries can arrive in a different order. */
 static VP_STATUS control_error(RB2K_GPU *gpu, VP_STATUS status)
 {
     gpu->ready = FALSE;
@@ -553,9 +556,22 @@ VP_STATUS rb_gpu_submit_scene(RB2K_GPU *gpu, ULONG count, const RB2K_D3D7_COMPLE
     if (!count || count > RB2K_D7_FRAME_WORDS || !dma->data) return ERROR_INVALID_PARAMETER;
     if (fenced && gpu->fence == 0xffffffffUL) return ERROR_NO_MORE_ITEMS;
     start = rb_counter_ticks(NULL);
-    /* This is frame N-2's slot. Leave the immediately preceding scene alone. */
+    /* The slot of the oldest packet in flight: later ones are left alone. */
     status = rb_gpu_poll_scenes(gpu);
     if (!status) status = wait_job(gpu, job, TRUE);
+    /* A frame's end waits for the oldest one while RB2K_D7_FLIGHT_FRAMES of them are in flight. */
+    while (!status && fenced) {
+        RB2K_D7_SUBMISSION *oldest = NULL;
+        ULONG i, ends = 0;
+        for (i = 0; i < RB2K_D7_FLIGHT_SLOTS; ++i) {
+            RB2K_D7_SUBMISSION *other = &gpu->d7Submitted[(slot + i) % RB2K_D7_FLIGHT_SLOTS];
+            if (!other->image || !other->fence) continue;
+            if (!oldest) oldest = other;
+            ++ends;
+        }
+        if (ends < RB2K_D7_FLIGHT_FRAMES) break;
+        status = wait_job(gpu, oldest, TRUE);
+    }
     if (status) return status;
     packet = (struct virtio_gpu_cmd_submit *)dma->data;
     VideoPortZeroMemory(packet, sizeof(*packet));
