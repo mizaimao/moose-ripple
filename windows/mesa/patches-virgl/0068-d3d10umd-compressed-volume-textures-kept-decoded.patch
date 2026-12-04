@@ -1,0 +1,147 @@
+Direct3D 10: a volume texture in a block-compressed format (DXT1/3/5, BC4/BC5 unsigned)
+is kept decoded as 8-bit RGBA. OpenGL has no compressed volume textures in these
+formats, so the host cannot hold one, and the texture was refused; SoftParticles loads
+its smoke from a DXT5 volume file. Uploads are decoded in the driver; maps of such a
+texture are not covered.
+
+--- a/src/gallium/frontends/d3d10umd/Resource.cpp
++++ b/src/gallium/frontends/d3d10umd/Resource.cpp
+@@ -181,6 +181,38 @@
+ }
+ 
+ 
++/* moose-ripple: a volume texture in a block-compressed format is kept decoded. OpenGL has
++ * no compressed volume textures in these formats, so the host cannot hold one; programs
++ * make them all the same (SoftParticles loads its smoke from a DXT5 volume file). The
++ * texture is made as 8-bit RGBA and each upload is decoded here. Maps of such a texture
++ * are not covered. */
++static void
++upload_decoded(struct pipe_context *pipe, Resource *pResource, unsigned level,
++               const struct pipe_box *box, const void *src, unsigned row_pitch,
++               unsigned slice_pitch)
++{
++   const enum pipe_format packed = util_format_linear(pResource->decoded_from);
++   const unsigned stride = box->width * 4;
++   const unsigned layer = stride * box->height;
++   uint8_t *tmp = (uint8_t *)malloc((size_t)layer * box->depth);
++
++   if (!tmp) {
++      ripple_logf("d3d10: upload to a decoded %s volume texture left out",
++                  util_format_name(pResource->decoded_from));
++      free(tmp);
++      return;
++   }
++   for (int z = 0; z < box->depth; ++z) {
++      util_format_unpack_rgba_8unorm_rect(packed, tmp + (size_t)z * layer, stride,
++                                          (const uint8_t *)src + (size_t)z * slice_pitch,
++                                          row_pitch, box->width, box->height);
++   }
++   pipe->texture_subdata(pipe, pResource->resource, level, PIPE_MAP_WRITE, box,
++                         tmp, stride, layer);
++   free(tmp);
++}
++
++
+ /*
+  * ----------------------------------------------------------------------
+  *
+@@ -298,6 +330,19 @@
+       templat.format = FormatTranslate(pCreateResource->Format, bindDepthStencil);
+    }
+ 
++   /* moose-ripple: see upload_decoded */
++   if (templat.target == PIPE_TEXTURE_3D) {
++      const struct util_format_description *fdesc = util_format_description(templat.format);
++      if ((fdesc->layout == UTIL_FORMAT_LAYOUT_S3TC ||
++           (fdesc->layout == UTIL_FORMAT_LAYOUT_RGTC && !util_format_is_snorm(templat.format))) &&
++          !screen->is_format_supported(screen, templat.format, PIPE_TEXTURE_3D, 0, 0,
++                                       PIPE_BIND_SAMPLER_VIEW)) {
++         pResource->decoded_from = templat.format;
++         templat.format = util_format_is_srgb(templat.format) ? PIPE_FORMAT_R8G8B8A8_SRGB
++                                                              : PIPE_FORMAT_R8G8B8A8_UNORM;
++      }
++   }
++
+    templat.width0     = pCreateResource->pMipInfoList[0].TexelWidth;
+    templat.height0    = pCreateResource->pMipInfoList[0].TexelHeight;
+    templat.depth0     = pCreateResource->pMipInfoList[0].TexelDepth;
+@@ -405,6 +450,13 @@
+             struct pipe_box box;
+             subResourceBox(pResource->resource, SubResource, &level, &box);
+ 
++            if (pResource->decoded_from != PIPE_FORMAT_NONE) {
++               upload_decoded(pipe, pResource, level, &box, pInitialDataUP->pSysMem,
++                              pInitialDataUP->SysMemPitch,
++                              pInitialDataUP->SysMemSlicePitch);
++               continue;
++            }
++
+             struct pipe_transfer *transfer;
+             void *map;
+             map = pipe->texture_map(pipe,
+@@ -598,6 +650,11 @@
+    struct pipe_resource *resource = pResource->resource;
+ 
+    unsigned usage;
++
++   if (pResource->decoded_from != PIPE_FORMAT_NONE) {
++      ripple_logf("d3d10: map of a decoded %s volume texture gives its decoded bytes",
++                  util_format_name(pResource->decoded_from));
++   }
+    switch (DDIMap) {
+    case D3D10_DDI_MAP_READ:
+       usage = PIPE_MAP_READ;
+@@ -1005,6 +1062,11 @@
+       box.depth  = pDstBox->back   - pDstBox->front;
+    } else {
+       subResourceBox(dst_resource, DstSubResource, &level, &box);
++   }
++
++   if (pDstResource->decoded_from != PIPE_FORMAT_NONE) {
++      upload_decoded(pipe, pDstResource, level, &box, pSysMemUP, RowPitch, DepthPitch);
++      return;
+    }
+ 
+    struct pipe_transfer *transfer;
+--- a/src/gallium/frontends/d3d10umd/Shader.cpp
++++ b/src/gallium/frontends/d3d10umd/Shader.cpp
+@@ -1502,6 +1502,14 @@
+       format = resource->format;
+    }
+ 
++   /* moose-ripple: a compressed volume texture is kept decoded (Resource.cpp,
++    * upload_decoded): its view takes the format it is kept in */
++   if (resource && resource->target == PIPE_TEXTURE_3D &&
++       util_format_is_compressed(format) && !util_format_is_compressed(resource->format)) {
++      format = util_format_is_srgb(format) ? util_format_srgb(resource->format)
++                                           : util_format_linear(resource->format);
++   }
++
+    u_sampler_view_default_template(&desc,
+                                    resource,
+                                    format);
+@@ -1590,6 +1598,14 @@
+    if (resource && util_format_is_depth_or_stencil(resource->format) &&
+        !util_format_is_depth_or_stencil(format)) {
+       format = resource->format;
++   }
++
++   /* moose-ripple: a compressed volume texture is kept decoded (Resource.cpp,
++    * upload_decoded): its view takes the format it is kept in */
++   if (resource && resource->target == PIPE_TEXTURE_3D &&
++       util_format_is_compressed(format) && !util_format_is_compressed(resource->format)) {
++      format = util_format_is_srgb(format) ? util_format_srgb(resource->format)
++                                           : util_format_linear(resource->format);
+    }
+ 
+    u_sampler_view_default_template(&desc,
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -240,6 +240,7 @@
+    UINT NumSubResources;
+    bool buffer;
+    struct pipe_resource *resource;
++   enum pipe_format decoded_from;   /* moose-ripple: the format a decoded volume texture was asked in */
+    struct pipe_transfer **transfers;
+    struct pipe_stream_output_target *so_target;
+    /* moose-ripple: vertices streamed into this buffer since its target was last set with an
