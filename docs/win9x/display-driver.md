@@ -196,14 +196,25 @@ the driver has).
 
 ### One package for Windows 95 OSR2.5, Windows 98 SE and Windows Me
 
-Use the [Windows 9x 0.6.1 release](https://github.com/mizaimao/moose-ripple/releases/tag/win9x-v0.6.1)
+Use the [Windows 9x 0.6.2 release](https://github.com/mizaimao/moose-ripple/releases/tag/win9x-v0.6.2)
 for Windows 95 OSR2.5, Windows 98 Second Edition and Windows Me. The ISO and
 ZIP contain one INF and the same four driver files for all three systems.
 Select the **moose-ripple virtio-vga** model. The installer reports version
-`0.6.1.0`. Since 0.6.0, Direct3D 8 and 9 are on by default
+`0.6.2.0`. Since 0.6.0, Direct3D 8 and 9 are on by default
 ([directdraw.md](directdraw.md#direct3d-8-through-its-own-interface-stage-1-2026-11-26-on-by-default-since-060)
 lists the registry values that turn them off). DirectDraw and Direct3D need DirectX 7 or later
 in the guest (below); 9.0c (December 2006) is the last that installs on 98 SE and Me.
+
+On 2026-12-04, the 0.6.2 release files were installed on a fresh Windows 98 SE disk on the
+Core i7-1160G7 host (patched with patcher9x first, then the steps below). The four installed
+files matched the disc; the GPU clear, gltest, ddtest, ddtest restore and d3dtest passed; with
+DirectX 9.0c, all 125 Direct3D 9 hardware vertex processing cases, all 123 software vertex
+processing cases and all 52 Direct3D 8 cases passed, and both Direct3D 7 devices passed the
+pixel, fog, lighting and texture-stage checks. A build of the same sources also passed the
+driver's checks on Windows Me (VM 104), where the Quake III demo and 3DMark 2001 SE ran to
+the end and drew right, and on Windows 95 OSR2.5, where the Quake III demo ran to the end with
+`+set net_noudp 1` (the VM had no network card; Quake III cannot start its own local game
+without one).
 
 On 2026-11-28, the 0.6.1 release files matched the disc on both a fresh Windows 98 SE
 installation and an upgraded guest. With DirectX 9.0c, both passed all 125 Direct3D 9
