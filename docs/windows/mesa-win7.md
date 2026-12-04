@@ -2436,7 +2436,11 @@ driver has no remedy; what makes QEMU deliver them late is not shown.
 
 Stack dumps of the main thread inside CPU test 2 (1,700 of them, debugger attached): 23% in
 the copy of vertex data into upload buffers, 8% in giving allocations back to Windows, 6%
-waiting at the buffer cache's size limit, 7% in shader code writing that is left. The test
+waiting at the buffer cache's size limit. (An earlier reading of these dumps gave 7% to
+shader code writing: that came from old return addresses lower on the stack. Counted in the
+driver, the vertex shader for transformed vertices has its code written for 8,654 of 1.24
+million draws in the test, and at the instruction pointer the shader writer is 2 dumps in
+1,700.) The test
 makes about 1.7 million copies of 45 KB on average (76 GB) into 28,000 to 41,000 buffers of
 1 MB that are created and destroyed. QEMU's main thread stands at 100% through both CPU tests
 while the host's graphics card is at 6 to 13%: the host's side of every draw is the tighter
