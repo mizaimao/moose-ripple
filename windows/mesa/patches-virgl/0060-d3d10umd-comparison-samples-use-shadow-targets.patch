@@ -1,0 +1,167 @@
+Direct3D 10: a comparison sample (SampleCmp, SampleCmpLevelZero) goes to the host as a
+lookup with a shadow target. It went with the plain target, so the host declared an
+ordinary sampler and the shader got the stored depth, or nothing, in place of the
+comparison's result (RaycastTerrain: all terrain in shadow). One and two dimensions carry
+the reference value in .z; cube maps and arrays of two dimensions in .w, where the level
+of SampleCmpLevelZero has no place and the plain lookup is used.
+
+diff --color -u -r a/src/gallium/frontends/d3d10umd/ShaderTGSI.c b/src/gallium/frontends/d3d10umd/ShaderTGSI.c
+--- a/src/gallium/frontends/d3d10umd/ShaderTGSI.c
++++ b/src/gallium/frontends/d3d10umd/ShaderTGSI.c
+@@ -1529,6 +1529,34 @@
+ }
+ 
+ 
++/* moose-ripple: a comparison sample goes to the host as a lookup with a shadow target; with
++ * the plain target the host declared an ordinary sampler and the lookup gave the stored
++ * depth (or nothing) in place of the comparison's result. The reference value sits in .z
++ * for one and two dimensions and in .w for cube maps and arrays of two dimensions. */
++static unsigned
++shadow_tex_target(unsigned target, unsigned *ref_mask)
++{
++   *ref_mask = TGSI_WRITEMASK_Z;
++   switch (target) {
++   case TGSI_TEXTURE_1D:
++      return TGSI_TEXTURE_SHADOW1D;
++   case TGSI_TEXTURE_2D:
++      return TGSI_TEXTURE_SHADOW2D;
++   case TGSI_TEXTURE_RECT:
++      return TGSI_TEXTURE_SHADOWRECT;
++   case TGSI_TEXTURE_1D_ARRAY:
++      return TGSI_TEXTURE_SHADOW1D_ARRAY;
++   case TGSI_TEXTURE_2D_ARRAY:
++      *ref_mask = TGSI_WRITEMASK_W;
++      return TGSI_TEXTURE_SHADOW2D_ARRAY;
++   case TGSI_TEXTURE_CUBE:
++      *ref_mask = TGSI_WRITEMASK_W;
++      return TGSI_TEXTURE_SHADOWCUBE;
++   default:
++      return target;
++   }
++}
++
+ static void
+ sample_ureg_emit(struct ureg_program *ureg,
+                  unsigned tgsi_opcode,
+@@ -1948,24 +1976,22 @@
+          if (use_old_tex_ops || (st_debug & ST_DEBUG_OLD_TEX_OPS)) {
+             struct ureg_dst r0 = ureg_DECL_temporary(ureg);
+ 
+-            /* XXX: Support only 2D texture targets for now.
+-             *      Need to figure out how to pack the compare value
+-             *      for other dimensions and if there is enough space
+-             *      in a single operand for all possible cases.
+-             */
+-            LOG_UNSUPPORTED(sx.resources[opcode.src[1].base.index[0].imm].target !=
+-                            TGSI_TEXTURE_2D);
++            unsigned ref_mask;
++            unsigned shadow_target;
+ 
+             assert(opcode.src[1].base.index_dim == 1);
+             assert(opcode.src[1].base.index[0].imm < SHADER_MAX_RESOURCES);
+ 
+-            /* Insert the compare value into .z component.
+-             */
++            shadow_target =
++               shadow_tex_target(sx.resources[opcode.src[1].base.index[0].imm].target,
++                                 &ref_mask);
++
++            /* Insert the compare value into its component. */
+             ureg_MOV(ureg,
+-                     ureg_writemask(r0, TGSI_WRITEMASK_XYW),
++                     ureg_writemask(r0, TGSI_WRITEMASK_XYZW & ~ref_mask),
+                      translate_src_operand(&sx, &opcode.src[0], OF_FLOAT));
+             ureg_MOV(ureg,
+-                     ureg_writemask(r0, TGSI_WRITEMASK_Z),
++                     ureg_writemask(r0, ref_mask),
+                      translate_src_operand(&sx, &opcode.src[3], OF_FLOAT));
+ 
+             /* XXX: Pass explicit Lod=0 in D3D10_SB_OPCODE_SAMPLE_C_LZ case.
+@@ -1974,7 +2000,7 @@
+             ureg_TEX(ureg,
+                      translate_dst_operand(&sx, &opcode.dst[0],
+                                            opcode.saturate),
+-                     sx.resources[opcode.src[1].base.index[0].imm].target,
++                     shadow_target,
+                      ureg_src(r0),
+                      pair_sampler(&sx, opcode.src[1].base.index[0].imm,
+                                   opcode.src[2].base.index[0].imm));
+@@ -2002,34 +2028,52 @@
+             assert(opcode.src[1].base.index_dim == 1);
+             assert(opcode.src[1].base.index[0].imm < SHADER_MAX_RESOURCES);
+ 
+-            /* XXX: Support only 2D texture targets for now.
+-             *      Need to figure out how to pack the compare value
+-             *      for other dimensions and if there is enough space
+-             *      in a single operand for all possible cases.
+-             */
+-            LOG_UNSUPPORTED(sx.resources[opcode.src[1].base.index[0].imm].target !=
+-                            TGSI_TEXTURE_2D);
++            unsigned ref_mask;
++            unsigned shadow_target =
++               shadow_tex_target(sx.resources[opcode.src[1].base.index[0].imm].target,
++                                 &ref_mask);
+ 
+-            /* Insert the compare value into .z component.
+-             * Insert 0 into .w component.
+-             */
+-            ureg_MOV(ureg,
+-                     ureg_writemask(r0, TGSI_WRITEMASK_XY),
+-                     translate_src_operand(&sx, &opcode.src[0], OF_FLOAT));
+-            ureg_MOV(ureg,
+-                     ureg_writemask(r0, TGSI_WRITEMASK_Z),
+-                     translate_src_operand(&sx, &opcode.src[3], OF_FLOAT));
+-            ureg_MOV(ureg,
+-                     ureg_writemask(r0, TGSI_WRITEMASK_W),
+-                     ureg_imm1f(ureg, 0.0f));
++            if (ref_mask == TGSI_WRITEMASK_Z) {
++               /* Insert the compare value into .z component.
++                * Insert 0 into .w component.
++                */
++               ureg_MOV(ureg,
++                        ureg_writemask(r0, TGSI_WRITEMASK_XY),
++                        translate_src_operand(&sx, &opcode.src[0], OF_FLOAT));
++               ureg_MOV(ureg,
++                        ureg_writemask(r0, TGSI_WRITEMASK_Z),
++                        translate_src_operand(&sx, &opcode.src[3], OF_FLOAT));
++               ureg_MOV(ureg,
++                        ureg_writemask(r0, TGSI_WRITEMASK_W),
++                        ureg_imm1f(ureg, 0.0f));
++            } else {
++               /* Cube maps and arrays: the reference value takes .w, so no place is left
++                * for a level; the lookup below is then the plain one. */
++               ureg_MOV(ureg,
++                        ureg_writemask(r0, TGSI_WRITEMASK_XYZ),
++                        translate_src_operand(&sx, &opcode.src[0], OF_FLOAT));
++               ureg_MOV(ureg,
++                        ureg_writemask(r0, TGSI_WRITEMASK_W),
++                        translate_src_operand(&sx, &opcode.src[3], OF_FLOAT));
++            }
+ 
+-            ureg_TXL(ureg,
+-                     translate_dst_operand(&sx, &opcode.dst[0],
+-                                           opcode.saturate),
+-                     sx.resources[opcode.src[1].base.index[0].imm].target,
+-                     ureg_src(r0),
+-                     pair_sampler(&sx, opcode.src[1].base.index[0].imm,
+-                                  opcode.src[2].base.index[0].imm));
++            if (ref_mask == TGSI_WRITEMASK_Z) {
++               ureg_TXL(ureg,
++                        translate_dst_operand(&sx, &opcode.dst[0],
++                                              opcode.saturate),
++                        shadow_target,
++                        ureg_src(r0),
++                        pair_sampler(&sx, opcode.src[1].base.index[0].imm,
++                                     opcode.src[2].base.index[0].imm));
++            } else {
++               ureg_TEX(ureg,
++                        translate_dst_operand(&sx, &opcode.dst[0],
++                                              opcode.saturate),
++                        shadow_target,
++                        ureg_src(r0),
++                        pair_sampler(&sx, opcode.src[1].base.index[0].imm,
++                                     opcode.src[2].base.index[0].imm));
++            }
+ 
+             ureg_release_temporary(ureg, r0);
+          }
