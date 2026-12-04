@@ -42,6 +42,10 @@ typedef struct DD_FLIP_VIEW {
 
 typedef struct {
     HANDLE miniport;
+    /* The miniport's request routine (RB2K_DIRECT); directState 0 not asked yet, 1 there, 2 refused. */
+    PVOID directContext;
+    ULONG (__stdcall *directCall)(PVOID context, ULONG code, PVOID buffer, ULONG inSize, ULONG outSize, ULONG *written);
+    ULONG directState;
     HDEV device;
     HPALETTE palette;
     HSURF surface;
@@ -95,6 +99,8 @@ void rb_d7_init(void);
 void rb_d7_disable(DISPLAY *display);
 void rb_d7_caps(DD_HALINFO *info, BOOL depth, BOOL hostBuffers);
 BOOL rb_d7_info(PDD_GETDRIVERINFODATA data);
+/* A miniport request: straight into the miniport where it offers that and the buffers are small. */
+ULONG rb_miniport(DISPLAY *display, ULONG code, PVOID in, ULONG inSize, PVOID out, ULONG outSize, ULONG *written);
 ULONG rb_d7_stats(DISPLAY *display, ULONG size, PVOID out);
 ULONG rb_d7_drawstats(DISPLAY *display, ULONG size, PVOID out);
 ULONG rb_d7_skips(DISPLAY *display, ULONG size, PVOID out);

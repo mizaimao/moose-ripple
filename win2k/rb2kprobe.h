@@ -18,6 +18,17 @@ typedef struct {
     ULONG pageBytes, pageCount, visiblePage, flips, width, height, pitch, yOffset;
 } RB2K_DD_FLIP_INFO;
 #define IOCTL_RB2K_GPU_PROBE CTL_CODE(FILE_DEVICE_VIDEO, 0x900, METHOD_BUFFERED, FILE_ANY_ACCESS)
+/* The miniport's request routine, for the display driver to call without an I/O request packet.
+ * Windows completes each packet with a kernel APC, which the ACPI APIC HAL asks for with an
+ * interrupt to itself: under KVM without APIC virtualization that is six trips out of the guest
+ * a request (3DMark03 on XP: 10,500 requests a second in Wings of Fury, 8% of the time).
+ * call() takes one buffer for input and output, as a buffered request does, and returns the
+ * request's status with the bytes written. */
+typedef struct {
+    PVOID context;
+    ULONG (__stdcall *call)(PVOID context, ULONG code, PVOID buffer, ULONG inSize, ULONG outSize, ULONG *written);
+} RB2K_DIRECT;
+#define IOCTL_RB2K_DIRECT CTL_CODE(FILE_DEVICE_VIDEO, 0x9f0, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 enum {
     RB2K_STAGE_TRANSPORT = 1,

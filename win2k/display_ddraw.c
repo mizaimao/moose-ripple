@@ -8,7 +8,7 @@ static BOOL request(DISPLAY *d, ULONG code, PVOID in, ULONG inSize,
                     PVOID out, ULONG size)
 {
     ULONG written = 0;
-    return !EngDeviceIoControl(d->miniport, code, in, inSize, out, size, &written)
+    return !rb_miniport(d, code, in, inSize, out, size, &written)
         && written == size;
 }
 

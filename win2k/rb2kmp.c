@@ -694,6 +694,27 @@ static VP_STATUS unmap_frame(ADAPTER *a, PVIDEO_REQUEST_PACKET r)
     return ERROR_INVALID_PARAMETER;
 }
 
+static BOOLEAN start_io(PVOID ext, PVIDEO_REQUEST_PACKET r);
+
+/* RB2K_DIRECT's call: the same routine and the same lock as a request through the video port. */
+static ULONG __stdcall direct_call(PVOID ext, ULONG code, PVOID buffer, ULONG inSize, ULONG outSize, ULONG *written)
+{
+    VIDEO_REQUEST_PACKET r;
+    STATUS_BLOCK block;
+    VideoPortZeroMemory(&r, sizeof(r));
+    block.Status = ERROR_INVALID_FUNCTION;
+    block.Information = 0;
+    r.IoControlCode = code;
+    r.StatusBlock = &block;
+    r.InputBuffer = buffer;
+    r.InputBufferLength = inSize;
+    r.OutputBuffer = buffer;
+    r.OutputBufferLength = outSize;
+    start_io(ext, &r);
+    *written = block.Status ? 0 : (ULONG)block.Information;
+    return block.Status;
+}
+
 static BOOLEAN start_io(PVOID ext, PVIDEO_REQUEST_PACKET r)
 {
     ADAPTER *a = ext;
@@ -774,6 +795,16 @@ static BOOLEAN start_io(PVOID ext, PVIDEO_REQUEST_PACKET r)
         break;
     case IOCTL_RB2K_CURSOR:
         status = rb_cursor_io(&a->gpu, r);
+        break;
+    case IOCTL_RB2K_DIRECT:
+        if (r->InputBufferLength) status = ERROR_INVALID_PARAMETER;
+        else if (r->OutputBufferLength >= sizeof(RB2K_DIRECT)) {
+            RB2K_DIRECT *direct = r->OutputBuffer;
+            direct->context = a;
+            direct->call = direct_call;
+            r->StatusBlock->Information = sizeof(RB2K_DIRECT);
+            status = NO_ERROR;
+        }
         break;
     case IOCTL_RB2K_GPU_PROBE:
         if (r->InputBufferLength) status = ERROR_INVALID_PARAMETER;
