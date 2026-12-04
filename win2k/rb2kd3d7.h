@@ -123,6 +123,9 @@ typedef struct {
     ULONG tlDraws, indexed16, indexed32, userDraws, gatheredDraws, sparseDraws;
     ULONGLONG rangeVertices, emittedVertices;
     ULONGLONG gpuDraws, inputVertices, packedVertices;
+    /* Processor cycles of transformed stream draws by phase: before the index range, the range,
+     * set-up, table fill, gather, draw queue room and copies, the draw record. */
+    ULONGLONG tlTicks[8];
 } RB2K_D7_BATCHSTATS;
 #define RB2K_D7_VERTEX_SITES 20
 enum { RB2K_D7_SKIP_FILL, RB2K_D7_SKIP_STENCIL, RB2K_D7_SKIP_STAGE1, RB2K_D7_SKIP_VERTEX,

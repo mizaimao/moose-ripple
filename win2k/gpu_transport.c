@@ -56,9 +56,14 @@ typedef struct { ULONG start, bytes; } REGION;
  * after handling each notification of the control queue, and otherwise on
  * a 10 ms timer, so a request whose GPU work is still running when QEMU
  * handles it waits for that timer. A notification with no new request
- * makes QEMU look again, so a waiter rings the doorbell after 0.2 ms and
- * then at doubling intervals up to 2 ms. Counted in 10 us polls. */
-enum { NudgeFirst = 20, NudgeLongest = 200 };
+ * makes QEMU look again, so a waiter rings the doorbell after 50 us and
+ * then at doubling intervals up to 2 ms. Counted in 10 us polls.
+ * The first ring came after 0.2 ms until 3 December 2026: in 3DMark03's
+ * Wings of Fury on the rig a wait for a free frame slot then took 235 to
+ * 460 us with about one ring each, while the host card was idle a third to
+ * half of the time: the frame was done and not looked for. With 50 us the
+ * same test went from 455.9 to 493.2 frames a second. */
+enum { NudgeFirst = 5, NudgeLongest = 200 };
 typedef struct { ULONG at, step; } NUDGE;
 
 static void nudge_start(NUDGE *n)

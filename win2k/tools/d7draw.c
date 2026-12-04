@@ -201,6 +201,8 @@ static int report(void)
                    b.tlDraws, b.indexed16, b.indexed32, b.userDraws, b.gatheredDraws, b.sparseDraws,
                    b.rangeVertices, b.emittedVertices);
             if (hasGpu) printf("D8TLGPU draws=%I64u input=%I64u packed=%I64u\n", b.gpuDraws, b.inputVertices, b.packedVertices);
+            if (hasGpu) printf("D8TLTIME dp2=%I64d before=%I64u range=%I64u setup=%I64u fill=%I64u gather=%I64u queue=%I64u record=%I64u\n",
+                               s.dp2Ticks, b.tlTicks[0], b.tlTicks[1], b.tlTicks[2], b.tlTicks[3], b.tlTicks[4], b.tlTicks[5], b.tlTicks[6]);
         }
     }
     {

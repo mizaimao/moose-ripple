@@ -722,6 +722,28 @@ mode 104 (full), 86, 88 and 89 ms against 1,533, 780, 769 and 896 with `0`; on t
 1,538, 726, 728 and 824 against 1,556, 690, 749 and 861, all on the ordinary path
 (`gpu=0`), all passing.
 
+Quake III Arena demo, `timedemo demo001` (1,346 frames), default settings, nano, XP, QEMU
+window, mode on, new ICD, one boot (trial 886, 2 December 2026):
+
+| Mode | `RIPPLE_GL_PRESENT=0`, fps | No variable (host copy), fps |
+| --- | ---: | ---: |
+| 640x480 in a window | 232.1 | 732.7 |
+| 1024x768 full screen | 217.9 | 660.5 |
+
+The driver counted 1,379 presents for each host-copy run (the demo's 1,346 frames and the
+loading screens), one rectangle each, and 35 small reads of the page per run. Captures taken
+in the guest during two more host-copy runs (`scrshot.exe`, below) show the level, the weapon
+and the status bar, in the window and at full screen. With the Start menu left open over the
+window (my first trials, 882 to 885) the same windowed run gave 286 to 300 fps against 242 on
+the ordinary path: Windows then copies the area under the menu (382x249) from the desktop for
+every frame, and each copy is a read back.
+
+Tools for this: `glprof.exe` prints the presents and, per paint tag, the GDI calls that made
+the driver read frames back, with the last call's area. `scrshot.exe [seconds [divisor]]`
+prints the screen as GDI reads it as hex lines for COM1, and `tools/scrshot2ppm.py LOG PREFIX`
+turns them into pictures on the host; QEMU's `screendump` answers "no surface" while it shows
+a GL window.
+
 `glpresent.exe` now takes the foreground itself when started from a console that is not in
 front (its checks did not run otherwise), accepts a path without fences, and prints the
 pixels per paint tag.
