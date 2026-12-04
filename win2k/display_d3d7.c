@@ -3186,7 +3186,7 @@ typedef struct {
 } TL_SOURCE;
 
 static BOOL stream_tl(D7_CONTEXT *c, const PRIMS *p, const BYTE *base, const DD_SLOT *target,
-                      const TL_SOURCE *src, ULONG low, ULONG high, HRESULT *hr);
+                      const TL_SOURCE *src, ULONG low, ULONG high, BOOL limit, HRESULT *hr);
 
 static HRESULT shader_triangles(D7_CONTEXT *c, const PRIMS *p)
 {
@@ -3321,6 +3321,34 @@ static HRESULT shader_triangles(D7_CONTEXT *c, const PRIMS *p)
     }
     (void)tlEntry;
     TL_MARK(0);
+    /* A draw stream_tl's placed table can take goes there with the highest index its stream
+     * holds, and its indices are not read here first; it comes back when the table cannot draw
+     * it or an index lies beyond the stream. */
+    if (!objectSpace && d->hostBuffers && per == 3 && c->shade != D3DSHADE_FLAT && p->indices && p->indexStride != 4 &&
+        !p->gathered && offset != 0xffffffff && p->streamFirst >= 0 &&
+        (LONGLONG)p->streamBytes >= p->streamFirst + (LONGLONG)offset) {
+        ULONGLONG most = ((ULONGLONG)p->streamBytes - (ULONGLONG)p->streamFirst - offset) / stride;
+        HRESULT hrLimit = DD_OK;
+        BOOL drawn = FALSE;
+        TL_SOURCE src;
+        src.diffuse = diffuse; src.specular = specular; src.fog = fogAt;
+        src.coordOffsets = coordOffset; src.coordSizes = coordFloats; src.fixed = fixed;
+        if (most > 0xffff) most = 0xffff;
+        __try {
+            EngProbeForRead((PVOID)(p->streamData + p->streamFirst), (ULONG)most * stride + offset, 1);
+            drawn = stream_tl(c, p, p->streamData + p->streamFirst, s, &src, 0, (ULONG)most, TRUE, &hrLimit);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            drawn = FALSE;
+        }
+        if (drawn) {
+#if RB2K_DEVCHECKS
+            ++batchStats.tlDraws;
+            ++batchStats.indexed16;
+            batchStats.emittedVertices += p->primitives * per;
+#endif
+            return hrLimit;
+        }
+    }
     prim_bounds(p, &low, &high);
     TL_MARK(1);
     lo = p->streamFirst + (LONGLONG)low * stride;
@@ -3351,7 +3379,7 @@ static HRESULT shader_triangles(D7_CONTEXT *c, const PRIMS *p)
             TL_SOURCE src;
             src.diffuse = diffuse; src.specular = specular; src.fog = fogAt;
             src.coordOffsets = coordOffset; src.coordSizes = coordFloats; src.fixed = fixed;
-            if (stream_tl(c, p, base, s, &src, low, high, &hr)) return hr;
+            if (stream_tl(c, p, base, s, &src, low, high, FALSE, &hr)) return hr;
         }
         for (t = 0; t < p->primitives; ++t) {
             ULONG *out = draw->vertices + count * words;
@@ -4433,14 +4461,19 @@ static ULONG tl_layout_program(D7_CONTEXT *c, const TL_SOURCE *src, ULONG sets)
 enum { TlCacheSlots = 512, TlScratchLimit = 2 << 20 };
 static struct { ULONG draw, source, slot; } tlCache[TlCacheSlots];
 static ULONG tlDraw;
-/* For a draw with 16-bit indices whose range is not much wider than its index count: the place
- * each source vertex has been given, by its distance from the lowest index (0xffff: none yet).
- * One load and one compare an index, and no vertex sent twice (the hashed table above, still
- * used for the other draws, sends a vertex again after a collision). (CPU Test 2 of 3DMark03: the per-index loop was 9 to 11% of the guest processor.) */
-static WORD tlPlace[65536];
+/* For a draw with 16-bit indices: the place each source vertex has been given, by its index, in
+ * the low half, and the draw it was given in (tlStamp) in the high half. One load and one
+ * compare an index, and no vertex sent twice (the hashed table above, still used for the other
+ * draws, sends a vertex again after a collision). With the stamp the table needs no clearing
+ * for a draw and no lowest index, so the indices are read once: the draw comes here with the
+ * highest index its stream holds (`limit`) instead of the range a scan of its indices found,
+ * and an index beyond it gives the draw back to the caller. (CPU Test 2 of 3DMark03: the
+ * per-index loop was 9 to 11% of the guest processor, the scan before it 5 to 7%.) */
+static ULONG tlPlace[65536];
+static ULONG tlStamp;
 
 static BOOL stream_tl(D7_CONTEXT *c, const PRIMS *p, const BYTE *base, const DD_SLOT *target,
-                      const TL_SOURCE *src, ULONG low, ULONG high, HRESULT *hr)
+                      const TL_SOURCE *src, ULONG low, ULONG high, BOOL limit, HRESULT *hr)
 {
     RB2K_D3D8_DRAW *draw = &c->draw8;
     RB2K_D8_BUFFER_DRAW bd;
@@ -4449,6 +4482,7 @@ static BOOL stream_tl(D7_CONTEXT *c, const PRIMS *p, const BYTE *base, const DD_
     BOOL indexed = p->indices || p->indices32, own = FALSE, placed = FALSE;
     WORD *indices;
     if (p->primitives > 0xffff) return FALSE;
+    if (limit) low = 0;
     /* The vertices go as the runtime made them where that can be drawn as it is: one copy of each
      * instead of a field at a time, and fewer bytes on their way to the host. */
     if (!c->display->tlPacked && !src->fog && p->streamStride >= 16 && !(p->streamStride & 3) &&
@@ -4462,6 +4496,8 @@ static BOOL stream_tl(D7_CONTEXT *c, const PRIMS *p, const BYTE *base, const DD_
     }
     input = p->kind == List ? 3 * p->primitives : p->primitives + 2;
     if (input > 0xffff) return FALSE;
+    /* Without a measured range only the placed table below reads the stream. */
+    if (limit && !own) return FALSE;
     size = input * (words * sizeof(ULONG) + (indexed ? sizeof(WORD) : 0));
     if (size > TlScratchLimit) return FALSE;
     if (size > c->tlScratchBytes) {
@@ -4480,26 +4516,30 @@ static BOOL stream_tl(D7_CONTEXT *c, const PRIMS *p, const BYTE *base, const DD_
         inPlace = (ULONG *)arena_fill(c, draw->target, RB2K_D8_BUFFER_VERTEX, input * words * sizeof(ULONG), 4, &vertexAt);
     vertices = inPlace ? inPlace : c->tlScratch;
     TL_MARK(2);
-    if (own && p->indices && high >= low && high - low < 0xffff && high - low < 4 * input + 64) {
+    if (own && p->indices && high >= low && (limit || high < 0x10000)) {
         const WORD *ix = p->indices;
-        const BYTE *first = base + low * p->streamStride;
-        ULONG *out = vertices, stride = p->streamStride;
-        RtlFillMemory(tlPlace, (high - low + 1) * sizeof(WORD), 0xff);
+        ULONG *out = vertices, stride = p->streamStride, stamp;
+        if (++tlStamp > 0xffff) {
+            RtlZeroMemory(tlPlace, sizeof(tlPlace));
+            tlStamp = 1;
+        }
+        stamp = tlStamp << 16;
         TL_MARK(3);
         for (i = 0; i < input; ++i) {
-            ULONG k = ix[i] - low;
-            WORD place = tlPlace[k];
-            if (place == 0xffff) {
-                const ULONG *v = (const ULONG *)(first + k * stride);
-                tlPlace[k] = place = (WORD)n++;
+            ULONG k = ix[i];
+            ULONG place = tlPlace[k];
+            if ((place & 0xffff0000UL) != stamp) {
+                const ULONG *v = (const ULONG *)(base + k * stride);
+                if (k > high) return FALSE;
+                tlPlace[k] = place = stamp | n++;
                 for (k = 0; k < words; ++k) out[k] = v[k];
                 if (bad_position((const RB2K_D3D7_VERTEX *)out)) return FALSE;
                 out += words;
             }
-            indices[i] = place;
+            indices[i] = (WORD)place;
         }
         placed = TRUE;
-    }
+    } else if (limit) return FALSE;
     TL_MARK(4);
     if (++tlDraw == 0) { RtlZeroMemory(tlCache, sizeof(tlCache)); ++tlDraw; }
     for (i = 0; !placed && i < input; ++i) {
