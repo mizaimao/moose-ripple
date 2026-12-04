@@ -284,7 +284,7 @@ With the release disk the files are already there, on the RIPPLE volume. With th
 
 ```
 cd /Volumes/RIPPLE
-sudo sh install.sh               # options: --no-tablet, --sound, --hwcursor (UTM), --logs
+sudo sh install.sh               # options: --no-tablet, --sound, --hwcursor (UTM), --logs, --gpu-name NAME
 sudo reboot
 ```
 
@@ -308,7 +308,24 @@ Its options: `--no-tablet` leaves out `RippleQEMUTablet.kext`; `--sound` adds
 `RippleVirtioSound.kext`, the driver for QEMU's virtio-sound-pci device ([Sound](#sound-optional));
 `--hwcursor` adds `ripple_hwcursor=1`; `--logs` creates `/Library/Logs/RippleGL`, where the GL
 driver then writes a log for every program that uses it (remove the folder to stop them);
-`--target VOLUME` installs onto another disk ([below](#before-the-first-boot-the-welcome-animation)).
+`--gpu-name NAME` sets the name System Profiler shows for the graphics adapter ([Version and
+adapter name](#version-and-adapter-name)); `--target VOLUME` installs onto another disk
+([below](#before-the-first-boot-the-welcome-animation)).
+
+### Version and adapter name
+
+System Profiler shows which moose-ripple is installed: Software > Extensions lists
+`RippleVirtioGPU`, `RippleQEMUTablet` and `RippleVirtioSound` with their version, the release
+number for a release (a development build shows the release it follows, the number of changes
+since and the change it was built from). The GL bundle and the GA plugin carry the same version:
+`defaults read /System/Library/Extensions/RippleGLDriver.bundle/Contents/Info CFBundleShortVersionString`.
+
+Graphics/Displays names the adapter "moose-ripple virtio-gpu". To show another name there,
+install with `sudo sh install.sh --gpu-name "NAME"` and restart; to go back, install again
+without `--gpu-name` and restart. This name is only for System Profiler and other tools that
+read the adapter's name; the OpenGL renderer string that programs read (and that some programs
+change their behaviour by) has its own switch: the environment variable `RIPPLE_GL_RENDERER` or
+the file `/Library/Logs/RippleGL/renderer`.
 
 The boot flags:
 

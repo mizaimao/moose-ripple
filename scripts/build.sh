@@ -14,7 +14,10 @@ cd "$ROOT"
 # build of main once came back with a branch's kext (2026-11-26).
 rsync -rlpD -c --delete --exclude .git --exclude .secrets --exclude .tools --exclude .venv --exclude build --exclude 'tmp-*' \
     ./ "$DEV:Projects/moose-ripple/"
-ssh $SSH_OPTS "$DEV" "cd ~/Projects/moose-ripple && make -j4 $*"
+# The release version for the bundles' Info.plist (issue 341) comes from this checkout: the
+# copy on dev.lan has no .git. VERSION=X.Y.Z scripts/build.sh ... for a release (Frank names the number).
+VERSION=${VERSION:-$(git describe --tags --match 'v[0-9]*' --always --dirty 2>/dev/null || date +%Y%m%d)}
+ssh $SSH_OPTS "$DEV" "cd ~/Projects/moose-ripple && make -j4 VERSION='$VERSION' $*"
 mkdir -p build
 # No --delete here: build/ keeps what other targets (and other agents) built.
 rsync -a --include '*.kext/***' --include '*.bundle/***' --include '*.plugin/***' --exclude '*/' --include '*' "$DEV:Projects/moose-ripple/build/" build/

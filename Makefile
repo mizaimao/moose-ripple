@@ -16,6 +16,20 @@ VTOOL  := $(CCT)vtool
 OUT    := build
 target  = -target $(1)-apple-darwin10
 
+# Release version, stamped into the Info.plist of every bundle the package ships (issue 341).
+# scripts/build.sh passes the Mac checkout's `git describe` (dev.lan's copy has no .git); a
+# release build gives VERSION=X.Y.Z (Frank names the number). $(OUT)/version changes only
+# when the version does, so the bundles are copied again only then.
+VERSION ?= $(shell git describe --tags --match 'v[0-9]*' --always --dirty 2>/dev/null || date +%Y%m%d)
+.PHONY: FORCE
+$(OUT)/version: FORCE
+	@mkdir -p $(OUT)
+	@printf '%s\n' '$(VERSION)' | cmp -s - $@ || printf '%s\n' '$(VERSION)' > $@
+# stamp_plist IN OUT: IN with the version in $(OUT)/version (tools/stamp-version.sh); bundles
+# that use it list $(STAMP) among their prerequisites.
+STAMP := $(OUT)/version tools/stamp-version.sh
+stamp_plist = sh tools/stamp-version.sh $(1) $(2) "$$(cat $(OUT)/version)"
+
 # Kernel code flags, from xnu-1504.15.3: makedefs/MakeInc.def (CFLAGS_GEN, CFLAGS_X86_64)
 # and libkern/kmod/Makefile.kmod (-Os -mkernel). Headers: the SDK's Kernel.framework.
 KCFLAGS := -mmacosx-version-min=10.6 -static -nostdinc -fno-builtin -finline -fno-common \
@@ -116,7 +130,7 @@ linkxx_x86_64 = $(LD) -arch x86_64 -kext -macosx_version_min 10.6 -o $(1) $(2) $
 linkxx_i386   = $(LD) -arch i386 -r -no_data_in_code_info -o $(1).r $(2) $(KLIBSXX) && \
                 $(VTOOL) -remove-build-version macos -output $(1) $(1).r && rm -f $(1).r
 # make_kext NAME PLIST ARCHS: kext bundle from $(OUT)/<arch>/NAME for each arch in ARCHS
-make_kext = rm -rf $@ && mkdir -p $@/Contents/MacOS && cp $(2) $@/Contents/Info.plist && \
+make_kext = rm -rf $@ && mkdir -p $@/Contents/MacOS && $(call stamp_plist,$(2),$@/Contents/Info.plist) && \
             $(LIPO) -create $(foreach a,$(3),$(OUT)/$(a)/$(1)) -output $@/Contents/MacOS/$(1)
 
 # --- RippleAccelProbe (M1 loader experiment) ---------------------------------------------
@@ -130,7 +144,7 @@ $(OUT)/%/accelprobe/info.o: kext/accelprobe/info.c
 $(OUT)/x86_64/RippleAccelProbe: $(call PROBE_OBJ,x86_64)
 	$(call linkxx_x86_64,$@,$^)
 accelprobe: $(OUT)/RippleAccelProbe.kext
-$(OUT)/RippleAccelProbe.kext: $(OUT)/x86_64/RippleAccelProbe kext/accelprobe/Info.plist
+$(OUT)/RippleAccelProbe.kext: $(OUT)/x86_64/RippleAccelProbe kext/accelprobe/Info.plist $(STAMP)
 	$(call make_kext,RippleAccelProbe,kext/accelprobe/Info.plist,x86_64)
 
 # --- RippleGLDriver shim (M1 loader experiment, x86_64 only) -----------------------------
@@ -154,14 +168,14 @@ $(OUT)/shim/RippleGLDriver.bundle: $(OUT)/x86_64/RippleGLDriver gldriver/shim/In
 # binaries lose the load commands 10.6's tools don't know and are joined into the bundle.
 MESA_BIN := src/gallium/targets/ripple-gl/RippleGLDriver.dylib
 .PHONY: glbundle
-glbundle:
+glbundle: $(STAMP)
 	gldriver/mesa/build.sh x86_64 $(MESA_BIN)
 	gldriver/mesa/build.sh i386 $(MESA_BIN)
 	@mkdir -p $(OUT)/x86_64/gl $(OUT)/i386/gl
 	$(VTOOL) -remove-build-version macos -output $(OUT)/x86_64/gl/RippleGLDriver $(TOOLS)/mesa/build-x86_64/$(MESA_BIN)
 	$(VTOOL) -remove-build-version macos -output $(OUT)/i386/gl/RippleGLDriver $(TOOLS)/mesa/build-i386/$(MESA_BIN)
 	rm -rf $(OUT)/RippleGLDriver.bundle && mkdir -p $(OUT)/RippleGLDriver.bundle/Contents/MacOS
-	cp gldriver/mesa/Info.plist $(OUT)/RippleGLDriver.bundle/Contents/Info.plist
+	$(call stamp_plist,gldriver/mesa/Info.plist,$(OUT)/RippleGLDriver.bundle/Contents/Info.plist)
 	$(LIPO) -create $(OUT)/i386/gl/RippleGLDriver $(OUT)/x86_64/gl/RippleGLDriver \
 	    -output $(OUT)/RippleGLDriver.bundle/Contents/MacOS/RippleGLDriver
 
@@ -172,8 +186,8 @@ $(OUT)/%/ga/RippleGA.o: gldriver/ga/RippleGA.c
 $(OUT)/%/ga/RippleGA: $(OUT)/%/ga/RippleGA.o
 	$(call ULD,$*) -bundle -o $@.v $^ -framework IOKit -framework CoreFoundation -lSystem && $(call strip_vmin,$@)
 gaplugin: $(OUT)/RippleGA.plugin
-$(OUT)/RippleGA.plugin: $(OUT)/i386/ga/RippleGA $(OUT)/x86_64/ga/RippleGA gldriver/ga/Info.plist
-	rm -rf $@ && mkdir -p $@/Contents/MacOS && cp gldriver/ga/Info.plist $@/Contents/Info.plist && \
+$(OUT)/RippleGA.plugin: $(OUT)/i386/ga/RippleGA $(OUT)/x86_64/ga/RippleGA gldriver/ga/Info.plist $(STAMP)
+	rm -rf $@ && mkdir -p $@/Contents/MacOS && $(call stamp_plist,gldriver/ga/Info.plist,$@/Contents/Info.plist) && \
 	$(LIPO) -create $(OUT)/i386/ga/RippleGA $(OUT)/x86_64/ga/RippleGA -output $@/Contents/MacOS/RippleGA
 
 # --- RippleVirtioGPU (M2) ---------------------------------------------------------------
@@ -192,7 +206,7 @@ $(OUT)/x86_64/virtiogpu/%.o: kext/virtiogpu/%.c kext/virtiogpu/*.h include/rippl
 $(OUT)/x86_64/RippleVirtioGPU: $(VGPU_OBJ)
 	$(call linkxx_x86_64,$@,$^)
 virtiogpu: $(OUT)/RippleVirtioGPU.kext
-$(OUT)/RippleVirtioGPU.kext: $(OUT)/x86_64/RippleVirtioGPU kext/virtiogpu/Info.plist
+$(OUT)/RippleVirtioGPU.kext: $(OUT)/x86_64/RippleVirtioGPU kext/virtiogpu/Info.plist $(STAMP)
 	$(call make_kext,RippleVirtioGPU,kext/virtiogpu/Info.plist,x86_64)
 
 # --- RippleVirtioSound (virtio-sound audio driver, #35) ----------------------------------
@@ -215,7 +229,7 @@ $(OUT)/x86_64/virtiosound/%.o: kext/virtiosound/%.c kext/virtiosound/*.h
 $(OUT)/x86_64/RippleVirtioSound: $(VSND_OBJ)
 	$(call linkxx_x86_64,$@,$^)
 virtiosound: $(OUT)/RippleVirtioSound.kext
-$(OUT)/RippleVirtioSound.kext: $(OUT)/x86_64/RippleVirtioSound kext/virtiosound/Info.plist
+$(OUT)/RippleVirtioSound.kext: $(OUT)/x86_64/RippleVirtioSound kext/virtiosound/Info.plist $(STAMP)
 	$(call make_kext,RippleVirtioSound,kext/virtiosound/Info.plist,x86_64)
 
 # --- ptrpos (userspace tool) -------------------------------------------------------------
@@ -250,8 +264,8 @@ $(OUT)/gamma-test: $(OUT)/i386/gamma-test/gamma-test $(OUT)/x86_64/gamma-test/ga
 
 # --- RippleQEMUTablet (codeless kext: Info.plist only) -----------------------------------
 qemutablet: $(OUT)/RippleQEMUTablet.kext
-$(OUT)/RippleQEMUTablet.kext: kext/qemutablet/Info.plist
-	rm -rf $@ && mkdir -p $@/Contents && cp $< $@/Contents/Info.plist
+$(OUT)/RippleQEMUTablet.kext: kext/qemutablet/Info.plist $(STAMP)
+	rm -rf $@ && mkdir -p $@/Contents && $(call stamp_plist,$<,$@/Contents/Info.plist)
 
 # --- virgl-clear (M3 acceptance test) ----------------------------------------------------
 $(OUT)/%/virgl-clear/virgl-clear.o: tools/virgl-clear/virgl-clear.c include/ripple_gpu_uapi.h
@@ -447,8 +461,7 @@ $(OUT)/scanout-test: $(OUT)/i386/scanout-test/scanout-test $(OUT)/x86_64/scanout
 	$(LIPO) -create $^ -output $@
 
 # --- Package zip: the guest files with install/uninstall scripts, for users without scripts/ ---
-#   make package    build/moose-ripple-VERSION.zip; VERSION defaults to git describe, else the date
-VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || date +%Y%m%d)
+#   make package    build/moose-ripple-VERSION.zip; VERSION as at the top (make package VERSION=X.Y.Z)
 .PHONY: package
 package: virtiogpu glbundle gaplugin qemutablet virtiosound qecheck
 	package/package.sh $(OUT) $(VERSION) $(TOOLS)

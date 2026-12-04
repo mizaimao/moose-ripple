@@ -1,12 +1,17 @@
 #!/bin/sh
 # moose-ripple installer, run inside Mac OS X 10.6.8 from the unpacked package folder:
-#   sudo sh install.sh [--no-tablet] [--sound] [--hwcursor] [--logs] [--target VOLUME]
+#   sudo sh install.sh [--no-tablet] [--sound] [--hwcursor] [--logs] [--gpu-name NAME] [--target VOLUME]
 #     (no options)  the drivers, the GL bundle, the GA plugin and the tablet kext
 #     --no-tablet   without RippleQEMUTablet.kext
 #     --sound       with RippleVirtioSound.kext, the driver for QEMU's virtio-sound-pci device
 #     --hwcursor    the pointer as a hardware cursor (boot flag ripple_hwcursor=1); UTM shows the
 #                   pointer only that way while Quartz Extreme is on
 #     --logs        per-program logs of the GL driver in /Library/Logs/RippleGL
+#     --gpu-name NAME
+#                   the name System Profiler shows for the graphics adapter (its default is
+#                   "moose-ripple virtio-gpu"); up to 63 letters, digits, spaces and . - _ ( ) +.
+#                   Installing again without it gives the default back. Programs' OpenGL
+#                   renderer string is not changed by it.
 #     --target VOLUME
 #                   install onto another 10.6.8 system, e.g. a new one that has never started,
 #                   so that its first boot (the Welcome animation) already has moose-ripple.
@@ -23,20 +28,28 @@ PKG=$(pwd)
 die() { echo "install.sh: $*" >&2; exit 1; }
 
 ITEMS="RippleVirtioGPU.kext RippleGLDriver.bundle RippleGA.plugin"
-TABLET=1 SOUND=0 HWCURSOR=0 LOGS=0 TARGET=
+TABLET=1 SOUND=0 HWCURSOR=0 LOGS=0 GPUNAME= TARGET=
 while [ $# -gt 0 ]; do
     case "$1" in
         --no-tablet) TABLET=0 ;;
         --sound)     SOUND=1 ;;
         --hwcursor)  HWCURSOR=1 ;;
         --logs)      LOGS=1 ;;
+        --gpu-name)  [ $# -ge 2 ] || die "--gpu-name needs a name, e.g. --gpu-name \"My GPU\""
+                     GPUNAME=$2; shift ;;
         --target)    [ $# -ge 2 ] || die "--target needs a volume, e.g. --target \"/Volumes/Macintosh HD\""
                      TARGET=$2; shift ;;
-        *) die "unknown option $1 (options: --no-tablet --sound --hwcursor --logs --target VOLUME)" ;;
+        *) die "unknown option $1 (options: --no-tablet --sound --hwcursor --logs --gpu-name NAME --target VOLUME)" ;;
     esac
     shift
 done
 [ "$TABLET" = 0 ] || ITEMS="$ITEMS RippleQEMUTablet.kext"
+if [ -n "$GPUNAME" ]; then
+    case "$GPUNAME" in
+        *[!A-Za-z0-9\ ._\(\)+-]*) die "--gpu-name: use letters, digits, spaces and . - _ ( ) + only" ;;
+    esac
+    [ ${#GPUNAME} -le 63 ] || die "--gpu-name: at most 63 characters"
+fi
 [ "$SOUND" = 0 ] || ITEMS="$ITEMS RippleVirtioSound.kext"
 # With --target, tools the running system lacks (the install DVD's shell) come from the target's.
 [ -z "$TARGET" ] || PATH=$PATH:$TARGET/usr/bin:$TARGET/bin:$TARGET/usr/sbin:$TARGET/sbin
@@ -89,6 +102,16 @@ for i in $ITEMS; do
     echo "installed $EXT/$i"
 done
 
+PB=/usr/libexec/PlistBuddy
+[ -x "$PB" ] || [ -z "$TARGET" ] || PB=$TARGET/usr/libexec/PlistBuddy
+if [ -n "$GPUNAME" ]; then
+    p=$EXT/RippleVirtioGPU.kext/Contents/Info.plist
+    "$PB" -c "Add :IOKitPersonalities:RippleFramebuffer:RippleModelName string $GPUNAME" "$p" >/dev/null
+    plutil -convert xml1 "$p" >/dev/null        # the booter reads kext Info.plists as XML only
+    chown root:wheel "$p"; chmod 644 "$p"
+    echo "Graphics adapter name for System Profiler: $GPUNAME"
+fi
+
 KEXTS=RippleVirtioGPU.kext
 [ "$SOUND" = 0 ] || KEXTS="$KEXTS RippleVirtioSound.kext"
 for k in $KEXTS; do
@@ -106,8 +129,6 @@ done
 if [ -n "$TARGET" ]; then
     # The driver's own settings (personality properties) instead of boot flags; boot flags still
     # override them (ripple_gl=0 switches GL off again).
-    PB=/usr/libexec/PlistBuddy
-    [ -x "$PB" ] || PB=$TARGET/usr/libexec/PlistBuddy
     p=$EXT/RippleVirtioGPU.kext/Contents/Info.plist
     "$PB" -c "Set :IOKitPersonalities:RippleAccelerator:RippleGLBundle true" \
           -c "Set :IOKitPersonalities:RippleAccelerator:RippleQuartzExtreme true" "$p" >/dev/null
