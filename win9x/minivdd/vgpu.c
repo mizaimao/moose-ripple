@@ -307,6 +307,7 @@ union fence_request_data {
     struct gpu_ctrl_hdr hdr;
     struct gpu_submit submit;
     struct gpu_upload_2d upload;
+    struct gpu_flush flush;
 };
 struct fence_slot { union fence_request_data cmd; struct gpu_ctrl_hdr reply; };
 static struct fence_slot *fences;
@@ -396,9 +397,14 @@ static u32 last_gpu_update = 0;
    fast (one update per 17 ms gave 58 a second: on a 59.74 Hz screen the same picture twice,
    about twice a second). Where it does not, every update takes that time from the program and
    the period stays DISPLAY_PERIOD_MS. gpu_cost is the answer time's running mean in 1/256 ms.
-   (Queueing the update instead of waiting was tried: the guest then stood blocked inside the
-   host at its next request, with its clock losing a quarter in the game tests.) */
+   The update is queued and its answer collected later (publish_gpu): one is out at a time, and
+   a flip that comes meanwhile leaves its image pending until the answer is in, so a host that
+   is slow to show pictures still sets the pace. gpu_cost is then measured from the request to
+   the answer found. (The first queued form, 1 December, lost on the reference host: the guest
+   stood inside the host at its next notification while QEMU's main thread was busy. With
+   ioeventfd on the card a notification no longer waits for that thread.) */
 #define GPU_FAST_MS 8
+static u32 flush_start;                         /* an update is out since then (flush_flying) */
 static u32 display_serial, gpu_flips, gpu_updates, timer_updates;
 static u32 cpu_owner, last_cpu_sample, cpu_flips, cpu_samples, cpu_uploads;
 #define DISPLAY_PERIOD_MS 17
@@ -516,9 +522,67 @@ static void enqueue_quiet(u16 head, u32 req_pa, u32 req_len, u32 resp_pa, u32 re
     q->avail->idx++;
 }
 
+/* The processor's time-stamp counter, low half (a cycle count that runs on while the guest
+   stands inside the host, unlike Windows' own clock). */
+static u32 tsc_lo(void)
+{
+    u32 v;
+    __asm {
+        _emit 0Fh
+        _emit 31h
+        mov v, eax
+    }
+    return v;
+}
+
+/* Queued display updates (flush_gpu) need a notification that returns at once while QEMU's
+   main thread is busy, as ioeventfd=on on the card gives. Without it a notification stands
+   inside the host until QEMU is done, and Windows 98 loses the ticks of that time (the guest
+   clock ran at 0.41 to 0.46 of the host's in 3DMark03's game tests 2 to 4 on the reference
+   host). The guest cannot ask for ioeventfd, so it watches: a notification that takes a
+   millisecond or more of counter cycles while an update is out is one that stood; after a
+   few within seconds of each other (one alone may be the host taking the processor away),
+   updates are waited for again until the next start. tsc_per_ms is measured against
+   Windows' clock at the desktop (vgpu_desktop_tick), before any of that can happen. */
+static u32 tsc_per_ms, tsc_cal_tsc, tsc_cal_ms, tsc_cal_on;
+static u32 slow_kicks, last_slow_ms, flush_waited;
+static u32 flush_flying;
+#define SLOW_KICKS 3
+
 static void kick(void)
 {
+    u32 t;
+    if (!flush_flying || flush_waited || !tsc_per_ms) {
+        wr16(ctrlq.notify, 0, ctrlq.index);
+        return;
+    }
+    t = tsc_lo();
     wr16(ctrlq.notify, 0, ctrlq.index);
+    if (tsc_lo() - t < tsc_per_ms)
+        return;
+    t = vmm_time_ms();
+    slow_kicks = t - last_slow_ms < 5000 ? slow_kicks + 1 : 1;
+    last_slow_ms = t;
+    if (slow_kicks >= SLOW_KICKS) {
+        flush_waited = 1;
+        dbg("rvd: notifications stand while the host works (no ioeventfd?): "
+            "display updates are waited for\r\n");
+    }
+}
+
+static void tsc_calibrate(void)
+{
+    u32 now = vmm_time_ms(), t = tsc_lo();
+    if (tsc_per_ms)
+        return;
+    if (!tsc_cal_on || now - tsc_cal_ms > 900) {  /* (the low half wraps after about a second) */
+        tsc_cal_on = 1;
+        tsc_cal_ms = now;
+        tsc_cal_tsc = t;
+    } else if (now - tsc_cal_ms >= 250) {
+        tsc_per_ms = (t - tsc_cal_tsc) / (now - tsc_cal_ms);
+        dbg("rvd: counter cycles a millisecond "); dbg_hex(tsc_per_ms); dbg("\r\n");
+    }
 }
 
 static void enqueue_pair(u16 head, u32 req_pa, u32 req_len, u32 resp_pa, u32 resp_len)
@@ -564,7 +628,21 @@ static void drain_control(void)
                 int ok = e->len == sizeof(s->reply) && s->reply.type == GPU_RESP_OK_NODATA &&
                          (s->reply.flags & 1) && s->reply.fence_lo == s->cmd.hdr.fence_lo &&
                          !s->reply.fence_hi;
-                if (id == upload.head && !upload.result) {
+                if (s->cmd.hdr.type == GPU_CMD_RESOURCE_FLUSH) {    /* publish_gpu's, no fence */
+                    if (e->len != sizeof(s->reply) || s->reply.type != GPU_RESP_OK_NODATA) {
+                        dbg("rvd: a display update was answered "); dbg_hex(s->reply.type);
+                        dbg("\r\n");
+                    }
+                    if (flush_flying) {
+                        gpu_cost = gpu_cost - gpu_cost / 8 + (vmm_time_ms() - flush_start) * 32;
+                        if (gpu_cost < 96)
+                            gpu_period = GPU_FAST_MS;
+                        else if (gpu_cost > 176)
+                            gpu_period = DISPLAY_PERIOD_MS;
+                    }
+                    flush_flying = 0;
+                    mark('D');
+                } else if (id == upload.head && !upload.result) {
                     upload.result = ok && s->cmd.hdr.type == GPU_CMD_TRANSFER_TO_HOST_2D &&
                                     s->reply.fence_lo == upload.fence ? 1 : -1;
                 } else if (!ok) {
@@ -785,7 +863,7 @@ static int start_transport(void)
         ;
     if (rd8(common, CC_DEVICE_STATUS) != 0)
         return 0;
-    fences_busy = regular_done = async_failed = 0;
+    fences_busy = regular_done = async_failed = flush_flying = 0;
     train_mask = train_on = train_failed = 0;
     submit_flying = submit_failed = 0;
     wr8(common, CC_DEVICE_STATUS, STATUS_ACKNOWLEDGE);
@@ -2410,22 +2488,47 @@ void __cdecl vgpu_leave_windows(void)
     drop_gpu_page();
 }
 
-static int publish_gpu(u32 id, struct buffer *b)
+/* The update for a program's image, queued behind its renderer fence; drain_control collects
+   the answer. Without a free queue slot, or for a new scanout, the waited kind. */
+static int flush_gpu(u32 id, u32 w, u32 h)
 {
-    u32 serial = display_serial, start;
-    pending_gpu = 0;
+    struct fence_slot *s;
+    u32 start;
+    if (visible == id && !flush_waited && (s = new_fence()) != 0) {
+        s->cmd.flush.hdr.type = GPU_CMD_RESOURCE_FLUSH;
+        s->cmd.flush.hdr.flags = 0;
+        s->cmd.flush.hdr.fence_lo = 0;
+        s->cmd.flush.id = id;
+        s->cmd.flush.rect.w = w;
+        s->cmd.flush.rect.h = h;
+        flush_flying = 1;
+        flush_start = vmm_time_ms();
+        mark('U');
+        fence_quiet = 0;                         /* this notification tells the host of both */
+        send_fence(s, sizeof(s->cmd.flush));
+        return 1;
+    }
     wait_submit();                               /* not counted as the update's own time */
     start = vmm_time_ms();
+    if (!set_scanout(id, w, h) || !flush_scanout(id, w, h, 0))
+        return 0;
+    gpu_cost = gpu_cost - gpu_cost / 8 + (vmm_time_ms() - start) * 32;
+    if (gpu_cost < 96)                           /* under about 0.4 ms */
+        gpu_period = GPU_FAST_MS;
+    else if (gpu_cost > 176)                     /* over about 0.7 ms */
+        gpu_period = DISPLAY_PERIOD_MS;
+    return 1;
+}
+
+static int publish_gpu(u32 id, struct buffer *b)
+{
+    u32 serial = display_serial, start = vmm_time_ms();
+    pending_gpu = 0;
     fence_quiet = 1;                             /* the flush right behind tells the host of both */
     if (b && b->width == display_w && b->height == display_h && display_bpp &&
-        render_fence(b->context) && set_scanout(id, b->width, b->height) &&
-        flush_scanout(id, b->width, b->height, 0) && display_serial == serial) {
+        render_fence(b->context) && flush_gpu(id, b->width, b->height) &&
+        display_serial == serial) {
         fence_quiet = 0;
-        gpu_cost = gpu_cost - gpu_cost / 8 + (vmm_time_ms() - start) * 32;
-        if (gpu_cost < 96)                       /* under about 0.4 ms */
-            gpu_period = GPU_FAST_MS;
-        else if (gpu_cost > 176)                 /* over about 0.7 ms */
-            gpu_period = DISPLAY_PERIOD_MS;
         end_cpu_flips();
         if (!gpu_page)
             dbg("rvd: presenting GPU image\r\n");
@@ -2447,10 +2550,18 @@ static int publish_gpu(u32 id, struct buffer *b)
     return 0;
 }
 
-/* May a pending image go now? */
+/* May a pending image go now? Not while an update is out (unless the host has kept it for a
+   second: then the waited kind finds out what is wrong), nor sooner than gpu_period. */
 static int gpu_update_due(void)
 {
-    return vmm_time_ms() - last_gpu_update >= gpu_period;
+    u32 now;
+    if (flush_flying)
+        drain_control();
+    now = vmm_time_ms();
+    if (flush_flying && now - flush_start < 1000)
+        return 0;
+    flush_flying = 0;
+    return now - last_gpu_update >= gpu_period;
 }
 
 static struct gpu_rect win_damage;       /* RVD_PRESENT_WINDOW: copied, not yet flushed */
@@ -2460,6 +2571,7 @@ void __cdecl vgpu_desktop_tick(void)
 {
     u32 age, start = vmm_time_ms();
     refresh_pending = 0;
+    tsc_calibrate();
     /* Before the desktop is ours (VGA shows the card's memory) only the pointer is. */
     if (!takeover && cursor_reqs && lock && !vmm_mutex_owner(lock)) {
         vmm_mutex_enter(lock);
@@ -2506,7 +2618,7 @@ void __cdecl vgpu_desktop_tick(void)
             queue_refresh(age < DISPLAY_PERIOD_MS ? DISPLAY_PERIOD_MS - age : 1);
         } else if (pending_gpu) {
             age = vmm_time_ms() - last_gpu_update;
-            queue_refresh(age < gpu_period ? gpu_period - age : 1);
+            queue_refresh(!flush_flying && age < gpu_period ? gpu_period - age : 1);
         }
     }
 }
@@ -2550,7 +2662,7 @@ static u32 present_image(const struct rvd_present *p, u32 process)
     if (gpu_page == p->buffer && visible == p->buffer && !gpu_update_due()) {
         pending_gpu = p->buffer;
         age = vmm_time_ms() - last_gpu_update;
-        if (queue_refresh(age < gpu_period ? gpu_period - age : 1))
+        if (queue_refresh(!flush_flying && age < gpu_period ? gpu_period - age : 1))
             return 0;
     }
     return publish_gpu(p->buffer, b) ? 0 : failure();
