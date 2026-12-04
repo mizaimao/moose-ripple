@@ -100,11 +100,12 @@ Direct3D 8 52 of 52 against the reference rasterizer).
 
 Windows 95 OSR2.5, tested for this release: the driver's own checks,
 OpenGL, DirectDraw and Direct3D 7, and the Direct3D 8 pixel tests with
-DirectX 8.0a (51 of 52 on 2 December; the last case needs 8.1). Known
-there: the Quake III Arena demo starts and draws its menu, but its
-timedemo stops with "Disconnected from server" right after the map
-loads (also with the previous Windows 95 build; the cause is not
-known), and a DirectDraw program's switch to a 16-bit mode fails.
+DirectX 8.0a (51 of 52 on 2 December; the last case needs 8.1), and
+the Quake III Arena demo. Quake III needs a network adapter for its
+local game even when playing alone: on a Windows 95 VM without one it
+stops with "Disconnected from server" after loading the map. Give the
+VM a network card, or start it with +set net_noudp 1. Known there: a
+DirectDraw program's switch to a 16-bit mode fails (also with 0.6.1).
 
 Not tested: Direct3D 8 and 9 games (those paths have run benchmarks and
 tests only). Most games of the time have not been tried.
