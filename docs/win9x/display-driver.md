@@ -157,6 +157,11 @@ DirectDraw and Direct3D driver; these four `build.sh` makes, in `build/win9x/`) 
   for QEMU, which leaves it off by default. Measured on Windows 98 with KVM: about 2% in
   3DMark03's CPU tests (262.2 to 267.5 and 41.6 to 42.3 fps, see "Trips to the host that only
   cost time"); on XP with the same device 5 to 7%. Not measured under emulation without KVM (UTM).
+  With it the mini-VDD also stops waiting for each display update: 3DMark03 30,236 to 31,706 on
+  the reference host (see "The display update is not waited for").
+- **The guest's processor: Pentium II or newer** (QEMU's `-cpu pentium2`, `pentium3` or later).
+  `ripplegl.dll` is built for the Pentium II; with QEMU's `-cpu pentium` (a P5) a Windows Me
+  guest crashed at the first draw with a vertex program (2026-12-03).
 - **Replacing another display driver:** Display Properties > Settings > Advanced > Adapter >
   Change > Have Disk, and the same folder.
 - **UTM (macOS, x86 emulated):** display `virtio-vga-gl`, machine `pc` (i440fx), one CPU, and
@@ -349,6 +354,46 @@ write; with `ioeventfd=on` that write returns at once, and the CPU tests still d
 what is left of their frame is the program, Microsoft's runtime and the wait for the host's
 answer itself. The other three game tests keep that host's GPU 91 to 93% busy and do not move
 either.
+
+## The display update is not waited for (2026-12-03)
+
+A full-screen program's image goes to the screen with a RESOURCE_FLUSH request (about 58 a
+second on a host whose answers take more than 0.7 ms, see `gpu_period` in `vgpu.c`). The
+mini-VDD used to wait for each answer, and in Wings of Fury that wait was 7.5 to 15% of the
+guest's time (frame marks on the reference host, 1 December). Now the request goes into the
+queue behind its renderer fence and the guest goes on; one update is out at a time, a flip that
+comes meanwhile leaves its image pending until the answer is in, and the answer time still
+chooses the period. A new scanout (SET_SCANOUT), and every update when no queue slot is free,
+are still waited for.
+
+The update needs `ioeventfd=on` on the display device. Without it a notification sent while
+QEMU's main thread works stands inside QEMU until it is done, and Windows 98 loses the ticks of
+that time: the first form of this change (1 December) and the queued update alone (3 December,
+run `fvnw`) ran the guest clock at 0.41 to 0.46 of the host's in game tests 2 to 4 and 0.11 in
+the single-texture fill rate test, so 3DMark's figures were false. The guest cannot ask for
+ioeventfd, so the mini-VDD times its notifications with the processor's time-stamp counter
+while an update is out (calibrated against Windows' clock at the desktop): after three that
+take a millisecond or more within five seconds of each other it waits for updates again until
+the next start, and says so in the debug log ("notifications stand while the host works").
+On the reference host without ioeventfd that happened 20 seconds after start-up and the run
+equals the waited driver; with ioeventfd it never happened.
+
+Reference host (rig alone, USB controller off, one run each, skips 0, the 3DMark03 Details
+figures):
+
+| | Wings | Proxycon | Troll's Lair | Mother Nature | 3DMarks | CPU test 1 | CPU test 2 | CPU score |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| GeForce 9600 GT (XP) | 974.0 | 290.6 | 194.9 | 163.1 | 33,348 | 462.7 | 101.4 | 4,917 |
+| Waited (windows head 8d26483), no ioeventfd | 526.8 | 231.4 | 194.3 | 221.6 | 30,134 | 278.0 | 45.5 | 2,529 |
+| This change, no ioeventfd (waits again) | 527.4 | 231.3 | 193.9 | 220.7 | 30,083 | 278.3 | 45.8 | 2,539 |
+| Waited (windows head 8d26483), `ioeventfd=on` | 529.1 | 232.5 | 194.9 | 222.0 | 30,236 | 279.6 | 45.3 | 2,530 |
+| This change, `ioeventfd=on` | 565.8 | 242.3 | 205.0 | 231.4 | 31,706 | 297.9 | 47.6 | 2,680 |
+
+By the host's clock (flips a host second in the middle of each test, `ioeventfd=on`) Wings
+gained 8.0%, game tests 2 to 4 3.6 to 4.8%, CPU test 1 7.0%, CPU test 2 nothing. In game
+tests 2 to 4 the guest clock ran 0.990 to 0.994 of the host's with the change (0.997 to 1.000
+before), so their Details figures are about 1% high there. An earlier build without the
+notification timing gave the same with `ioeventfd=on` (31,717).
 
 ## Things learnt the hard way
 
