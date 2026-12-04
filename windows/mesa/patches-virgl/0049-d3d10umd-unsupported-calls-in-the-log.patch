@@ -1,0 +1,36 @@
+Direct3D 10: the driver's debug messages, which name the calls it leaves out
+(LOG_UNSUPPORTED), also go into its own log file, the first 300 of a process. Until now they
+went to the debugger's output only, which nobody reads in a test guest.
+
+--- a/src/gallium/frontends/d3d10umd/Debug.cpp
++++ b/src/gallium/frontends/d3d10umd/Debug.cpp
+@@ -1,7 +1,9 @@
+ #include "Debug.h"
++#include "RippleLog.h"
+ 
+ #include <stdarg.h>
+ #include <stdio.h>
++#include <string.h>
+ 
+ 
+ #if MESA_DEBUG
+@@ -33,6 +35,19 @@
+     vsnprintf(buf, sizeof buf, format, ap);
+     va_end(ap);
+ 
++    /* moose-ripple: the first of them also go into the driver's own log (RIPPLE_UMD_LOG):
++     * they name the calls this driver leaves out (LOG_UNSUPPORTED), which is the first
++     * thing to read when a program shows nothing. */
++    static unsigned logged;
++    if (logged < 300) {
++        size_t n = strlen(buf);
++        ++logged;
++        while (n && (buf[n - 1] == '\n' || buf[n - 1] == '\r'))
++            buf[--n] = 0;
++        ripple_logf("d3d10: %s", buf);
++        return;
++    }
++
+     OutputDebugStringA(buf);
+ }
+ 
