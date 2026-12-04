@@ -2508,6 +2508,48 @@ None of these driver changes closes the gap between `ioeventfd=on` and off in De
 is on the host: how QEMU's drawing thread spends its time in the two cases, which needs a
 host with a profiler.
 
+### Vertex shader constants are most of 3DMark03's command stream, and not its cost (3 Dec)
+
+Counted with a trial build (render calls and their bytes, constant sets asked and sent), one
+untimed 3DMark03 run on Windows 7 with `ioeventfd=on`:
+
+| Test | Command bytes | Of them vertex shader constants | Bytes a set |
+|---|---|---|---|
+| Wings of Fury | 777 MB | 238 MB (31%) | 125 |
+| Battle of Proxycon | 7.61 GB | 6.98 GB (92%) | 2,355 |
+| Troll's Lair | 7.65 GB | 6.93 GB (91%) | 2,171 |
+| Mother Nature | 6.41 GB | 5.97 GB (93%) | 3,552 |
+
+Pixel shader constants are 2 to 9 MB a test; the CPU tests send no vertex constants. A second
+count: of the rows sent, 30% differ from the set before in Battle of Proxycon and Troll's
+Lair and 11% in Mother Nature, and the changed rows are spread over the whole set; fewer
+than one set in ten equals one of the 32 sent before it. So a set cannot be shortened to
+"the rows that changed" or recalled from a short memory without a per-row protocol.
+
+Two timed runs, the host alone, then asked what these bytes cost. Frames a second by the
+performance counter (`testrate.pl`); the driver before, in earlier runs of the same day, gave
+the range in the last column:
+
+| Test | Probe: sets cut to 8 rows | Constants in a bound buffer | Before |
+|---|---|---|---|
+| Wings of Fury | 341.1 | 326.4 | 319 to 350 |
+| Battle of Proxycon | 203.0 | 177.6 | 179 to 201 |
+| Troll's Lair | 136.8 | 152.5 | 155 to 161 |
+| Mother Nature | 153.7 | 159.7 | 187 to 197 |
+
+- **The probe** cut every vertex set to 8 rows (wrong pictures on purpose): Battle of
+  Proxycon's stream fell from 5.9 GB to 1.36 GB and its rate stayed at the top of the range it
+  had before. That is the most any way of sending fewer constant bytes could give there. (The
+  other tests' pictures were too wrong to compare: the geometry filled the screen.)
+- **The real change** put a translated vertex shader's constants into the upload buffer and
+  bound that place as constant buffer 1, so that the stream names 16 bytes where it carried
+  2.3 to 3.6 KB. The pictures were right (looked at over VNC every 5 s, no host renderer
+  error), and no test gained; Mother Nature was 15% below the earlier range, which one run
+  without a same-evening run of the old driver does not prove to be a loss.
+
+The change is not in the driver. The bytes of the stream are cheap next to what each draw
+costs on the host, which a host without a profiler cannot break down further.
+
 ## Clip planes, Fetch4 and points on Windows 7 (2026-11-25)
 
 The clean-install check of release 0.4.0 ran Vista's screen-space pixel tests
