@@ -27,10 +27,11 @@ Both systems also get Direct3D 10 where the host's renderer offers OpenGL 3.2
 or later (a Linux host with a desktop GPU). On a host that offers OpenGL ES
 (UTM on Apple silicon) there is no Direct3D 10, and Aero runs on the
 Direct3D 9 part. Direct3D 10 is new and little tested: a triangle and
-texture updates in a test program, and the windowed samples of the DirectX SDK. Of 32
-tried on Vista, some draw as Microsoft's reference rasterizer does (BasicHLSL10 and Skinning10
-were compared with it), some show faults and some do not start; Windows 7 was tried with
-five of them, which draw the same as on Vista. No game yet. On the test guest (Vista SP2
+texture updates in a test program, and the windowed samples of the DirectX SDK. Of 31
+run on Vista, 22 draw as Microsoft's reference rasterizer does, 7 draw a picture that looks
+right but could not be compared with it, and 2 do not run (files missing from the SDK).
+Multisampling is offered. Windows 7 was tried with five of the samples at an earlier state;
+they drew the same as on Vista. No game yet. On the test guest (Vista SP2
 without the Platform Update) Windows refuses B8G8R8A8 and B8G8R8X8 textures in Direct3D 10
 before the driver is asked.
 
