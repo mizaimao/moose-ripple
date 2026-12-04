@@ -210,25 +210,30 @@ is the guest it is developed and measured on.
   processor and 256 MB), frames a second for each scene on two hosts, next to a GeForce 9600
   GT passed through to a Windows XP guest:
 
-  | 3DMark03 scene | GeForce 9600 GT | Core i9-9900K, Intel UHD 630 (2026-12-01) | Core i7-1160G7, Intel Iris Xe (2026-11-27) |
+  | 3DMark03 scene | GeForce 9600 GT | Core i9-9900K, Intel UHD 630 (2026-12-03) | Core i7-1160G7, Intel Iris Xe (2026-11-27) |
   |---|---:|---:|---:|
-  | Game test 1 | 974.0 | 439.2 | 279.6 |
-  | Game test 2 | 290.6 | 220.2 | 238.9 |
-  | Game test 3 | 194.9 | 188.0 | 163.0 |
-  | Game test 4 | 163.1 | 219.0 | 181.1 |
-  | CPU test 1 (640x480) | 462.7 | 240.7 | 142.2 |
-  | CPU test 2 (640x480) | 101.4 | 34.4 | 27.1 |
-  | 3DMarks | 33348 | 28680 | 25569 |
+  | Game test 1 | 974.0 | 627.7 | 279.6 |
+  | Game test 2 | 290.6 | 242.2 | 238.9 |
+  | Game test 3 | 194.9 | 205.2 | 163.0 |
+  | Game test 4 | 163.1 | 231.7 | 181.1 |
+  | CPU test 1 (640x480) | 462.7 | 340.1 | 142.2 |
+  | CPU test 2 (640x480) | 101.4 | 47.8 | 27.1 |
+  | 3DMarks | 33348 | 32170 | 25569 |
 
-  How these were checked, from the host: the guest's clock against the host's over each scene
-  (within 1 percent; on 1 December with the guest's USB controller off) and the driver's page
-  flips counted by the host. The 27 November runs were also checked by the GPU time the kernel
+  The UHD 630 column is one run of 3 December on the `windows` branch with the display update
+  that is not waited for (#397) and clock calls without the timer chip (#398), the host
+  otherwise idle, the guest's USB controller off and `ioeventfd=on` on its display device
+  ([why](docs/win9x/display-driver.md#the-display-update-is-not-waited-for-2026-12-03)), no
+  draw the driver skipped. How these were checked, from the host: the guest's clock against
+  the host's over each scene (within 1 percent: 0.992 to 1.000 on 3 December) and the driver's
+  page flips counted by the host; on 3 December also pictures of the game tests taken over VNC
+  during a second pass. The 27 November runs were also checked by the GPU time the kernel
   counts for each frame and a screenshot a second with no repeats inside a test
   ([the whole check](docs/win9x/directdraw.md#the-result-checked-from-the-host-2026-11-27)).
-  On these runs the display got the newest frame about 57 times a second; the frames in
+  On those runs the display got the newest frame about 57 times a second; the frames in
   between are rendered and not shown, as with vsync off.
 - **Not yet:** speed where the guest's one processor is the limit, which is every scene above
-  (game test 1 and the CPU tests reach 34 to 52 percent of the card); shader model 3.0; a
+  (game test 1 and the CPU tests reach 47 to 73 percent of the card); shader model 3.0; a
   Windows desktop over 8 MB of video memory (1600x1200 at 32 bits is the largest); Direct3D 8
   and 9 on Windows 95 and Windows Me, which are not tested. Few games have been
   run: seven demos of the time through OpenGL and Direct3D 7 (Quake III Arena, Unreal
