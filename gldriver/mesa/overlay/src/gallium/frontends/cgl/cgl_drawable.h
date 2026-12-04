@@ -10,6 +10,7 @@
 #include "frontend/api.h"
 
 struct ripple_cgl_context;
+struct pipe_context;
 
 /* Put a finished frame (BGRA8, premultiplied, top row first) into the window. */
 typedef void (*ripple_cgl_present_fn)(void *data, const uint8_t *pixels, unsigned stride,
@@ -20,6 +21,10 @@ struct ripple_cgl_drawable {
    struct st_visual visual;
    unsigned width, height;
    struct pipe_resource *textures[ST_ATTACHMENT_COUNT];
+   /* Multisampled (visual.samples > 1, issue 325): Mesa draws into msaa[] for the colour
+    * buffers, and textures[] holds their resolved pictures, which every present, flip and copy
+    * here uses (resolve before each). Depth and accumulation are multisampled in textures[]. */
+   struct pipe_resource *msaa[ST_ATTACHMENT_COUNT];
    ripple_cgl_present_fn present;
    void *present_data;
    bool gpu_display;                        /* present by putting the texture on the display */
@@ -54,6 +59,10 @@ void ripple_cgl_drawable_set_swap_rect(struct ripple_cgl_drawable *d, bool on, c
 /* The drawable's color buffer for GL_FRONT or GL_BACK (the other if it has only one), or NULL
  * before its first use. */
 struct pipe_resource *ripple_cgl_drawable_color(struct ripple_cgl_drawable *d, unsigned source);
+/* A multisampled drawable: the resolved picture of GL_FRONT or GL_BACK made current in
+ * textures[] with `pipe`, before ripple_cgl_drawable_color's buffer is used. Nothing otherwise. */
+void ripple_cgl_drawable_resolve(struct ripple_cgl_drawable *d, struct pipe_context *pipe,
+                                 unsigned source);
 /* Colour buffers as rectangle textures (a pbuffer made for GL_TEXTURE_RECTANGLE: textures tied to
  * it sample its buffer as a rectangle; a 2D buffer gave the host an invalid view, M6). */
 void ripple_cgl_drawable_set_rect(struct ripple_cgl_drawable *d, bool rect);

@@ -23,6 +23,7 @@
  *   gl-feature-check proxy      proxy textures of the iTunes visualizer's size (issue 304)
  *   gl-feature-check strings    the renderer's strings and how long the extension list is
  *   gl-feature-check fullscreen [W H [HOLD]]  a full-screen context as games start one (issue 312)
+ *   gl-feature-check msaa [software]  multisampled pixel formats (issue 325), checked on their own
  * Every mode ends with "against Apple's software renderer: ... PASS" or FAIL: each pixel read
  * on ours is compared with the same read on the software renderer (rec_report), and the exit
  * status is 1 when one differs by more than 3 of 255, apart from the reads listed in rec_known
@@ -2574,6 +2575,179 @@ static int run_aux(const char *name, CGLPixelFormatAttribute renderer)
  * clear to orange and flush, read the centre back, and hold HOLD seconds so the host can look
  * at the display; then give everything back. Apple's software renderer offers no full screen,
  * so only ours runs. */
+/* Multisampling (issue 325): a double-buffered pbuffer drawable whose pixel format asks for
+ * `samples` (0: none, the control), with `aux` auxiliary buffers. A white triangle on black whose
+ * long edge runs diagonally: with samples, pixels along the edge must come out between black
+ * and white; without, only black or white. Then the same row from the front after
+ * CGLFlushDrawable (the swap's resolve and copy), from a texture copied with glCopyTexImage2D
+ * (Apple's GL allows it from a multisampled window; Mesa refuses it by default), and with aux
+ * buffers, drawing into GL_AUX0 (one framebuffer: the aux buffers need the same sample count).
+ * Checked against what each read must hold, not against Apple's software renderer (its sample
+ * positions differ). Returns the number of failed checks. */
+static void msaa_triangle(void)
+{
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(0, 64, 0, 64, -1, 1);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    glColor3f(1, 1, 1);
+    glBegin(GL_TRIANGLES);                  /* the edge from (0,0) to (64,41): not along a row */
+    glVertex2f(0, 0);
+    glVertex2f(64, 0);
+    glVertex2f(64, 41);
+    glEnd();
+}
+
+/* Row 20 (crossing the edge near x 31): {black, white, between} counts. */
+static void msaa_row(const char *what, int counts[3])
+{
+    GLubyte row[64 * 4];
+    counts[0] = counts[1] = counts[2] = 0;
+    rec_read_pixels(0, 20, 64, 1, GL_RGBA, GL_UNSIGNED_BYTE, row);
+    for (int x = 0; x < 64; x++) {
+        int v = row[x * 4];
+        counts[v <= 3 ? 0 : v >= 252 ? 1 : 2]++;
+    }
+    printf("  %s: row 20 black %d, white %d, between %d\n", what, counts[0], counts[1], counts[2]);
+}
+
+static int run_msaa(const char *name, CGLPixelFormatAttribute renderer, int samples, int aux)
+{
+    int bad = 0;
+    rec_begin(__func__, name);
+    CGLPixelFormatAttribute attrs[16];
+    int n = 0;
+    attrs[n++] = kCGLPFAPBuffer;
+    attrs[n++] = kCGLPFADoubleBuffer;
+    attrs[n++] = kCGLPFAColorSize; attrs[n++] = 32;
+    if (samples) {
+        attrs[n++] = kCGLPFASampleBuffers; attrs[n++] = 1;
+        attrs[n++] = kCGLPFASamples; attrs[n++] = (CGLPixelFormatAttribute)samples;
+        attrs[n++] = kCGLPFAMultisample;
+    }
+    if (aux) {
+        attrs[n++] = kCGLPFAAuxBuffers; attrs[n++] = (CGLPixelFormatAttribute)aux;
+    }
+    if (renderer) {
+        attrs[n++] = kCGLPFARendererID; attrs[n++] = renderer;
+    } else {
+        attrs[n++] = kCGLPFAAccelerated;
+    }
+    attrs[n] = 0;
+    CGLPixelFormatObj pf = NULL;
+    GLint npix = 0, d_samples = -1, d_buffers = -1;
+    CGLError e = CGLChoosePixelFormat(attrs, &pf, &npix);
+    if (pf) {
+        CGLDescribePixelFormat(pf, 0, kCGLPFASamples, &d_samples);
+        CGLDescribePixelFormat(pf, 0, kCGLPFASampleBuffers, &d_buffers);
+    }
+    printf("%s: %d samples asked, %d aux: pixel format %s (error %d, %d formats, sample buffers %d, "
+           "samples %d)\n", name, samples, aux, pf ? "given" : "none", (int)e, (int)npix,
+           (int)d_buffers, (int)d_samples);
+    CGLContextObj c = NULL;
+    CGLPBufferObj pb = NULL;
+    if (!pf || CGLCreateContext(pf, NULL, &c) || !c ||
+        CGLCreatePBuffer(64, 64, GL_TEXTURE_2D, GL_RGBA, 0, &pb) || !pb) {
+        printf("  no context or pbuffer: FAIL\n");
+        if (c)
+            CGLDestroyContext(c);
+        if (pf)
+            CGLDestroyPixelFormat(pf);
+        return 1;
+    }
+    CGLSetCurrentContext(c);
+    GLint screen = 0;
+    CGLGetVirtualScreen(c, &screen);
+    CGLSetPBuffer(c, pb, 0, 0, screen);
+    glViewport(0, 0, 64, 64);
+    GLint gl_buffers = -1, gl_samples = -1;
+    glGetIntegerv(GL_SAMPLE_BUFFERS, &gl_buffers);
+    glGetIntegerv(GL_SAMPLES, &gl_samples);
+    printf("  GL_SAMPLE_BUFFERS %d, GL_SAMPLES %d\n", (int)gl_buffers, (int)gl_samples);
+    if (samples && (gl_buffers != 1 || gl_samples < samples)) {
+        printf("  FAIL: the context is not multisampled as asked\n");
+        bad++;
+    }
+    if (!samples && gl_buffers != 0) {
+        printf("  FAIL: sample buffers without asking\n");
+        bad++;
+    }
+    int k[3];
+    bool want_between = samples != 0;
+#define MSAA_EXPECT(what) do { \
+        bool ok_ = k[0] > 8 && k[1] > 8 && (want_between ? k[2] >= 1 : k[2] == 0); \
+        if (!ok_) { printf("  FAIL: %s\n", what); bad++; } \
+    } while (0)
+
+    glEnable(GL_MULTISAMPLE);
+    msaa_triangle();
+    glReadBuffer(GL_BACK);
+    msaa_row("back", k);
+    MSAA_EXPECT("back buffer edge");
+
+    CGLFlushDrawable(c);
+    glReadBuffer(GL_FRONT);
+    msaa_row("front after the swap", k);
+    MSAA_EXPECT("front buffer after the swap");
+
+    /* glCopyTexImage2D from the back buffer, drawn 1:1 into the back again. */
+    msaa_triangle();
+    glReadBuffer(GL_BACK);
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 0, 0, 64, 64, 0);
+    GLenum ce = glGetError();
+    printf("  glCopyTexImage2D from the back buffer: error 0x%x\n", ce);
+    if (ce) {
+        printf("  FAIL: copy refused\n");
+        bad++;
+    }
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDisable(GL_MULTISAMPLE);           /* the texture's own pixels, 1:1 */
+    glEnable(GL_TEXTURE_2D);
+    glColor3f(1, 1, 1);
+    glBegin(GL_QUADS);
+    glTexCoord2f(0, 0); glVertex2f(0, 0);
+    glTexCoord2f(1, 0); glVertex2f(64, 0);
+    glTexCoord2f(1, 1); glVertex2f(64, 64);
+    glTexCoord2f(0, 1); glVertex2f(0, 64);
+    glEnd();
+    glDisable(GL_TEXTURE_2D);
+    glEnable(GL_MULTISAMPLE);
+    msaa_row("texture copied from the back", k);
+    MSAA_EXPECT("glCopyTexImage2D of the back buffer");
+    glDeleteTextures(1, &tex);
+
+    if (aux) {
+        glDrawBuffer(GL_AUX0);
+        GLenum ae = glGetError();
+        msaa_triangle();
+        glReadBuffer(GL_AUX0);
+        msaa_row("GL_AUX0", k);
+        printf("  glDrawBuffer(GL_AUX0) error 0x%x, framebuffer error 0x%x\n", ae, glGetError());
+        MSAA_EXPECT("auxiliary buffer edge");
+        glDrawBuffer(GL_BACK);
+    }
+#undef MSAA_EXPECT
+    GLenum err = glGetError();
+    if (err) {
+        printf("  FAIL: GL error 0x%x\n", err);
+        bad++;
+    }
+    CGLSetCurrentContext(NULL);
+    CGLDestroyPBuffer(pb);
+    CGLDestroyContext(c);
+    CGLDestroyPixelFormat(pf);
+    printf("  %s\n", bad ? "FAIL" : "pass");
+    return bad;
+}
+
 static void run_fullscreen(const char *name, int want_w, int want_h, int hold)
 {
     rec_begin(__func__, name);
@@ -2896,6 +3070,17 @@ int main(int argc, char **argv)
         int bad = argc > 2 && !strcmp(argv[2], "software") ?
             run_aux("software", (CGLPixelFormatAttribute)0x00020400) : run_aux("ours", 0);
         printf("aux: %s\n", bad ? "FAIL" : "PASS");
+        return bad ? 1 : 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "msaa")) {
+        /* gl-feature-check msaa [software]: none (the control), 2, 4 and 8 samples, 4 with an
+         * aux buffer; "software" runs the same on Apple's renderer, for comparison only. */
+        bool sw = argc > 2 && !strcmp(argv[2], "software");
+        CGLPixelFormatAttribute r = sw ? (CGLPixelFormatAttribute)0x00020400 : 0;
+        const char *nm = sw ? "software" : "ours";
+        int bad = run_msaa(nm, r, 0, 0) + run_msaa(nm, r, 2, 0) + run_msaa(nm, r, 4, 0) +
+                  run_msaa(nm, r, 8, 0) + run_msaa(nm, r, 4, 1);
+        printf("msaa: %s\n", bad ? "FAIL" : "PASS");
         return bad ? 1 : 0;
     }
     if (argc > 1 && !strcmp(argv[1], "strings")) {
