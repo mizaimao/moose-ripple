@@ -61,6 +61,11 @@ virgl|card)
     else
         display="$card -display none"
     fi
+    # DISPLAYKIND=dbus: a display nobody listens to, so no frame is read back (egl-headless
+    # reads every frame the guest shows back into memory); no picture of the screen then
+    if test "$step" = virgl && test "${DISPLAYKIND:-}" = dbus; then
+        display="-device virtio-vga-gl,id=vgpu,xres=1280,yres=1024,edid=on${GPUOPT:-} -display dbus,p2p=yes,gl=on,rendernode=/dev/dri/renderD128"
+    fi
     : >"$name-com1.log"
     # shellcheck disable=SC2086
     qemu-system-x86_64 -name "ripple-ref-$name" -no-user-config -nodefaults \

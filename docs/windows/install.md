@@ -28,7 +28,7 @@ or later (a Linux host with a desktop GPU). On a host that offers OpenGL ES
 (UTM on Apple silicon) there is no Direct3D 10, and Aero runs on the
 Direct3D 9 part. Direct3D 10 is new and little tested: a triangle and
 texture updates in a test program, and the windowed samples of the DirectX SDK. Of 31
-run on Vista, 22 draw as Microsoft's reference rasterizer does, 7 draw a picture that looks
+run on Vista, 21 draw as Microsoft's reference rasterizer does, 8 draw a picture that looks
 right but could not be compared with it, and 2 do not run (files missing from the SDK).
 Multisampling is offered. Windows 7 was tried with five of the samples, multisampling
 among them; they draw the same as on Vista. No game yet. On the test guest (Vista SP2
@@ -69,6 +69,13 @@ naming ([kmd-port-notes.md](kmd-port-notes.md), "chosen by their cost"). It does
 `egl-headless` with a VNC display runs without a window. On Proxmox VE the
 display type is `virtio-gl` (`vga: virtio-gl`). In UTM choose the display
 card `virtio-vga-gl (GPU Supported)`.
+
+A display with a window (`sdl,gl=on` or `gtk,gl=on`) is much faster than `egl-headless`. For
+`egl-headless` QEMU copies every frame the guest shows back from the graphics card, and the
+guest waits meanwhile. With 3DMark03 on Windows 7 that cost a third of the score on one host
+(17,350 against 28,728 with an SDL window); on another the first game test ran at 352 frames a
+second in place of 794, and Windows' clock lost up to a third of its ticks during the tests.
+Proxmox VE's `virtio-gl` display is `egl-headless`.
 
 Two settings make Windows' clock keep time while a game runs, which
 otherwise shows as stutter and as benchmark scores that are too high:
