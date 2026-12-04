@@ -2544,6 +2544,26 @@ of the time in the heavier game tests under it, which also makes their scores re
 The trace scripts must print when each trace was taken: an earlier set of "per scene" traces
 was in fact taken during loading, and the counts first written here were wrong.
 
+### A transformed stream draw reads its indices once (December 2026)
+
+In CPU test 2 of 3DMark03 the draw callback's time was, per 4.3 s on the untimed host: the
+vertex gather 0.6 to 0.75 s, the scan of the indices for their range 0.23 to 0.33 s, copies
+0.22 to 0.31 s, the miniport's draw request 0.31 to 0.41 s. The scan is gone for the draws
+`stream_tl`'s placed table takes: the draw goes there with the highest index its stream
+holds, the table is by index with a draw stamp in its high half (so it is not cleared per
+draw), and each index is checked against the limit as its vertex is placed. A draw the table
+cannot take, or one with an index beyond the stream, comes back and goes the old way, scan
+first. The indices themselves are copied once, from the scratch array into the miniport's
+open frame after the vertices built there are closed, not into the draw queue and from there
+again.
+
+Timed on the rig, alternating with the driver before it, six finished runs each: CPU test 1
+296.7 to 303.2 frames a second (every run after is above every run before: 300.1 to 305.2
+against 294.1 to 299.3), CPU test 2 47.2 to 48.5 (47.8 to 49.0 against 47.0 to 47.5). The
+game tests and the total do not move (32,219 and 32,195). A trial that only made the table
+serve more draws, with the scan kept, moved the work from one loop to the other and gained
+nothing.
+
 Baseline, a 7.7-minute benchmark run: the caches never replaced an entry
 (268 fragment shaders made in all), so host shaders were not remade per
 draw. The guest spent 295 s in DrawPrimitives2, 238 s of it in draw requests
