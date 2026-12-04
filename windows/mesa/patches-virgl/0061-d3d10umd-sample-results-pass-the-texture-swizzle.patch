@@ -1,0 +1,179 @@
+Direct3D 10: the result of a sample or load passes through the swizzle on its texture
+operand. "sample_l r5, r6.yzyy, t0.zwxy, s0, 0" gives r5.x the texture's z; the lookups
+sent to the host dropped that swizzle, so such a shader read its channels from the wrong
+places (RaycastTerrain: the height came from another channel inside its loops, the
+terrain was coarse and all white).
+
+diff --color -u -r a/src/gallium/frontends/d3d10umd/ShaderTGSI.c b/src/gallium/frontends/d3d10umd/ShaderTGSI.c
+--- a/src/gallium/frontends/d3d10umd/ShaderTGSI.c
++++ b/src/gallium/frontends/d3d10umd/ShaderTGSI.c
+@@ -262,6 +262,10 @@
+    uint32_t pair_home_mask;   /* textures whose own unit a pair has */
+    struct ureg_src pair_reg[SHADER_MAX_TEX_PAIRS];
+ 
++   /* moose-ripple: where a sample's result goes before the texture operand's swizzle. */
++   struct ureg_dst tex_tmp;
++   bool tex_tmp_used;
++
+    struct {
+       bool declared;
+       uint writemask;
+@@ -1529,6 +1533,43 @@
+ }
+ 
+ 
++/* moose-ripple: Direct3D 10 puts a swizzle on the texture operand of a sample or load, and
++ * the result reaches the destination through it ("sample r5, r6.yzyy, t0.zwxy, s0" gives
++ * r5.x the texture's z). The lookups below dropped it, so such a shader read every
++ * channel from the wrong place. With a swizzle other than xyzw the lookup writes a
++ * temporary and tex_finish() moves it to the destination through the swizzle. */
++static struct ureg_dst
++tex_dst(struct Shader_xlate *sx, const struct Shader_opcode *opcode)
++{
++   const struct Shader_src_operand *res = &opcode->src[1];
++
++   sx->tex_tmp_used = res->swizzle[0] != TGSI_SWIZZLE_X ||
++                      res->swizzle[1] != TGSI_SWIZZLE_Y ||
++                      res->swizzle[2] != TGSI_SWIZZLE_Z ||
++                      res->swizzle[3] != TGSI_SWIZZLE_W;
++   if (!sx->tex_tmp_used)
++      return translate_dst_operand(sx, &opcode->dst[0], opcode->saturate);
++
++   sx->tex_tmp = ureg_DECL_temporary(sx->ureg);
++   return sx->tex_tmp;
++}
++
++static void
++tex_finish(struct Shader_xlate *sx, const struct Shader_opcode *opcode)
++{
++   const struct Shader_src_operand *res = &opcode->src[1];
++
++   if (!sx->tex_tmp_used)
++      return;
++
++   ureg_MOV(sx->ureg,
++            translate_dst_operand(sx, &opcode->dst[0], opcode->saturate),
++            ureg_swizzle(ureg_src(sx->tex_tmp), res->swizzle[0], res->swizzle[1],
++                         res->swizzle[2], res->swizzle[3]));
++   ureg_release_temporary(sx->ureg, sx->tex_tmp);
++   sx->tex_tmp_used = false;
++}
++
+ /* moose-ripple: a comparison sample goes to the host as a lookup with a shadow target; with
+  * the plain target the host declared an ordinary sampler and the lookup gave the stored
+  * depth (or nothing) in place of the comparison's result. The reference value sits in .z
+@@ -1816,10 +1857,11 @@
+             }
+ 
+             ureg_TXF(ureg,
+-                     translate_dst_operand(&sx, &opcode.dst[0], opcode.saturate),
++                     tex_dst(&sx, &opcode),
+                      sx.resources[resource].target,
+                      translate_src_operand(&sx, &opcode.src[0], OF_FLOAT),
+                      sx.samplers[resource]);
++            tex_finish(&sx, &opcode);
+          }
+          else {
+             struct ureg_src srcreg[2];
+@@ -1952,12 +1994,12 @@
+             assert(opcode.src[1].base.index[0].imm < SHADER_MAX_RESOURCES);
+ 
+             ureg_TEX(ureg,
+-                     translate_dst_operand(&sx, &opcode.dst[0],
+-                                           opcode.saturate),
++                     tex_dst(&sx, &opcode),
+                      sx.resources[opcode.src[1].base.index[0].imm].target,
+                      translate_src_operand(&sx, &opcode.src[0], OF_FLOAT),
+                      pair_sampler(&sx, opcode.src[1].base.index[0].imm,
+                                   opcode.src[2].base.index[0].imm));
++            tex_finish(&sx, &opcode);
+          }
+          else {
+             struct ureg_src srcreg[3];
+@@ -1998,12 +2040,12 @@
+              */
+ 
+             ureg_TEX(ureg,
+-                     translate_dst_operand(&sx, &opcode.dst[0],
+-                                           opcode.saturate),
++                     tex_dst(&sx, &opcode),
+                      shadow_target,
+                      ureg_src(r0),
+                      pair_sampler(&sx, opcode.src[1].base.index[0].imm,
+                                   opcode.src[2].base.index[0].imm));
++            tex_finish(&sx, &opcode);
+ 
+             ureg_release_temporary(ureg, r0);
+          }
+@@ -2059,20 +2101,20 @@
+ 
+             if (ref_mask == TGSI_WRITEMASK_Z) {
+                ureg_TXL(ureg,
+-                        translate_dst_operand(&sx, &opcode.dst[0],
+-                                              opcode.saturate),
++                        tex_dst(&sx, &opcode),
+                         shadow_target,
+                         ureg_src(r0),
+                         pair_sampler(&sx, opcode.src[1].base.index[0].imm,
+                                      opcode.src[2].base.index[0].imm));
++               tex_finish(&sx, &opcode);
+             } else {
+                ureg_TEX(ureg,
+-                        translate_dst_operand(&sx, &opcode.dst[0],
+-                                              opcode.saturate),
++                        tex_dst(&sx, &opcode),
+                         shadow_target,
+                         ureg_src(r0),
+                         pair_sampler(&sx, opcode.src[1].base.index[0].imm,
+                                      opcode.src[2].base.index[0].imm));
++               tex_finish(&sx, &opcode);
+             }
+ 
+             ureg_release_temporary(ureg, r0);
+@@ -2108,12 +2150,12 @@
+                      translate_src_operand(&sx, &opcode.src[3], OF_FLOAT));
+ 
+             ureg_TXL(ureg,
+-                     translate_dst_operand(&sx, &opcode.dst[0],
+-                                           opcode.saturate),
++                     tex_dst(&sx, &opcode),
+                      sx.resources[opcode.src[1].base.index[0].imm].target,
+                      ureg_src(r0),
+                      pair_sampler(&sx, opcode.src[1].base.index[0].imm,
+                                   opcode.src[2].base.index[0].imm));
++            tex_finish(&sx, &opcode);
+ 
+             ureg_release_temporary(ureg, r0);
+          }
+@@ -2137,14 +2179,14 @@
+             assert(opcode.src[1].base.index[0].imm < SHADER_MAX_RESOURCES);
+ 
+             ureg_TXD(ureg,
+-                     translate_dst_operand(&sx, &opcode.dst[0],
+-                                           opcode.saturate),
++                     tex_dst(&sx, &opcode),
+                      sx.resources[opcode.src[1].base.index[0].imm].target,
+                      translate_src_operand(&sx, &opcode.src[0], OF_FLOAT),
+                      translate_src_operand(&sx, &opcode.src[3], OF_FLOAT),
+                      translate_src_operand(&sx, &opcode.src[4], OF_FLOAT),
+                      pair_sampler(&sx, opcode.src[1].base.index[0].imm,
+                                   opcode.src[2].base.index[0].imm));
++            tex_finish(&sx, &opcode);
+          }
+          else {
+             struct ureg_src srcreg[5];
+@@ -2178,12 +2220,12 @@
+                      translate_src_operand(&sx, &opcode.src[3], OF_FLOAT));
+ 
+             ureg_TXB(ureg,
+-                     translate_dst_operand(&sx, &opcode.dst[0],
+-                                           opcode.saturate),
++                     tex_dst(&sx, &opcode),
+                      sx.resources[opcode.src[1].base.index[0].imm].target,
+                      ureg_src(r0),
+                      pair_sampler(&sx, opcode.src[1].base.index[0].imm,
+                                   opcode.src[2].base.index[0].imm));
++            tex_finish(&sx, &opcode);
+ 
+             ureg_release_temporary(ureg, r0);
+          }
