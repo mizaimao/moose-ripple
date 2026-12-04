@@ -23,14 +23,17 @@ OpenGL on the host's graphics card (OpenGL 4.3 on a Linux host with a desktop
 GPU, 2.1 on a host that offers OpenGL ES) in place of Windows' software
 OpenGL 1.1. OpenArena runs.
 
-Windows 7 also gets Direct3D 10 where the host's renderer offers OpenGL 3.2
+Both systems also get Direct3D 10 where the host's renderer offers OpenGL 3.2
 or later (a Linux host with a desktop GPU). On a host that offers OpenGL ES
 (UTM on Apple silicon) there is no Direct3D 10, and Aero runs on the
-Direct3D 9 part. Vista has Direct3D 9 only.
+Direct3D 9 part. On Vista, Direct3D 10 is new and little tested: a triangle and
+texture updates in a test program, no game yet. On the test guest (Vista SP2
+without the Platform Update) Windows refuses B8G8R8A8 and B8G8R8X8 textures in Direct3D 10
+before the driver is asked.
 
 Not yet:
 
-- Direct3D 10 on Vista, Direct3D 11 on either.
+- Direct3D 11 on either system.
 - Sleep and hibernation: the picture does not come back. The Windows 7
   package switches both off for the machine; on Vista switch them off
   yourself.
