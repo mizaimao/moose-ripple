@@ -262,7 +262,10 @@ and AppleIntelGMA950GLDriver; runtime confirmation pending. C = read from code, 
   0x38-byte nodes: +0 next, +8 renderer ID, +0xc flags, +0x10 buffer mode (0 or 8 = double,
   must equal the request), +0x14 one color-mode bit (0x8000 = ARGB8888), +0x18 accum, +0x1c
   depth, +0x20 stencil, +0x26 u16 aux, +0x28 u16 sample buffers, +0x2a u16 samples, +0x2c sample
-  mode, +0x30 u8 sample alpha, +0x34 display mask. OGL copies the nodes and calls
+  mode, +0x30 u8 sample alpha, +0x34 display mask. Flag bit 11 is AuxDepthStencil (C, by trial
+  on VM 210, 2026-12-04): asked for with attribute 57, OGL drops nodes without it; and with
+  recovery allowed the choice comes back empty unless the node also has bit 7, because
+  GLRendererFloat has no such format to add as the fallback. OGL copies the nodes and calls
   `gldDestroyPixelFormat(node)` at once: free our block, don't walk `next`.
 - `int gldCreateShared(void **out, uint32 displayMask, int)`, `gldDestroyShared(shared)`.
 - `int gldCreateContext(void **out, pfNode, shared, cfg, glState, aux)`: `cfg` (~0x1d0 bytes) is

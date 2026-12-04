@@ -1,0 +1,20 @@
+--- a/src/mesa/state_tracker/st_atom_framebuffer.c
++++ b/src/mesa/state_tracker/st_atom_framebuffer.c
+@@ -195,6 +195,17 @@
+    if (!rb)
+       rb = fb->Attachment[BUFFER_STENCIL].Renderbuffer;
+ 
++   /* moose-ripple: an auxiliary buffer of a window-system framebuffer (GL_AUX0..3, in color
++    * attachment slots 0..3) may have depth and stencil buffers of its own, as Apple's GL gives
++    * with kCGLPFAAuxDepthStencil (issue 325). The CGL frontend keeps them in slots 4..7, which
++    * such a framebuffer never uses otherwise; drawing into an auxiliary buffer uses its own. */
++   if (rb && fb->Name == 0 && fb->_NumColorDrawBuffers >= 1) {
++      gl_buffer_index idx = fb->_ColorDrawBufferIndexes[0];
++      if (idx >= BUFFER_COLOR0 && idx <= BUFFER_COLOR3 &&
++          fb->Attachment[idx + 4].Renderbuffer)
++         rb = fb->Attachment[idx + 4].Renderbuffer;
++   }
++
+    if (rb) {
+       if (rb->is_rtt) {
+          /* rendering to a GL texture, may have to update surface */

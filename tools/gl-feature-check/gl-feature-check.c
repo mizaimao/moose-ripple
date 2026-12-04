@@ -23,6 +23,7 @@
  *   gl-feature-check proxy      proxy textures of the iTunes visualizer's size (issue 304)
  *   gl-feature-check strings    the renderer's strings and how long the extension list is
  *   gl-feature-check fullscreen [W H [HOLD]]  a full-screen context as games start one (issue 312)
+ *   gl-feature-check auxdepth   auxiliary buffers with depth and stencil of their own (issue 325)
  *   gl-feature-check msaa [software]  multisampled pixel formats (issue 325), checked on their own
  * Every mode ends with "against Apple's software renderer: ... PASS" or FAIL: each pixel read
  * on ours is compared with the same read on the software renderer (rec_report), and the exit
@@ -2748,6 +2749,136 @@ static int run_msaa(const char *name, CGLPixelFormatAttribute renderer, int samp
     return bad;
 }
 
+/* Auxiliary buffers with depth and stencil buffers of their own (kCGLPFAAuxDepthStencil, issue
+ * 325; Cinebench R11.5 asks for them): a pbuffer drawable with one auxiliary buffer. Depth and
+ * stencil values written while GL_AUX0 is the draw buffer must not be the back buffer's, and
+ * the other way round:
+ *   1. back: depth cleared to 1; GL_AUX0: depth cleared to 1, stencil to 1, a near quad (z 0.2)
+ *      in blue over its left half;
+ *   2. back: stencil cleared to 0, a far quad (z 0.8) in red over everything with the depth
+ *      test: red everywhere (with a shared depth buffer the left half stays black);
+ *   3. GL_AUX0: a middle quad (z 0.5) in green over everything: left stays blue, right green;
+ *   4. GL_AUX0: a white strip at the top where stencil equals 1: white (its own stencil kept
+ *      the 1; a shared one was cleared to 0 in step 2).
+ * `own` 0 runs the same without the attribute, as the control: the shared results are then the
+ * right ones. Checked against these colours. Returns the number of failed checks. */
+static void auxdepth_quad(float x0, float x1, float y0, float y1, float z)
+{
+    glBegin(GL_QUADS);
+    glVertex3f(x0, y0, z); glVertex3f(x1, y0, z); glVertex3f(x1, y1, z); glVertex3f(x0, y1, z);
+    glEnd();
+}
+
+static int run_auxdepth(const char *name, CGLPixelFormatAttribute renderer, int own)
+{
+    int bad = 0;
+    rec_begin(__func__, name);
+    CGLPixelFormatAttribute attrs[16];
+    int n = 0;
+    attrs[n++] = kCGLPFAPBuffer;
+    attrs[n++] = kCGLPFAColorSize; attrs[n++] = 32;
+    attrs[n++] = kCGLPFADepthSize; attrs[n++] = 24;
+    attrs[n++] = kCGLPFAStencilSize; attrs[n++] = 8;
+    attrs[n++] = kCGLPFAAuxBuffers; attrs[n++] = 1;
+    if (own)
+        attrs[n++] = kCGLPFAAuxDepthStencil;
+    if (renderer) {
+        attrs[n++] = kCGLPFARendererID; attrs[n++] = renderer;
+    } else {
+        attrs[n++] = kCGLPFAAccelerated;
+    }
+    attrs[n] = 0;
+    CGLPixelFormatObj pf = NULL;
+    GLint npix = 0;
+    CGLError e = CGLChoosePixelFormat(attrs, &pf, &npix);
+    printf("%s: one auxiliary buffer, %s depth and stencil: pixel format %s (error %d, %d formats)\n",
+           name, own ? "its own" : "shared", pf ? "given" : "none", (int)e, (int)npix);
+    CGLContextObj c = NULL;
+    CGLPBufferObj pb = NULL;
+    if (!pf || CGLCreateContext(pf, NULL, &c) || !c ||
+        CGLCreatePBuffer(64, 64, GL_TEXTURE_2D, GL_RGBA, 0, &pb) || !pb) {
+        printf("  no context or pbuffer: FAIL\n");
+        if (c)
+            CGLDestroyContext(c);
+        if (pf)
+            CGLDestroyPixelFormat(pf);
+        return 1;
+    }
+    CGLSetCurrentContext(c);
+    GLint screen = 0;
+    CGLGetVirtualScreen(c, &screen);
+    CGLSetPBuffer(c, pb, 0, 0, screen);
+    glViewport(0, 0, 64, 64);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(0, 64, 0, 64, 0, -1);       /* z given is the window depth, 0 near to 1 far */
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+
+    /* 1 */
+    glDrawBuffer(GL_FRONT);
+    glClearColor(0, 0, 0, 1);
+    glClearDepth(1);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glDrawBuffer(GL_AUX0);
+    glClearStencil(1);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    glColor3f(0, 0, 1);
+    auxdepth_quad(0, 32, 0, 64, 0.2f);
+    /* 2 */
+    glDrawBuffer(GL_FRONT);
+    glClearStencil(0);
+    glClear(GL_STENCIL_BUFFER_BIT);
+    glColor3f(1, 0, 0);
+    auxdepth_quad(0, 64, 0, 64, 0.8f);
+    /* 3 */
+    glDrawBuffer(GL_AUX0);
+    glColor3f(0, 1, 0);
+    auxdepth_quad(0, 64, 0, 64, 0.5f);
+    /* 4 */
+    glDisable(GL_DEPTH_TEST);
+    glEnable(GL_STENCIL_TEST);
+    glStencilFunc(GL_EQUAL, 1, 0xff);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+    glColor3f(1, 1, 1);
+    auxdepth_quad(0, 64, 56, 64, 0.0f);
+    glDisable(GL_STENCIL_TEST);
+
+    static const GLubyte rgb[5][3] = { { 0, 0, 0 }, { 255, 0, 0 }, { 0, 255, 0 }, { 0, 0, 255 },
+                                       { 255, 255, 255 } };
+    static const char *const names[5] = { "black", "red", "green", "blue", "white" };
+    /* buffer, x, y, what it is, colour with own buffers, colour with shared ones */
+    const struct { GLenum buf; int x, y; const char *what; int own, shared; } reads[] = {
+        { GL_FRONT, 16, 20, "front, left", 1, 0 },  { GL_FRONT, 48, 20, "front, right", 1, 1 },
+        { GL_AUX0, 16, 20, "aux, left", 3, 3 },     { GL_AUX0, 48, 20, "aux, right", 2, 2 },
+        { GL_AUX0, 16, 60, "aux, top strip", 4, 3 },
+    };
+    for (unsigned k = 0; k < sizeof(reads) / sizeof(reads[0]); k++) {
+        GLubyte px[4] = { 9, 9, 9, 9 };
+        int want = own ? reads[k].own : reads[k].shared;
+        glReadBuffer(reads[k].buf);
+        rec_read_pixels(reads[k].x, reads[k].y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        bool differs = abs(px[0] - rgb[want][0]) > 3 || abs(px[1] - rgb[want][1]) > 3 ||
+                       abs(px[2] - rgb[want][2]) > 3;
+        printf("  %s: %u %u %u, want %s%s\n", reads[k].what, px[0], px[1], px[2], names[want],
+               differs ? ": FAIL" : "");
+        bad += differs;
+    }
+    GLenum err = glGetError();
+    if (err) {
+        printf("  FAIL: GL error 0x%x\n", err);
+        bad++;
+    }
+    CGLSetCurrentContext(NULL);
+    CGLDestroyPBuffer(pb);
+    CGLDestroyContext(c);
+    CGLDestroyPixelFormat(pf);
+    printf("  %s\n", bad ? "FAIL" : "pass");
+    return bad;
+}
+
 static void run_fullscreen(const char *name, int want_w, int want_h, int hold)
 {
     rec_begin(__func__, name);
@@ -3070,6 +3201,12 @@ int main(int argc, char **argv)
         int bad = argc > 2 && !strcmp(argv[2], "software") ?
             run_aux("software", (CGLPixelFormatAttribute)0x00020400) : run_aux("ours", 0);
         printf("aux: %s\n", bad ? "FAIL" : "PASS");
+        return bad ? 1 : 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "auxdepth")) {
+        /* The shared kind (the control), then with kCGLPFAAuxDepthStencil. */
+        int bad = run_auxdepth("ours", 0, 0) + run_auxdepth("ours", 0, 1);
+        printf("auxdepth: %s\n", bad ? "FAIL" : "PASS");
         return bad ? 1 : 0;
     }
     if (argc > 1 && !strcmp(argv[1], "msaa")) {

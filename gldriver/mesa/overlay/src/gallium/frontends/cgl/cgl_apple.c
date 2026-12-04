@@ -1014,6 +1014,15 @@ ripple_cgl_read_pixels(void *rend, GLint x, GLint y, GLsizei w, GLsizei h, GLenu
    if (rctx && gl && gl->ReadBuffer && gl->ReadBuffer == gl->WinSysReadBuffer &&
        gl->ReadBuffer->_ColorReadBufferIndex == BUFFER_FRONT_LEFT)
       ripple_cgl_drawable_fill_front(rctx);
+   /* Depth or stencil read while the read buffer is an auxiliary buffer with buffers of its
+    * own (Mesa patch 0018 binds those for drawing only): the drawable's are read. */
+   if (gl && gl->ReadBuffer && gl->ReadBuffer == gl->WinSysReadBuffer &&
+       (format == GL_DEPTH_COMPONENT || format == GL_STENCIL_INDEX || format == GL_DEPTH_STENCIL) &&
+       gl->ReadBuffer->_ColorReadBufferIndex >= BUFFER_COLOR0 &&
+       gl->ReadBuffer->_ColorReadBufferIndex <= BUFFER_COLOR3 &&
+       gl->ReadBuffer->Attachment[gl->ReadBuffer->_ColorReadBufferIndex + 4].Renderbuffer)
+      ripple_gl_skip("depth or stencil read from an auxiliary buffer, the drawable's given",
+                     "glReadPixels");
    if (rctx && gl)
       row_bytes_apply(&gl->Pack, rctx->pack_row_bytes, format, type, &rbs);
    CALL_ReadPixels(GET_DISPATCH(), (x, y, w, h, format, type, pixels));

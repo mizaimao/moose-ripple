@@ -176,9 +176,8 @@ Details: [docs/re/perf-notes.md](../re/perf-notes.md) and [docs/re/m6-notes.md](
 - PowerPC programs under Rosetta draw nothing (the Doom 3 and UT2004 Mac demos;
   [#311](https://github.com/mizaimao/moose-ripple/issues/311)). The Call of Duty 2 demo gives up
   because it doesn't know the GPU ([#314](https://github.com/mizaimao/moose-ripple/issues/314)).
-- Auxiliary buffers share the drawable's depth and stencil buffers
-  ([#325](https://github.com/mizaimao/moose-ripple/issues/325), KI-20). In UTM, depth values read
-  back as 0 (KI-19).
+- In UTM there is no multisampling (the host has none: programs that ask for it draw without
+  smoothing, KI-20), and depth values read back as 0 (KI-19).
 - Through QEMU's VNC display, a key press takes about 0.1 s to show on screen, and every extra
   VNC viewer (another Proxmox console tab, for example) makes the picture less smooth for all
   of them ([#10](https://github.com/mizaimao/moose-ripple/issues/10)).
