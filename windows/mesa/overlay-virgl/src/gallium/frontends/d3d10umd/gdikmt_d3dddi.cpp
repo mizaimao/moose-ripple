@@ -70,6 +70,17 @@ d3dddi_escape(struct gdikmt_device *dev, void *data, UINT size)
    return hr;
 }
 
+static unsigned long long d3dddi_destroys, d3dddi_made, d3dddi_made_bytes;
+
+/* The allocation totals of the device that ends here, in the log; the next one counts anew. */
+void
+d3dddi_log_allocation_totals(const char *when)
+{
+   ripple_logf("%s: %llu allocations of %llu bytes in all, %llu destroy calls", when,
+               d3dddi_made, d3dddi_made_bytes, d3dddi_destroys);
+   d3dddi_made = d3dddi_made_bytes = d3dddi_destroys = 0;
+}
+
 static NTSTATUS
 d3dddi_create_allocation(struct gdikmt_device *dev, struct gdikmt_createallocation *create)
 {
@@ -121,10 +132,25 @@ d3dddi_create_allocation(struct gdikmt_device *dev, struct gdikmt_createallocati
          info->PrivateDriverDataSize = sizeof(tagged[i].allocation);
       }
    }
+   /* Allocations made, bytes asked for and destroy calls since the driver was loaded: said
+    * when Windows refuses one. */
+   unsigned long long asked = 0;
+   for (UINT i = 0; i < create->NumAllocations; i++) {
+      const D3DDDI_ALLOCATIONINFO *info = &create->pAllocationInfo[i];
+      if (info->pPrivateDriverData &&
+          info->PrivateDriverDataSize == sizeof(VIOGPU_CREATE_ALLOCATION_EXCHANGE))
+         asked += ((const VIOGPU_CREATE_ALLOCATION_EXCHANGE *)info->pPrivateDriverData)->Size;
+   }
    if (FAILED(hr))
-      ripple_logf("Windows refused an allocation: 0x%08lx, primary %u, display %u, %u allocations",
+      ripple_logf("Windows refused an allocation: 0x%08lx, primary %u, display %u, %u allocations, "
+                  "%llu bytes; before it %llu allocations of %llu bytes in all, %llu destroy calls",
                   (unsigned long)hr, (unsigned)ddi->isPrimary, (unsigned)ddi->allocationVidPn,
-                  (unsigned)create->NumAllocations);
+                  (unsigned)create->NumAllocations, asked, d3dddi_made, d3dddi_made_bytes,
+                  d3dddi_destroys);
+   else {
+      d3dddi_made += create->NumAllocations;
+      d3dddi_made_bytes += asked;
+   }
    if (SUCCEEDED(hr)) {
       /* Allocations of a runtime resource are given back through that resource. */
       create->hResource = ddi->hRTResource;
@@ -153,6 +179,7 @@ d3dddi_destroy_allocation(struct gdikmt_device *dev, HANDLE hResource,
    }
    const unsigned long long timed = D3D9TimesOn() ? D3D9TimesNow() : 0;
    const HRESULT hr = ddi->KTCallbacks.pfnDeallocateCb(ddi->hRTDevice, &arg);
+   d3dddi_destroys++;
    if (timed)
       D3D9TimesCallback(D3D9_TIMED_DEALLOCATE, timed);
    return hr;

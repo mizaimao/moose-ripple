@@ -2298,6 +2298,74 @@ make it safe is the driver giving up its half-millisecond timer whenever the tic
 falls behind, which it already does on an emulated processor; that is the next step, and the
 change stays out until then.
 
+That step was tried on 2026-12-02 and does not make it safe. A kernel driver that drops its
+half-millisecond timer when the tick clock falls behind was timed on the first host alone,
+Windows 7, 3DMark06 registered, the virtio GPU with `ioeventfd=on`:
+
+| interrupt | 3DMarks | SM2.0 | HDR/SM3.0 | CPU | tick clock | the rule fired |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| line | 11013 | 3861 | 4260 | 8483 | 99% | 3 times |
+| one message | 12467 | 7492 | 4138 | 2759 | 72% | 6 times |
+
+With one message the tick clock moved 37% of real time in the first tests and 9% in its
+worst 256 frames, although the rule had fired: the second row's scores are not measurements.
+The message interrupt stays switched off in both INF files, and the rule was not merged.
+
+`ioeventfd=on` itself, same guest and day, line interrupt: 11013 and 11206 3DMarks with it,
+11371 without. The difference is one test: Deep Freeze draws 49.9 and 50.6 frames a second
+with it and 56.5 and 55.3 without; the other three tests are within 2%. Scored runs use it
+all the same, so that every guest line is measured with one QEMU command line.
+
+### 3DMark03 on Windows 7: a command buffer that names more than the segment holds (3 Dec)
+
+3DMark03 3.6.2 stood still on a black screen in its CPU tests, with no error from Direct3D
+or Windows. Two faults:
+
+- `DrawIndexedPrimitive2` came with a negative base vertex offset (-224 and -76944 bytes,
+  not always a whole number of vertices). It is now drawn with an index bias and the
+  remainder as the buffer offset.
+- The CPU tests send 847,536 bytes of vertex data with every draw, and each draw took a
+  fresh 1 MB upload buffer. One command buffer named 1,452 of them. Windows makes every
+  allocation a command buffer names resident in the segment (1 GB) before it hands the
+  buffer to the kernel driver; one that names more than fits is never handed over, and the
+  program waits for it for good. A kernel driver with counters showed it: buffers rendered
+  one ahead of buffers released, everything submitted complete, and no paging, patch or
+  submit call for 13 seconds while vertical retrace reports went on. The Direct3D 9 driver
+  now hands its commands over after every 128 MB of uploaded vertex data
+  (`D3D9_UPLOAD_BYTES_A_FLUSH` in `D3D9Draw.cpp`).
+
+On the way there the winsys buffer cache got a size limit of 128 MB (patch 0047): a search
+looks past busy entries, the oldest idle entries go back to Windows past the limit, and an
+entry the host still works on is never given back, by the limit or by its age. Giving back a
+busy allocation makes the kernel driver wait up to two seconds for it (`WaitIdle`), and that
+wait cannot end when the busy mark is from a rendered buffer Windows is not handing over.
+
+First timed run after it (one guest alone, `ioeventfd=on`, release kernel driver): 22,800
+3DMarks; Wings of Fury 231.9, Battle of Proxycon 184.1, Troll's Lair 153.8, Mother Nature
+182.3 frames a second; CPU tests 141.0 and 24.5. The tick clock held in the game and CPU
+tests (94 to 104% of the performance counter) and not in the feature tests (40 to 237%),
+whose figures are left out. Still open: in the CPU tests upload buffers are hardly reused
+(54,679 allocations of 66 GB in one run).
+
+CPU test 2 after that (timed runs the same day, one guest alone, `ioeventfd=on`, one run
+each):
+
+| change | CPU test 2 | CPU test 1 |
+| --- | ---: | ---: |
+| as above | 24.5 | 141.0 |
+| commands handed over after 32 MB instead of 128 MB | 24.4 | 132.2 |
+| an indexed draw from memory copies only the vertices its indices use | 34.0 | 138.6 |
+| the last transformed-vertex shader is remembered with what its code depends on | 38.0 | 146.0 |
+| the same without the driver's timing report | 38.7 | 153.5 |
+
+The game tests move 2 to 6% between such runs and the score between 22,446 and 22,826.
+The 32 MB hand-over cut the allocations of the CPU tests to a tenth and changed no figure.
+Tried and dropped: waiting briefly for a cached upload buffer instead of making a new one
+(allocations 38,812 to 9,103, CPU test 2 34.0 to 23.6: the wait holds the program back more
+than the kernel calls cost). Found with 150 stack dumps of the main thread during the test
+(`pstacks.exe` in a loop): a third of them were in writing shader code, once for every draw
+of transformed vertices, only to find the kept shader by comparing that code.
+
 What the guest's processors do at the host's device registers was counted again for one
 guest alone (`tools/win7-debug/rig/pioports.sh` with the guest's processor threads): 6,700
 port accesses a second while the benchmark draws, 6,100 of them the real-time clock's two

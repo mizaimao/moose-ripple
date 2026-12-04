@@ -9,6 +9,8 @@
 
 #include "D3D9Host.h"
 
+void d3dddi_log_allocation_totals(const char *when);
+
 #include "util/u_gen_mipmap.h"
 
 static HRESULT APIENTRY
@@ -1576,6 +1578,7 @@ D3D9DestroyDevice(HANDLE hDevice)
    /* Match the D3D10/11 teardown rule for device-associated scratch
     * allocations released by Gallium below. */
    device->gdi_device.base.runtime_destroying = true;
+   d3dddi_log_allocation_totals("d3d9: device destroyed");
 
    while (device->queries)
       D3D9DestroyQuery(device, device->queries);

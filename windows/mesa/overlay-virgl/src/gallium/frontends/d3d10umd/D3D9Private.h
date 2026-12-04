@@ -196,6 +196,17 @@ struct D3D9Device
    } generated_shaders[64];
    unsigned generated_shader_count;
    unsigned generated_shader_next;
+   /* The last vertex shader for transformed vertices and all its code depends on
+    * (D3D9CreatePositionTPsInputFixedFunctionVs): the next draw with the same takes the
+    * shader without writing its code again. */
+   struct {
+      DWORD viewport[4];
+      UINT num_inputs;
+      uint16_t input_map[PIPE_MAX_ATTRIBS];
+      bool color0_declared;
+      bool fog;
+   } position_t_vs_key;
+   void *position_t_vs;
    HANDLE render_targets[4];
    UINT render_target_subresources[4];
    HANDLE depth_stencil;
