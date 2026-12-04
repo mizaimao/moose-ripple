@@ -4,7 +4,7 @@ allocation; without it the lock keeps returning the older contents.
 
 --- a/src/gallium/winsys/virgl/gdi/virgl_gdi_winsys.c
 +++ b/src/gallium/winsys/virgl/gdi/virgl_gdi_winsys.c
-@@ -1050,6 +1050,14 @@
+@@ -1084,6 +1084,14 @@
  
     virgl_gdi_emit_res(vws, vdws->coreCtx, res, false);
  
