@@ -1237,7 +1237,7 @@ VP_STATUS rb_gpu_surface_io(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
              packet->IoControlCode == IOCTL_RB2K_DD_CREATE_Z16 ||
              packet->IoControlCode == IOCTL_RB2K_DD_CREATE_Z24S8) status = create(gpu, packet);
     else {
-        ULONG op = RB2K_D7_OPS;
+        ULONG op = RB2K_D7_OTHER;   /* every request without a row of its own */
         LONGLONG start = 0;
         switch (packet->IoControlCode) {
         case IOCTL_RB2K_D3D7_FLUSH: op = RB2K_D7_FLUSH; break;

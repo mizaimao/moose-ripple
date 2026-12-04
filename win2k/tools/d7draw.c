@@ -267,7 +267,7 @@ static int report(void)
     }
     {
         /* Miniport time per operation and the scene flight, totals since boot. */
-        static const char *const names[RB2K_D7_OPS] = { "clear", "draw", "read", "upload", "flush", "present" };
+        static const char *const names[RB2K_D7_OPS] = { "clear", "draw", "read", "upload", "flush", "present", "other" };
         RB2K_D7_PROFILE p;
         RB2K_D7_FLIGHT f;
         if (ExtEscape(dc, RB2K_D3D7_PROFILE_ESCAPE, 0, NULL, sizeof(p), (LPSTR)&p) > 0 && p.frequency > 0)

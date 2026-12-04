@@ -6,7 +6,9 @@
  * time the process used (exact, from the thread times) and the samples by module; a thread
  * inside a system call counts for the module that called into the system DLLs (first return
  * address on its stack outside ntdll, kernel32, user32 and gdi32), marked "sys<". The
- * busiest 4 KB pages follow. Unlike samples taken through QEMU's monitor these do not favour
+ * busiest 4 KB pages follow, and for the samples inside a system call the system DLL function
+ * the program called ("PSAMPLE call gdi32.dll!DdEntry11+c(nt=1067) 120": nearest export, offset, and the system
+ * call's number when the address follows a stub). Unlike samples taken through QEMU's monitor these do not favour
  * instructions that leave to the host. Lines start with PSAMPLE. Development only. */
 #include <windows.h>
 #include <tlhelp32.h>
@@ -23,6 +25,58 @@ static int threadCount;
 static struct { int module; int sys; DWORD page; DWORD count; } pages[MaxPages];
 static int pageCount;
 static DWORD byModule[MaxModules + 1][2];
+
+/* The system calls sampled: the innermost return address in a system DLL, named by the nearest
+ * export below it in this process's copy of that DLL (system DLLs load at the same address in
+ * every process). */
+enum { MaxCalls = 64 };
+static struct { DWORD address; char name[80]; DWORD count; } calls[MaxCalls];
+static int callCount;
+
+static void name_call(DWORD address, const char *dll, char *name, size_t room)
+{
+    HMODULE h = LoadLibraryA(dll);
+    const BYTE *base = (const BYTE *)h;
+    const IMAGE_NT_HEADERS *nt;
+    const IMAGE_EXPORT_DIRECTORY *x;
+    const DWORD *names, *functions;
+    const WORD *ordinals;
+    DWORD i, best = 0, rva;
+    const char *found = "?";
+    _snprintf(name, room, "%s+%lx", dll, h ? address - (DWORD)(ULONG_PTR)h : address);
+    name[room - 1] = 0;
+    if (!h || address < (DWORD)(ULONG_PTR)h) return;
+    nt = (const IMAGE_NT_HEADERS *)(base + ((const IMAGE_DOS_HEADER *)base)->e_lfanew);
+    rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
+    if (!rva) return;
+    x = (const IMAGE_EXPORT_DIRECTORY *)(base + rva);
+    names = (const DWORD *)(base + x->AddressOfNames);
+    functions = (const DWORD *)(base + x->AddressOfFunctions);
+    ordinals = (const WORD *)(base + x->AddressOfNameOrdinals);
+    for (i = 0; i < x->NumberOfNames; ++i) {
+        DWORD f = functions[ordinals[i]];
+        if (f <= address - (DWORD)(ULONG_PTR)h && f >= best) { best = f; found = (const char *)(base + names[i]); }
+    }
+    /* A system call stub starts "mov eax, number" 12 bytes before its return address. */
+    if (address - (DWORD)(ULONG_PTR)h >= 12 && ((const BYTE *)(ULONG_PTR)address)[-12] == 0xb8)
+        _snprintf(name, room, "%s!%s+%lx(nt=%lx)", dll, found, address - (DWORD)(ULONG_PTR)h - best,
+                  *(const DWORD *)((const BYTE *)(ULONG_PTR)address - 11));
+    else _snprintf(name, room, "%s!%s+%lx", dll, found, address - (DWORD)(ULONG_PTR)h - best);
+    name[room - 1] = 0;
+}
+
+static void count_call(DWORD address, const char *dll)
+{
+    int i;
+    for (i = 0; i < callCount && calls[i].address != address; ++i) {}
+    if (i == callCount) {
+        if (callCount == MaxCalls) return;
+        calls[i].address = address; calls[i].count = 0;
+        name_call(address, dll, calls[i].name, sizeof(calls[i].name));
+        ++callCount;
+    }
+    ++calls[i].count;
+}
 
 static int module_of(DWORD a)
 {
@@ -143,7 +197,16 @@ int main(int argc, char **argv)
                     if (!got) ReadProcessMemory(process, (PVOID)(ULONG_PTR)ctx.Esp, words, 4096 - (ctx.Esp & 4095), &got);
                     for (w = 0; w < got / 4; ++w) {
                         int cm = module_of(words[w]);
-                        if (cm != MaxModules && !system_dll(cm)) { count(cm, 1, words[w]); break; }
+                        if (cm != MaxModules && !system_dll(cm)) {
+                            DWORD v;
+                            count(cm, 1, words[w]);
+                            /* the system call stub it is in: the innermost return address in a system DLL */
+                            for (v = 0; v < w; ++v) {
+                                int sm = module_of(words[v]);
+                                if (sm != MaxModules && system_dll(sm)) { count_call(words[v], modules[sm].szModule); break; }
+                            }
+                            break;
+                        }
                     }
                     if (w == got / 4) count(m, 0, ctx.Eip);
                 } else count(m, 0, ctx.Eip);
@@ -167,6 +230,8 @@ int main(int argc, char **argv)
                 printf("PSAMPLE page %s%s+%lx %lu\n", pages[i].sys ? "sys< " : "", pages[i].module == MaxModules ? "(no module)" :
                        modules[pages[i].module].szModule, pages[i].module == MaxModules ? pages[i].page << 12 :
                        (pages[i].page << 12) - (DWORD)(ULONG_PTR)modules[pages[i].module].modBaseAddr, pages[i].count);
+            for (i = 0; i < callCount; ++i)
+                if (calls[i].count) { printf("PSAMPLE call %s %lu\n", calls[i].name, calls[i].count); calls[i].count = 0; }
             fflush(stdout);
             memset(byModule, 0, sizeof(byModule));
             pageCount = 0; samples = idle = 0; k0 = k1; u0 = u1; blockStart = now;
