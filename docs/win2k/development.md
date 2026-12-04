@@ -2516,16 +2516,33 @@ surface access requests of `display_rvd.c` (a lock of the screen or of a Direct3
 and the OpenGL frame request go the same way. Mode setting, memory mapping, the cursor and
 the palette still use request packets.
 
-After it: 9 such interrupts a second in CPU test 2 and 138 in Wings of Fury (10,546 before,
-nearly all of them surface access requests); 3DMark03 31,915 to 32,235, Wings of Fury 626.9
-to 667.5, CPU test 1 259.6 to 297.6, CPU test 2 45.4 to 47.2, the rest unchanged. Wings of
-Fury did not gain from its surface access requests (667.5 without them, 668.5 with): the
-guest's processor is halted 17% of the time there, waiting for the host. How to count them:
-`kvm_apic` events with `apic_write APIC_ICR = 0x4003d` (vector 0x3d is the APC level, 0x41
-the DPC level).
+After it (rig trace of 4 December 2026, each trace's time checked against the benchmark's
+start): 21 to 35 such interrupts a second in Wings of Fury, 4 in CPU test 1, 3 in CPU test 2.
+Writes to the local APIC's page: Wings of Fury 10,295 to 10,974 a second before, 1,114 to
+1,140 after; CPU test 1 15,362 and 1,040; CPU test 2 7,494 and 1,035 (what is left is one
+end-of-interrupt write per clock tick). 3DMark03 31,915 to 32,235, Wings of Fury 626.9 to
+667.5, CPU test 1 259.6 to 297.6, CPU test 2 45.4 to 47.2, the rest unchanged. How to count
+them: `kvm_apic` events with `apic_write APIC_ICR = 0x4003d` (vector 0x3d is the APC level,
+0x41 the DPC level), or `kvm_mmio` writes at 0xfee00300.
 
-The clock is not a cost on XP: the ACPI timer is read about 720 times a second and the RTC
-2,048 times in 3DMark03, the timer chip and the HPET never.
+### The clock chip's ports while QEMU draws (December 2026)
+
+XP's ACPI APIC HAL takes its clock tick from the real-time clock and reads the chip's status
+register twice per tick (port 0x71); 3DMark03 asks for 1,024 ticks a second. The ACPI timer
+(port 0x608) is read another 700 to 1,000 times a second. QEMU answers both under the lock
+its main thread holds while it works through the guest's drawing commands, so a read that
+costs 6 us on an idle host waits for the rest of the batch. Rig trace of 4 December 2026, in
+Wings of Fury: 2,048 reads of port 0x71 a second at about 100 us each (19 to 22% of the
+guest processor's time) and 800 to 1,000 reads of port 0x608 at about 60 us (5 to 6%); the
+guest never halts there. CPU test 1 loses 6% of its time this way, CPU test 2 9%.
+
+This is not something the display driver can change. For its size, the same guest with the
+"ACPI PC" HAL (tick from the interval timer, which KVM serves without a port read) ran Wings
+of Fury at 739 and 744 frames a second against 666, CPU test 1 at 311 and 315 against 297,
+CPU test 2 at 50.6 against 47.3. That HAL is not a recommendation: the guest's clock lost 3%
+of the time in the heavier game tests under it, which also makes their scores read too high.
+The trace scripts must print when each trace was taken: an earlier set of "per scene" traces
+was in fact taken during loading, and the counts first written here were wrong.
 
 Baseline, a 7.7-minute benchmark run: the caches never replaced an entry
 (268 fragment shaders made in all), so host shaders were not remade per
