@@ -114,11 +114,17 @@ typedef struct {
 /* Frame packets the host may hold at once; a further one waits for the oldest (wait_job in
  * gpu_transport.c). Two until 3 December 2026: on the rig 3DMark03's game tests then spent a
  * fifth to two thirds of their time in that wait, in Wings of Fury with the host card idle a
- * third to half of the time. Four gave Wings 494 to 612 frames a second and the other game
- * tests 9 to 13% (three: 600). Each slot takes two of the control queue's 16 shared
- * descriptors (FrameFirstDesc) and a packet buffer; a frame of those tests is several packets,
- * so four in flight is less than a frame of delay. */
-enum { RB2K_D7_FLIGHT_SLOTS = 4 };
+ * third to half of the time. A frame of those tests is about 2.3 packets (its parts sent ahead
+ * and its fenced end), so four slots were under two frames in flight; four gave Wings 494 to
+ * 612 frames a second and the other game tests 9 to 13%, eight a further 3 to 9% (the host
+ * card 94% busy for QEMU against 88%). Each slot takes a descriptor pair of the control queue
+ * (FrameFirstDesc) and a packet buffer. */
+enum { RB2K_D7_FLIGHT_SLOTS = 8 };
+/* Of those, the fenced ends of frames. A frame that is a single packet (3DMark03's fill-rate
+ * tests) would otherwise be queued eight deep: QEMU's main thread then sleeps on the host GPU
+ * in seven of ten samples, the guest stands still at its next port access meanwhile (the
+ * multi-texturing test fell to a third), and the screen is eight frames behind. */
+enum { RB2K_D7_FLIGHT_FRAMES = 4 };
 typedef struct {
     RB2K_IMAGE *image;
     RB2K_D3D7_COMPLETED work;

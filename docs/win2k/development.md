@@ -2487,6 +2487,15 @@ calls, host submits, queueing and fence waits) and the miniport's host
 object caches (`D7CACHE`: hits, new entries, entries replaced; `D7SHADERS`:
 host shaders made). `D7PROFILE`'s byte counts wrap at 4 GB.
 
+Since December 2026 up to eight scene packets are in flight, of which at most
+four are fenced ends of frames (`RB2K_D7_FLIGHT_SLOTS`, `RB2K_D7_FLIGHT_FRAMES`
+in `gpu_transport.h`). `D7PROFILE` has a row `other` for every miniport
+request without a row of its own. When a guest's kernel time is larger than
+all rows together, look at the host: QEMU's main thread asleep on the GPU
+(its kernel stack in `/proc/PID/task/PID/stack` shows `drm_syncobj_wait_ioctl`)
+holds QEMU's lock, and the guest stands still at its next port access.
+`psample` names the system call its samples are in (`PSAMPLE call`).
+
 Baseline, a 7.7-minute benchmark run: the caches never replaced an entry
 (268 fragment shaders made in all), so host shaders were not remade per
 draw. The guest spent 295 s in DrawPrimitives2, 238 s of it in draw requests
