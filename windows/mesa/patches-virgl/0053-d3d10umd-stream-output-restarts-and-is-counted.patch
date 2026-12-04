@@ -1,0 +1,256 @@
+Direct3D 10: stream output starts afresh when its target is set with an offset, and the
+driver counts what is streamed out. Two things kept a program that draws what it streamed
+out (DrawAuto) from showing it. The host renderer ends its transform feedback only when a
+target object is destroyed; the driver kept one target per buffer, so each pass wrote behind
+the pass before and ran off the buffer's end. And the host has no draw "as many as were
+streamed out": it takes the number sent for a vertex count, and that number was the
+buffer's size in bytes. A target set with an offset is now a new target, a query counts the
+primitives each draw writes while targets are set, and DrawAuto is a plain draw of the
+vertices counted for its buffer.
+
+diff --color -u -r a/src/gallium/frontends/d3d10umd/Draw.cpp b/src/gallium/frontends/d3d10umd/Draw.cpp
+--- a/src/gallium/frontends/d3d10umd/Draw.cpp
++++ b/src/gallium/frontends/d3d10umd/Draw.cpp
+@@ -39,7 +39,73 @@
+ 
+ #include "util/u_draw.h"
+ #include "util/u_memory.h"
++#include "tgsi/tgsi_scan.h"
++#include "util/u_prim.h"
+ 
++
++/* moose-ripple: counts the vertices a draw streams out, while stream output targets are set.
++ * DrawAuto draws "as many vertices as were streamed into this buffer"; the host renderer has
++ * no such draw (it takes the number it is sent for a vertex count, and Mesa's driver sends
++ * the buffer's size in bytes), so the driver has to know the number: a query for the
++ * primitives written around each such draw, read at once. Programs stream out once or
++ * twice a frame, so the wait is small. */
++class SoCount
++{
++   Device *device;
++   struct pipe_query *query;
++
++public:
++   explicit SoCount(Device *pDevice) : device(pDevice), query(NULL)
++   {
++      struct pipe_context *pipe = pDevice->pipe;
++
++      if (!pDevice->so_count) {
++         return;
++      }
++      query = pipe->create_query(pipe, PIPE_QUERY_PRIMITIVES_EMITTED, 0);
++      if (query && !pipe->begin_query(pipe, query)) {
++         pipe->destroy_query(pipe, query);
++         query = NULL;
++      }
++   }
++
++   ~SoCount()
++   {
++      struct pipe_context *pipe = device->pipe;
++      union pipe_query_result result;
++
++      if (!query) {
++         return;
++      }
++      memset(&result, 0, sizeof result);
++      pipe->end_query(pipe, query);
++      const bool have = pipe->get_query_result(pipe, query, true, &result);
++      pipe->destroy_query(pipe, query);
++      if (!have) {
++         return;
++      }
++
++      /* What is written is a list of points, lines or triangles, whatever was drawn */
++      enum mesa_prim prim = device->primitive;
++      const Shader *gs = device->bound_shaders[PIPE_SHADER_GEOMETRY];
++      if (gs && gs->state.tokens && gs != device->bound_empty_gs) {
++         struct tgsi_shader_info info;
++         tgsi_scan_shader(gs->state.tokens, &info);
++         prim = (enum mesa_prim)info.properties[TGSI_PROPERTY_GS_OUTPUT_PRIM];
++      }
++      const enum mesa_prim reduced = u_reduced_prim(prim);
++      const unsigned per_primitive = reduced == MESA_PRIM_POINTS ? 1 :
++                                     reduced == MESA_PRIM_LINES ? 2 : 3;
++      const unsigned vertices = (unsigned)result.u64 * per_primitive;
++
++      for (unsigned i = 0; i < device->so_count; ++i) {
++         if (device->so_resources[i]) {
++            device->so_resources[i]->so_vertices += vertices;
++         }
++      }
++   }
++};
++
+ static unsigned
+ ClampedUAdd(unsigned a,
+             unsigned b)
+@@ -158,6 +224,7 @@
+    Device *pDevice = CastDevice(hDevice);
+ 
+    ResolveState(pDevice);
++   SoCount so_count(pDevice);
+ 
+    assert(pDevice->primitive < MESA_PRIM_COUNT);
+    util_draw_arrays(pDevice->pipe,
+@@ -204,6 +271,7 @@
+    }
+ 
+    ResolveState(pDevice);
++   SoCount so_count(pDevice);
+ 
+    util_draw_init_info(&info);
+    info.index_size = index_size;
+@@ -250,6 +318,7 @@
+    }
+ 
+    ResolveState(pDevice);
++   SoCount so_count(pDevice);
+ 
+    assert(pDevice->primitive < MESA_PRIM_COUNT);
+    util_draw_arrays_instanced(pDevice->pipe,
+@@ -305,6 +374,7 @@
+    }
+ 
+    ResolveState(pDevice);
++   SoCount so_count(pDevice);
+ 
+    util_draw_init_info(&info);
+    info.index_size = index_size;
+@@ -347,26 +417,22 @@
+    LOG_ENTRYPOINT();
+ 
+    Device *pDevice = CastDevice(hDevice);
+-   struct pipe_draw_info info;
+-   struct pipe_draw_indirect_info indirect;
+-   /* moose-ripple: the count comes from the stream output target, but the driver below
+-    * still reads a draw record (virgl writes its start and count into the command): without
+-    * one, the first DrawAuto of a program was an access violation. */
+-   struct pipe_draw_start_count_bias draw = {};
+ 
+-   if (!pDevice->draw_so_target) {
++   if (!pDevice->draw_so_resource) {
+       LOG_UNSUPPORTED("DrawAuto without a set source buffer!");
+       return;
+    }
+ 
+    assert(pDevice->primitive < MESA_PRIM_COUNT);
+ 
++   /* the number counted when the buffer was written (SoCount), as a plain draw */
++   const unsigned vertices = pDevice->draw_so_resource->so_vertices;
++   if (!vertices) {
++      return;
++   }
++
+    ResolveState(pDevice);
++   SoCount so_count(pDevice);
+ 
+-   util_draw_init_info(&info);
+-   info.mode = pDevice->primitive;
+-   memset(&indirect, 0, sizeof indirect);
+-   indirect.count_from_stream_output = pDevice->draw_so_target;
+-
+-   pDevice->pipe->draw_vbo(pDevice->pipe, &info, 0, &indirect, &draw, 1);
++   util_draw_arrays(pDevice->pipe, pDevice->primitive, 0, vertices);
+ }
+diff --color -u -r a/src/gallium/frontends/d3d10umd/InputAssembly.cpp b/src/gallium/frontends/d3d10umd/InputAssembly.cpp
+--- a/src/gallium/frontends/d3d10umd/InputAssembly.cpp
++++ b/src/gallium/frontends/d3d10umd/InputAssembly.cpp
+@@ -135,6 +135,9 @@
+       struct pipe_stream_output_target *so_target =
+          res ? res->so_target : NULL;
+ 
++      if (so_target) {
++         pDevice->draw_so_resource = res;
++      }
+       if (so_target && pDevice->draw_so_target != so_target) {
+          if (pDevice->draw_so_target) {
+             pipe_so_target_reference(&pDevice->draw_so_target, NULL);
+diff --color -u -r a/src/gallium/frontends/d3d10umd/Resource.cpp b/src/gallium/frontends/d3d10umd/Resource.cpp
+--- a/src/gallium/frontends/d3d10umd/Resource.cpp
++++ b/src/gallium/frontends/d3d10umd/Resource.cpp
+@@ -541,6 +541,17 @@
+ 
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    Resource *pResource = CastResource(hResource);
++   Device *pDevice = CastDevice(hDevice);
++
++   /* moose-ripple: nobody counts into or draws from a buffer that is gone */
++   for (unsigned i = 0; i < PIPE_MAX_SO_BUFFERS; ++i) {
++      if (pDevice->so_resources[i] == pResource) {
++         pDevice->so_resources[i] = NULL;
++      }
++   }
++   if (pDevice->draw_so_resource == pResource) {
++      pDevice->draw_so_resource = NULL;
++   }
+ 
+    if (pResource->so_target) {
+       pipe_so_target_reference(&pResource->so_target, NULL);
+diff --color -u -r a/src/gallium/frontends/d3d10umd/Shader.cpp b/src/gallium/frontends/d3d10umd/Shader.cpp
+--- a/src/gallium/frontends/d3d10umd/Shader.cpp
++++ b/src/gallium/frontends/d3d10umd/Shader.cpp
+@@ -1067,7 +1067,16 @@
+       if (buffer) {
+          unsigned buffer_size = buffer->width0;
+ 
+-         if (!so_target ||
++         /* moose-ripple: an offset (anything but -1, "go on where it stopped") starts the
++          * buffer afresh. The host renderer ends its transform feedback only when a target
++          * is destroyed, so a kept target went on behind what the last pass wrote and ran
++          * off the end of the buffer after a few frames: a new target each time. */
++         const bool restart = !pOffsets || pOffsets[i] != (UINT)-1;
++
++         if (restart) {
++            resource->so_vertices = 0;
++         }
++         if (!so_target || restart ||
+              so_target->buffer != buffer ||
+              so_target->buffer_size != buffer_size) {
+             if (so_target) {
+@@ -1080,10 +1089,12 @@
+          }
+       }
+       pDevice->so_targets[i] = so_target;
++      pDevice->so_resources[i] = so_target ? resource : NULL;
+    }
+ 
+    for (i = 0; i < ClearTargets; ++i) {
+       pDevice->so_targets[SOTargets + i] = NULL;
++      pDevice->so_resources[SOTargets + i] = NULL;
+    }
+ 
+    if (!pipe->set_stream_output_targets) {
+@@ -1103,6 +1114,7 @@
+       }
+    }
+ 
++   pDevice->so_count = set;
+    pipe->set_stream_output_targets(pipe, set, pDevice->so_targets,
+                                    pOffsets);
+ }
+diff --color -u -r a/src/gallium/frontends/d3d10umd/State.h b/src/gallium/frontends/d3d10umd/State.h
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -99,6 +99,11 @@
+ 
+    struct pipe_stream_output_target *so_targets[PIPE_MAX_SO_BUFFERS];
+    struct pipe_stream_output_target *draw_so_target;
++   /* moose-ripple: the buffers behind the targets set now and behind the vertex buffer a
++    * DrawAuto reads, for the count of vertices streamed out (Resource.so_vertices) */
++   struct Resource *so_resources[PIPE_MAX_SO_BUFFERS];
++   unsigned so_count;
++   struct Resource *draw_so_resource;
+    Shader *bound_empty_gs;
+    Shader *bound_vs;
+ 
+@@ -181,6 +186,9 @@
+    struct pipe_resource *resource;
+    struct pipe_transfer **transfers;
+    struct pipe_stream_output_target *so_target;
++   /* moose-ripple: vertices streamed into this buffer since its target was last set with an
++    * offset; what a DrawAuto from it draws */
++   unsigned so_vertices;
+ };
+ 
+ 

@@ -1,0 +1,34 @@
+Direct3D 10: a buffer goes to the host with one bind flag. A Direct3D 10 buffer can be a
+stream output target and a vertex buffer at once; the host renderer takes a buffer with
+exactly one buffer flag and refused the pair ("Invalid texture bind flags 0x810"), the
+stream output target made of it failed and the context was lost. The DirectX SDK's
+ParticlesGS showed noise.
+
+--- a/src/gallium/frontends/d3d10umd/Resource.cpp
++++ b/src/gallium/frontends/d3d10umd/Resource.cpp
+@@ -323,6 +323,25 @@
+       templat.bind |= PIPE_BIND_DISPLAY_TARGET;
+    }
+ 
++   if (templat.target == PIPE_BUFFER) {
++      /* moose-ripple: one use per buffer. Direct3D 10 lets a buffer be a stream output target
++       * and a vertex buffer at once (every program that draws what it streamed out makes
++       * one), but the host renderer takes a buffer with exactly one of these flags and
++       * refuses any other as a texture with wrong flags; the stream output target made of it
++       * then failed and the context was lost. The flag only picks the host's first binding
++       * point: the buffer can be bound to the others afterwards. */
++      static const unsigned one_of[] = {
++         PIPE_BIND_STREAM_OUTPUT, PIPE_BIND_CONSTANT_BUFFER,
++         PIPE_BIND_VERTEX_BUFFER, PIPE_BIND_INDEX_BUFFER,
++      };
++      for (unsigned i = 0; i < ARRAY_SIZE(one_of); ++i) {
++         if (templat.bind & one_of[i]) {
++            templat.bind = one_of[i];
++            break;
++         }
++      }
++   }
++
+    if (templat.target != PIPE_BUFFER) {
+       if (!screen->is_format_supported(screen,
+                                        templat.format,
