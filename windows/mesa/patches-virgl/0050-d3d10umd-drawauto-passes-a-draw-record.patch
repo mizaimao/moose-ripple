@@ -1,0 +1,26 @@
+Direct3D 10: DrawAuto passes a draw record. The count of such a draw comes from the stream
+output target, and the call gave the driver below no draw record at all; virgl writes the
+record's start and count into its command and read them from a null pointer. A program
+that draws what it streamed out (the DirectX SDK's ParticlesGS) ended at its first frame.
+
+--- a/src/gallium/frontends/d3d10umd/Draw.cpp
++++ b/src/gallium/frontends/d3d10umd/Draw.cpp
+@@ -349,7 +349,10 @@
+    Device *pDevice = CastDevice(hDevice);
+    struct pipe_draw_info info;
+    struct pipe_draw_indirect_info indirect;
+-
++   /* moose-ripple: the count comes from the stream output target, but the driver below
++    * still reads a draw record (virgl writes its start and count into the command): without
++    * one, the first DrawAuto of a program was an access violation. */
++   struct pipe_draw_start_count_bias draw = {};
+ 
+    if (!pDevice->draw_so_target) {
+       LOG_UNSUPPORTED("DrawAuto without a set source buffer!");
+@@ -365,5 +368,5 @@
+    memset(&indirect, 0, sizeof indirect);
+    indirect.count_from_stream_output = pDevice->draw_so_target;
+ 
+-   pDevice->pipe->draw_vbo(pDevice->pipe, &info, 0, &indirect, NULL, 1);
++   pDevice->pipe->draw_vbo(pDevice->pipe, &info, 0, &indirect, &draw, 1);
+ }

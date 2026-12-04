@@ -1,0 +1,76 @@
+Direct3D 10: the DXGI blit. DXGI copies a swap chain's back buffer with pfnBlt wherever it
+does not flip: a window's swap chain copies into the surface the compositor shows, and a
+multisampled one resolves first. The entry point returned success without copying, so every
+windowed Direct3D 10 program showed a black window. It is now one blit on the context, with
+the destination area DXGI names; the first four calls are logged.
+
+--- a/src/gallium/frontends/d3d10umd/DxgiFns.cpp
++++ b/src/gallium/frontends/d3d10umd/DxgiFns.cpp
+@@ -41,6 +41,8 @@
+ #include "State.h"
+ 
+ #include "Debug.h"
++#include "RippleLog.h"
++#include "util/box.h"
+ 
+ #include "frontend/winsys_handle.h"
+ #include "pipe/p_defines.h"
+@@ -309,7 +311,57 @@
+ HRESULT APIENTRY
+ _Blt(DXGI_DDI_ARG_BLT *Blt)
+ {
+-   LOG_UNSUPPORTED_ENTRYPOINT();
++   LOG_ENTRYPOINT();
++
++   /* moose-ripple: DXGI copies the back buffer with this call wherever it does not flip: a
++    * window's swap chain copies into the surface the compositor shows, a multisampled one
++    * resolves first. It was left out, and every such window stayed black. */
++   Device *pDevice = CastDevice(Blt->hDevice);
++   struct pipe_context *pipe = pDevice->pipe;
++   struct pipe_resource *dst = CastPipeResource(Blt->hDstResource);
++   struct pipe_resource *src = CastPipeResource(Blt->hSrcResource);
++   static unsigned logged;
++
++   if (!dst || !src || Blt->DstRight <= Blt->DstLeft || Blt->DstBottom <= Blt->DstTop) {
++      ripple_logf("d3d10: DXGI blit without a source, a destination or an area");
++      return S_OK;
++   }
++
++   const unsigned src_level = Blt->SrcSubresource % (src->last_level + 1u);
++   const unsigned src_layer = Blt->SrcSubresource / (src->last_level + 1u);
++   const unsigned dst_level = Blt->DstSubresource % (dst->last_level + 1u);
++   const unsigned dst_layer = Blt->DstSubresource / (dst->last_level + 1u);
++   const int src_width = (int)u_minify(src->width0, src_level);
++   const int src_height = (int)u_minify(src->height0, src_level);
++   const int dst_width = (int)(Blt->DstRight - Blt->DstLeft);
++   const int dst_height = (int)(Blt->DstBottom - Blt->DstTop);
++
++   if (logged < 4) {
++      ++logged;
++      ripple_logf("d3d10: DXGI blit %dx%d (%s, %u samples) to %dx%d at %u,%u (%s), flags 0x%x, rotation %u",
++                  src_width, src_height, util_format_short_name(src->format),
++                  (unsigned)src->nr_samples, dst_width, dst_height,
++                  (unsigned)Blt->DstLeft, (unsigned)Blt->DstTop,
++                  util_format_short_name(dst->format), (unsigned)Blt->Flags.Value,
++                  (unsigned)Blt->Rotate);
++   }
++
++   struct pipe_blit_info info;
++   memset(&info, 0, sizeof info);
++   info.src.resource = src;
++   info.src.level = src_level;
++   info.src.format = src->format;
++   u_box_3d(0, 0, (int)src_layer, src_width, src_height, 1, &info.src.box);
++   info.dst.resource = dst;
++   info.dst.level = dst_level;
++   info.dst.format = dst->format;
++   u_box_3d((int)Blt->DstLeft, (int)Blt->DstTop, (int)dst_layer, dst_width, dst_height, 1,
++            &info.dst.box);
++   info.mask = PIPE_MASK_RGBA;
++   info.filter = src_width == dst_width && src_height == dst_height ?
++      PIPE_TEX_FILTER_NEAREST : PIPE_TEX_FILTER_LINEAR;
++   /* A rotated screen (Rotate above identity) is not turned: the copy stays upright. */
++   pipe->blit(pipe, &info);
+ 
+    return S_OK;
+ }
