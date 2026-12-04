@@ -10,6 +10,7 @@
  *     -a                clear with alpha 0 (an opaque surface must still show the background)
  *     -o                a surface that is not opaque: the desktop shows through around the gears
  *     -f N              stop drawing after N frames: what stays on screen is up to the system
+ *     -S N              a multisampled pixel format with N samples (issue 325)
  *     -l MS             keep the CPU busy for MS milliseconds in every frame, like a program
  *                       that needs that long to draw
  *   Things the window does by itself, from 3 s on, the same on any driver:
@@ -38,6 +39,7 @@ static int cover_test;         /* -c: a plain window crosses over the GL window 
 static int mini_test;          /* -z: minimise at 3 s, restore at 6 s */
 static int not_opaque;        /* -o: surface opacity 0 */
 static int max_frames;         /* -f N: stop drawing after N frames */
+static int samples;            /* -S N: multisampled, N samples */
 static int drawn;              /* frames drawn so far */
 static double load_ms;         /* -l MS: busy time per frame */
 static NSWindow *cover;
@@ -127,6 +129,13 @@ static GLuint make_gear(float r0, float r1, float r2, float w, int teeth, const 
     gears[1] = make_gear(0.5f, 1.65f, 2.35f, 2.0f, 10, green);
     gears[2] = make_gear(1.3f, 1.65f, 2.35f, 0.5f, 10, blue);
     printf("GL_RENDERER %s\nGL_VERSION  %s\n", glGetString(GL_RENDERER), glGetString(GL_VERSION));
+    if (samples > 0) {
+        GLint sb = -1, sn = -1;
+        glGetIntegerv(0x80A8 /* GL_SAMPLE_BUFFERS */, &sb);
+        glGetIntegerv(0x80A9 /* GL_SAMPLES */, &sn);
+        printf("GL_SAMPLE_BUFFERS %d GL_SAMPLES %d (asked %d)\n", (int)sb, (int)sn, samples);
+        glEnable(0x809D /* GL_MULTISAMPLE */);
+    }
     fflush(stdout);
     start = last_report = [NSDate timeIntervalSinceReferenceDate];
     [NSTimer scheduledTimerWithTimeInterval:0.001 target:self selector:@selector(tick:)
@@ -309,6 +318,10 @@ int main(int argc, char **argv)
             load_ms = atof(argv[++i]);
             continue;
         }
+        if (!strcmp(argv[i], "-S") && i + 1 < argc) {
+            samples = atoi(argv[++i]);
+            continue;
+        }
         if (!strcmp(argv[i], "-f") && i + 1 < argc) {
             max_frames = atoi(argv[++i]);
             continue;
@@ -321,9 +334,16 @@ int main(int argc, char **argv)
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
 
+    /* The zeros at the end take -S's attributes. */
     NSOpenGLPixelFormatAttribute attrs[] = { NSOpenGLPFAAccelerated, NSOpenGLPFANoRecovery,
         NSOpenGLPFADoubleBuffer, NSOpenGLPFAColorSize, 24, NSOpenGLPFAAlphaSize, 8,
-        NSOpenGLPFADepthSize, 24, 0 };
+        NSOpenGLPFADepthSize, 24, 0, 0, 0, 0, 0, 0 };
+    if (samples > 0) {
+        NSOpenGLPixelFormatAttribute *a = attrs + 9;
+        *a++ = NSOpenGLPFASampleBuffers; *a++ = 1;
+        *a++ = NSOpenGLPFASamples; *a++ = (NSOpenGLPixelFormatAttribute)samples;
+        *a++ = NSOpenGLPFAMultisample;
+    }
     /* -s: Apple's software renderer (kCGLRendererGenericFloatID), as a reference. */
     NSOpenGLPixelFormatAttribute soft[] = { NSOpenGLPFARendererID, 0x00020400,
         NSOpenGLPFADoubleBuffer, NSOpenGLPFAColorSize, 24, NSOpenGLPFAAlphaSize, 8,

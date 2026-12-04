@@ -362,7 +362,7 @@ gldChoosePixelFormat(struct gld_pixel_format **out, const uint32_t *attrs)
    uint32_t flags = GLD_FLAG_ACCELERATED | GLD_FLAG_COMPLIANT | GLD_FLAG_ROBUST;
    uint32_t buffer_mode = 0, depth = 0, stencil = 0, aux = 0, mask = lib_display_mask;
    uint32_t sample_buffers = 0, samples = 0;
-   bool minimum = false, ok = true, sample_alpha = false;
+   bool minimum = false, ok = true, sample_alpha = false, over_max = false;
 
    if (ripple_gld_dbg_file()) {
       fprintf(ripple_gld_dbg_file(), "RippleGLDriver: gldChoosePixelFormat attrs:");
@@ -397,10 +397,15 @@ gldChoosePixelFormat(struct gld_pixel_format **out, const uint32_t *attrs)
                         "kCGLPFAAuxDepthStencil");
          break;
       case kCGLPFAAccumSize:    ok = *++a == 0; break;
-      /* Multisampling (issue 325): kCGLPFASamples is a lower bound; more than we offer is no
-       * match, as on Apple's renderers. Samples without a sample buffer mean none. */
+      /* Multisampling (issue 325): kCGLPFASamples is a lower bound; more than the renderer's
+       * maximum is no match, as on any renderer, and not a skip (Cinebench R11.5 asks for 1 to
+       * 31 samples in turn to find the maximum). Samples without a sample buffer mean none. */
       case kCGLPFASampleBuffers: sample_buffers = *++a; ok = sample_buffers <= 1; break;
-      case kCGLPFASamples:      samples = *++a; ok = samples <= RIPPLE_MAX_SAMPLES; break;
+      case kCGLPFASamples:
+         samples = *++a;
+         ok = samples <= RIPPLE_MAX_SAMPLES;
+         over_max = !ok;
+         break;
       case kCGLPFAMultisample:  break;         /* a preference among sampling kinds: ours */
       case kCGLPFASupersample:
          ripple_gl_skip("supersampling asked, multisampling given", "kCGLPFASupersample");
@@ -417,7 +422,7 @@ gldChoosePixelFormat(struct gld_pixel_format **out, const uint32_t *attrs)
       }
    }
    DBG("gldChoosePixelFormat: %s (mask 0x%x)\n", ok && mask ? "match" : "no match", mask);
-   if (!ok && refused) {                /* something asked for that we don't offer */
+   if (!ok && refused && !over_max) {   /* something asked for that we don't offer */
       char detail[48];
       bool valued = *refused != kCGLPFAStereo && *refused != kCGLPFAColorFloat;
       if (valued)
@@ -451,7 +456,7 @@ gldChoosePixelFormat(struct gld_pixel_format **out, const uint32_t *attrs)
       /* A sample buffer with no count named: the fewest samples there are (a guess at what
        * Apple's renderers give; not checked against one). */
       pf->sample_buffers = 1;
-      pf->samples = (uint16_t)(samples > 1 ? samples : 2);
+      pf->samples = samples > 4 ? 8 : samples > 2 ? 4 : 2;   /* the counts hosts have */
       pf->sample_mode = kCGLMultisampleBit;
       pf->sample_alpha = sample_alpha;
    }
