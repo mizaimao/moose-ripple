@@ -98,6 +98,13 @@ static const struct { const char *prefix; const char *why; } rec_known[] = {
     { "run_peel#0/2", "a depth gap of about 3e-8 shown a million times larger, under the case's threshold" },
     { "run_peel#0/5", "a depth gap of about 3e-8 shown a million times larger, under the case's threshold" },
     { "run_peel#0/8", "a depth gap of about 3e-8 shown a million times larger, under the case's threshold" },
+    /* Not a wrong picture on either side either: the samepos quad is not flat, and the two
+     * renderers split it into triangles along different diagonals (ours 1-3, as Mesa does so
+     * that both triangles hold the last corner; Apple's 0-2), which OpenGL leaves open. Along
+     * 1-3 it covers 3999 of 4096 pixels, along 0-2 all of them (issue 307; the case's last two
+     * reads draw each split as triangles, and those must agree). */
+    { "run_samepos#0/0", "a quad that is not flat, split along the other diagonal (issue 307)" },
+    { "run_samepos#0/1", "a quad that is not flat, split along the other diagonal (issue 307)" },
     { NULL, NULL }
 };
 
@@ -1114,6 +1121,28 @@ static void run_samepos(const char *name, CGLPixelFormatAttribute renderer)
         }
         printf("  second program with %s: its pixels %4d, the first program's left %4d; GL error "
                "0x%x\n", t ? "GL_LESS " : "GL_EQUAL", blue, red, glGetError());
+    }
+    /* The quad is not flat, so what it covers depends on the diagonal it is split along
+     * (issue 307). Each split drawn as two triangles with the first program: every renderer
+     * must cover the same (4096 along 0-2, 3999 along 1-3 by arithmetic). */
+    static const int split[2][6] = { { 0, 1, 2, 0, 2, 3 }, { 0, 1, 3, 1, 2, 3 } };
+    for (int k = 0; k < 2; k++) {
+        unsigned char px[W * H * 4];
+        int red = 0;
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        glDepthFunc(GL_LESS);
+        glUseProgramObjectARB(prog[0]);
+        glUniformMatrix4fvARB(glGetUniformLocationARB(prog[0], "transmatrix"), 1, GL_FALSE, trans);
+        glBegin(GL_TRIANGLES);
+        for (int v = 0; v < 6; v++)
+            glVertex3fv(quad[split[k][v]]);
+        glEnd();
+        glUseProgramObjectARB(0);
+        glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        for (int i = 0; i < W * H; i++)
+            red += px[i * 4] > 128;
+        printf("  as triangles, split along %s: %4d pixels\n", k ? "1-3" : "0-2", red);
     }
     glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, 0);
     CGLSetCurrentContext(NULL);
