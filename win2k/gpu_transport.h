@@ -111,7 +111,14 @@ typedef struct {
     ULONG allocated;
 } RB2K_DMA_SEGMENT;
 
-enum { RB2K_D7_FLIGHT_SLOTS = 2 };
+/* Frame packets the host may hold at once; a further one waits for the oldest (wait_job in
+ * gpu_transport.c). Two until 3 December 2026: on the rig 3DMark03's game tests then spent a
+ * fifth to two thirds of their time in that wait, in Wings of Fury with the host card idle a
+ * third to half of the time. Four gave Wings 494 to 612 frames a second and the other game
+ * tests 9 to 13% (three: 600). Each slot takes two of the control queue's 16 shared
+ * descriptors (FrameFirstDesc) and a packet buffer; a frame of those tests is several packets,
+ * so four in flight is less than a frame of delay. */
+enum { RB2K_D7_FLIGHT_SLOTS = 4 };
 typedef struct {
     RB2K_IMAGE *image;
     RB2K_D3D7_COMPLETED work;

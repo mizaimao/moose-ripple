@@ -219,7 +219,7 @@ static BOOL scene(IDirect3DDevice7 *device, IDirectDrawSurface7 *target, HDC dc,
                last.limit, last.peak, queued, completed, last.pending, last.failed-first.failed,
                last.throttleWaits-first.throttleWaits, (last.throttleTicks-first.throttleTicks)*1000000/last.frequency,
                last.accessWaits-first.accessWaits, (last.accessTicks-first.accessTicks)*1000000/last.frequency);
-        if (queued != (hardware && last.limit == 2 ? Frames : 0) || completed != queued ||
+        if (queued != (hardware && last.limit >= 2 ? Frames : 0) || completed != queued ||
             last.peak > last.limit || last.pending || last.failed != first.failed) return FALSE;
     }
     printf("D7 timed frames=%d us=%I64d\n", Frames, (end.QuadPart-start.QuadPart)*1000000/clock.QuadPart);
