@@ -1,0 +1,94 @@
+--- a/src/gallium/drivers/virgl/virgl_context.c	2026-12-02 23:29:23.888085258 -0500
++++ b/src/gallium/drivers/virgl/virgl_context.c	2026-12-02 23:29:23.904085704 -0500
+@@ -918,6 +918,48 @@
+    nir_metadata_preserve(impl, nir_metadata_control_flow);
+ }
+ 
++/* Point sprite coordinates with their origin at the top, on a GLES host. OpenGL ES has no
++ * GL_POINT_SPRITE_COORD_ORIGIN, and virglrenderer there gives gl_PointCoord with the origin at
++ * the bottom whatever the rasterizer state asks (a 2x2 sprite texture came out with its rows
++ * swapped in UTM). For each replaced texture coordinate k in units, its reads take 1 - y. The
++ * state tracker gives a fixed-function shader's texture coordinate k the location VARk when the
++ * driver has no texture coordinate semantic, as virgl, and TEXk otherwise. */
++static void
++virgl_flip_sprite_coords(nir_shader *s, unsigned units)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(s);
++   nir_builder b = nir_builder_create(impl);
++
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr_safe(instr, block) {
++         nir_intrinsic_instr *load;
++         nir_variable *var;
++         nir_def *y, *flipped;
++         int k = -1;
++
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         load = nir_instr_as_intrinsic(instr);
++         if (load->intrinsic != nir_intrinsic_load_deref)
++            continue;
++         var = nir_intrinsic_get_var(load, 0);
++         if (!var || var->data.mode != nir_var_shader_in)
++            continue;
++         if (var->data.location >= VARYING_SLOT_TEX0 && var->data.location <= VARYING_SLOT_TEX7)
++            k = var->data.location - VARYING_SLOT_TEX0;
++         else if (var->data.location >= VARYING_SLOT_VAR0 && var->data.location < VARYING_SLOT_VAR0 + 8)
++            k = var->data.location - VARYING_SLOT_VAR0;
++         if (k < 0 || !(units & (1u << k)) || load->def.num_components < 2)
++            continue;
++         b.cursor = nir_after_instr(instr);
++         y = nir_channel(&b, &load->def, 1);
++         flipped = nir_vector_insert_imm(&b, &load->def, nir_fsub_imm(&b, 1.0, y), 1);
++         nir_def_rewrite_uses_after(&load->def, flipped, flipped->parent_instr);
++      }
++   }
++   nir_metadata_preserve(impl, nir_metadata_control_flow);
++}
++
+ /* A fragment shader on a GLES host: the shader as made, and variants for the state the host
+  * can't do (struct virgl_fs_key), one for each key. */
+ struct virgl_fs {
+@@ -975,6 +1017,8 @@
+    if (key->planes)
+       virgl_clip_discard(state.ir.nir, key->planes);
+    virgl_tex_bias(state.ir.nir, key->bias);
++   if (key->sprites)
++      virgl_flip_sprite_coords(state.ir.nir, key->sprites);
+    handle = (uint32_t)(unsigned long)virgl_shader_encoder(&vctx->base, &state, PIPE_SHADER_FRAGMENT);
+    if (!handle)
+       return fs->handle;
+@@ -1217,12 +1261,15 @@
+       return;
+ 
+    if (vctx->fs) {
+-      /* the fragment shader variant for the enabled clip planes and the samplers' LOD bias
+-       * (virgl_fs_variant) */
++      /* the fragment shader variant for the enabled clip planes, the samplers' LOD bias and
++       * the point sprite coordinates (virgl_fs_variant) */
+       struct virgl_fs_key key = { 0 };
+       if (virgl_host_lacks_clip_distance(rs))
+          key.planes = vctx->rs_state.rs.clip_plane_enable & 0xff;
+       memcpy(key.bias, vctx->fs_bias, sizeof(key.bias));
++      if (dinfo->mode == MESA_PRIM_POINTS && vctx->rs_state.rs.point_quad_rasterization &&
++          vctx->rs_state.rs.sprite_coord_mode == PIPE_SPRITE_COORD_UPPER_LEFT)
++         key.sprites = vctx->rs_state.rs.sprite_coord_enable & 0xff;
+       if (memcmp(&key, &vctx->fs_key, sizeof(key))) {
+          vctx->fs_key = key;
+          virgl_encode_bind_shader(vctx, virgl_fs_variant(vctx, vctx->fs, &key),
+--- a/src/gallium/drivers/virgl/virgl_context.h	2026-12-02 23:29:23.888085258 -0500
++++ b/src/gallium/drivers/virgl/virgl_context.h	2026-12-02 23:29:23.904085704 -0500
+@@ -68,10 +68,12 @@
+ 
+ /* What a fragment shader variant on a GLES host is made for: the clip planes it discards
+  * outside (on a host without clip distances) and the LOD bias it adds for each sampler
+- * (GLES has no sampler LOD bias). All zero: the shader as made. */
++ * (GLES has no sampler LOD bias), and the point sprite coordinates it turns over (GLES has
++ * no sprite origin). All zero: the shader as made. */
+ #define VIRGL_FS_BIAS_SAMPLERS 8
+ struct virgl_fs_key {
+    unsigned planes;
++   unsigned sprites;    /* point sprite coordinates to turn upside down (virgl_flip_sprite_coords) */
+    float bias[VIRGL_FS_BIAS_SAMPLERS];
+ };
+ 

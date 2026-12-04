@@ -1,0 +1,262 @@
+--- a/src/gallium/drivers/virgl/virgl_context.c	2026-12-02 22:38:41.604413435 -0500
++++ b/src/gallium/drivers/virgl/virgl_context.c	2026-12-02 22:38:41.620413892 -0500
+@@ -884,24 +884,65 @@
+    return virgl_shader_encoder(ctx, shader, PIPE_SHADER_GEOMETRY);
+ }
+ 
+-/* A fragment shader on a host without clip distances: the shader as made, and variants that
+- * discard the fragments outside the enabled clip planes, one for each set of planes. */
++/* The sampler LOD bias in the shader, for a GLES host: each implicit-LOD lookup through a
++ * sampler with a bias takes it as a bias operand (txb), added to a bias already there. */
++static void
++virgl_tex_bias(nir_shader *s, const float *bias)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(s);
++   nir_builder b = nir_builder_create(impl);
++
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         nir_tex_instr *tex;
++         nir_def *add;
++         int i;
++
++         if (instr->type != nir_instr_type_tex)
++            continue;
++         tex = nir_instr_as_tex(instr);
++         if ((tex->op != nir_texop_tex && tex->op != nir_texop_txb) ||
++             tex->sampler_index >= VIRGL_FS_BIAS_SAMPLERS || bias[tex->sampler_index] == 0.0f)
++            continue;
++         b.cursor = nir_before_instr(instr);
++         add = nir_imm_float(&b, bias[tex->sampler_index]);
++         i = nir_tex_instr_src_index(tex, nir_tex_src_bias);
++         if (i >= 0) {
++            nir_src_rewrite(&tex->src[i].src, nir_fadd(&b, tex->src[i].src.ssa, add));
++         } else {
++            tex->op = nir_texop_txb;
++            nir_tex_instr_add_src(tex, nir_tex_src_bias, add);
++         }
++      }
++   }
++   nir_metadata_preserve(impl, nir_metadata_control_flow);
++}
++
++/* A fragment shader on a GLES host: the shader as made, and variants for the state the host
++ * can't do (struct virgl_fs_key), one for each key. */
+ struct virgl_fs {
+    uint32_t handle;
+    nir_shader *nir;     /* a copy to make the variants from; NULL for a TGSI shader */
+    unsigned num_variants;
+    struct {
+-      unsigned planes;
++      struct virgl_fs_key key;
+       uint32_t handle;
+    } variants[8];
+ };
+ 
++static bool
++virgl_fs_key_zero(const struct virgl_fs_key *key)
++{
++   static const struct virgl_fs_key zero;
++   return !memcmp(key, &zero, sizeof(zero));
++}
++
+ static void *virgl_create_fs_state(struct pipe_context *ctx,
+                                    const struct pipe_shader_state *shader)
+ {
+    struct virgl_fs *fs;
+ 
+-   if (!virgl_host_lacks_clip_distance(virgl_screen(ctx->screen)))
++   if (!virgl_host_is_gles(virgl_screen(ctx->screen)))
+       return virgl_shader_encoder(ctx, shader, PIPE_SHADER_FRAGMENT);
+    fs = CALLOC_STRUCT(virgl_fs);
+    if (!fs)
+@@ -917,26 +958,29 @@
+    return fs;
+ }
+ 
+-/* The shader to bind for these enabled clip planes. */
+-static uint32_t virgl_fs_variant(struct virgl_context *vctx, struct virgl_fs *fs, unsigned planes)
++/* The shader to bind for this key. */
++static uint32_t virgl_fs_variant(struct virgl_context *vctx, struct virgl_fs *fs,
++                                 const struct virgl_fs_key *key)
+ {
+    struct pipe_shader_state state = { .type = PIPE_SHADER_IR_NIR };
+    uint32_t handle;
+    unsigned i;
+ 
+-   if (!planes || !fs->nir)
++   if (virgl_fs_key_zero(key) || !fs->nir)
+       return fs->handle;
+    for (i = 0; i < fs->num_variants; i++)
+-      if (fs->variants[i].planes == planes)
++      if (!memcmp(&fs->variants[i].key, key, sizeof(*key)))
+          return fs->variants[i].handle;
+    state.ir.nir = nir_shader_clone(NULL, fs->nir);
+-   virgl_clip_discard(state.ir.nir, planes);
++   if (key->planes)
++      virgl_clip_discard(state.ir.nir, key->planes);
++   virgl_tex_bias(state.ir.nir, key->bias);
+    handle = (uint32_t)(unsigned long)virgl_shader_encoder(&vctx->base, &state, PIPE_SHADER_FRAGMENT);
+    if (!handle)
+       return fs->handle;
+    if (fs->num_variants == ARRAY_SIZE(fs->variants))    /* full: the newest goes */
+       virgl_encode_delete_object(vctx, fs->variants[--fs->num_variants].handle, VIRGL_OBJECT_SHADER);
+-   fs->variants[fs->num_variants].planes = planes;
++   fs->variants[fs->num_variants].key = *key;
+    fs->variants[fs->num_variants++].handle = handle;
+    return handle;
+ }
+@@ -947,7 +991,7 @@
+ {
+    struct virgl_context *vctx = virgl_context(ctx);
+ 
+-   if (virgl_host_lacks_clip_distance(virgl_screen(ctx->screen))) {
++   if (virgl_host_is_gles(virgl_screen(ctx->screen))) {
+       struct virgl_fs *f = fs;
+       unsigned i;
+       if (vctx->fs == f)
+@@ -1045,9 +1089,9 @@
+    uint32_t handle = (unsigned long)vss;
+    struct virgl_context *vctx = virgl_context(ctx);
+ 
+-   if (virgl_host_lacks_clip_distance(virgl_screen(ctx->screen))) {
++   if (virgl_host_is_gles(virgl_screen(ctx->screen))) {
+       vctx->fs = vss;
+-      vctx->fs_planes = 0;
++      memset(&vctx->fs_key, 0, sizeof(vctx->fs_key));
+       handle = vss ? vctx->fs->handle : 0;
+    }
+ 
+@@ -1172,11 +1216,18 @@
+        !u_trim_pipe_prim(dinfo->mode, (unsigned*)&draws[0].count))
+       return;
+ 
+-   if (vctx->fs && (vctx->rs_state.rs.clip_plane_enable & 0xff) != vctx->fs_planes) {
+-      /* the fragment shader variant for the enabled clip planes (virgl_fs_variant) */
+-      vctx->fs_planes = vctx->rs_state.rs.clip_plane_enable & 0xff;
+-      virgl_encode_bind_shader(vctx, virgl_fs_variant(vctx, vctx->fs, vctx->fs_planes),
+-                               PIPE_SHADER_FRAGMENT);
++   if (vctx->fs) {
++      /* the fragment shader variant for the enabled clip planes and the samplers' LOD bias
++       * (virgl_fs_variant) */
++      struct virgl_fs_key key = { 0 };
++      if (virgl_host_lacks_clip_distance(rs))
++         key.planes = vctx->rs_state.rs.clip_plane_enable & 0xff;
++      memcpy(key.bias, vctx->fs_bias, sizeof(key.bias));
++      if (memcmp(&key, &vctx->fs_key, sizeof(key))) {
++         vctx->fs_key = key;
++         virgl_encode_bind_shader(vctx, virgl_fs_variant(vctx, vctx->fs, &key),
++                                  PIPE_SHADER_FRAGMENT);
++      }
+    }
+    if (vctx->rs_state.pv_last && !vctx->pv_converting &&
+        dinfo->mode != MESA_PRIM_POINTS && dinfo->mode < MESA_PRIM_LINES_ADJACENCY) {
+@@ -1390,16 +1441,32 @@
+    FREE(view);
+ }
+ 
++/* A sampler state on a GLES host: its handle and the LOD bias the host ignores. */
++struct virgl_sampler {
++   uint32_t handle;
++   float lod_bias;
++};
++
+ static void *virgl_create_sampler_state(struct pipe_context *ctx,
+                                         const struct pipe_sampler_state *state)
+ {
+    struct virgl_context *vctx = virgl_context(ctx);
++   struct virgl_sampler *sampler;
+    uint32_t handle;
+ 
+    handle = virgl_object_assign_handle();
+ 
+    virgl_encode_sampler_state(vctx, handle, state);
+-   return (void *)(unsigned long)handle;
++   if (!virgl_host_is_gles(virgl_screen(ctx->screen)))
++      return (void *)(unsigned long)handle;
++   sampler = CALLOC_STRUCT(virgl_sampler);
++   if (!sampler) {
++      virgl_encode_delete_object(vctx, handle, VIRGL_OBJECT_SAMPLER_STATE);
++      return NULL;
++   }
++   sampler->handle = handle;
++   sampler->lod_bias = state->lod_bias;
++   return sampler;
+ }
+ 
+ static void virgl_delete_sampler_state(struct pipe_context *ctx,
+@@ -1408,6 +1475,10 @@
+    struct virgl_context *vctx = virgl_context(ctx);
+    uint32_t handle = (unsigned long)ss;
+ 
++   if (virgl_host_is_gles(virgl_screen(ctx->screen))) {
++      handle = ((struct virgl_sampler *)ss)->handle;
++      FREE(ss);
++   }
+    virgl_encode_delete_object(vctx, handle, VIRGL_OBJECT_SAMPLER_STATE);
+ }
+ 
+@@ -1420,6 +1491,17 @@
+    struct virgl_context *vctx = virgl_context(ctx);
+    uint32_t handles[PIPE_MAX_SAMPLERS];
+    int i;
++   if (virgl_host_is_gles(virgl_screen(ctx->screen))) {
++      for (i = 0; i < num_samplers; i++) {
++         struct virgl_sampler *sampler = samplers ? samplers[i] : NULL;
++         unsigned slot = start_slot + i;
++         handles[i] = sampler ? sampler->handle : 0;
++         if (shader == PIPE_SHADER_FRAGMENT && slot < VIRGL_FS_BIAS_SAMPLERS)
++            vctx->fs_bias[slot] = sampler ? sampler->lod_bias : 0.0f;
++      }
++      virgl_encode_bind_sampler_states(vctx, shader, start_slot, num_samplers, handles);
++      return;
++   }
+    for (i = 0; i < num_samplers; i++) {
+       handles[i] = (unsigned long)(samplers[i]);
+    }
+--- a/src/gallium/drivers/virgl/virgl_context.h	2026-12-02 22:38:41.604413435 -0500
++++ b/src/gallium/drivers/virgl/virgl_context.h	2026-12-02 22:38:41.620413892 -0500
+@@ -66,6 +66,15 @@
+    uint32_t image_enabled_mask;
+ };
+ 
++/* What a fragment shader variant on a GLES host is made for: the clip planes it discards
++ * outside (on a host without clip distances) and the LOD bias it adds for each sampler
++ * (GLES has no sampler LOD bias). All zero: the shader as made. */
++#define VIRGL_FS_BIAS_SAMPLERS 8
++struct virgl_fs_key {
++   unsigned planes;
++   float bias[VIRGL_FS_BIAS_SAMPLERS];
++};
++
+ struct virgl_context {
+    struct pipe_context base;
+    struct virgl_cmd_buf *cbuf;
+@@ -99,8 +108,9 @@
+ 
+    struct primconvert_context *primconvert;
+    bool pv_converting;
+-   struct virgl_fs *fs;    /* bound, on a host without clip distances */
+-   unsigned fs_planes;     /* the clip planes its bound variant discards for */
++   struct virgl_fs *fs;    /* bound, on a GLES host (virgl_fs_variant) */
++   struct virgl_fs_key fs_key;     /* of its bound variant */
++   float fs_bias[VIRGL_FS_BIAS_SAMPLERS];  /* LOD bias of the bound fragment samplers */
+    uint32_t hw_sub_ctx_id;
+ 
+    /* The total size of staging resources used in queued copy transfers. */
+--- a/src/gallium/drivers/virgl/virgl_screen.h	2026-12-02 22:38:41.608413548 -0500
++++ b/src/gallium/drivers/virgl/virgl_screen.h	2026-12-02 22:38:41.620413892 -0500
+@@ -121,6 +121,13 @@
+  * (ANGLE on Metal, as UTM uses on Apple silicon, offers only its own and Apple's extensions,
+  * which virglrenderer does not use). There the vertex shaders write the user clip plane
+  * distances as an ordinary varying and the fragment shaders discard (virgl_context.c). */
++/* The host renders with OpenGL ES (UTM's ANGLE on Metal): it ignores a sampler's LOD bias. */
++static inline bool
++virgl_host_is_gles(const struct virgl_screen *vs)
++{
++   return vs->caps.caps.v2.capability_bits & VIRGL_CAP_HOST_IS_GLES;
++}
++
+ static inline bool
+ virgl_host_lacks_clip_distance(const struct virgl_screen *vs)
+ {
