@@ -70,6 +70,13 @@ naming ([kmd-port-notes.md](kmd-port-notes.md), "chosen by their cost"). It does
 display type is `virtio-gl` (`vga: virtio-gl`). In UTM choose the display
 card `virtio-vga-gl (GPU Supported)`.
 
+A display with a window (`sdl,gl=on` or `gtk,gl=on`) is much faster than `egl-headless`. For
+`egl-headless` QEMU copies every frame the guest shows back from the graphics card, and the
+guest waits meanwhile. With 3DMark03 on Windows 7 that cost a third of the score on one host
+(17,350 against 28,728 with an SDL window); on another the first game test ran at 352 frames a
+second in place of 794, and Windows' clock lost up to a third of its ticks during the tests.
+Proxmox VE's `virtio-gl` display is `egl-headless`.
+
 Two settings make Windows' clock keep time while a game runs, which
 otherwise shows as stutter and as benchmark scores that are too high:
 `-machine hpet=off` and `-rtc driftfix=slew` (Proxmox VE sets both for its
