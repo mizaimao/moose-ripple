@@ -1,0 +1,168 @@
+Direct3D 10: stream output straight from the vertex shader. A program may make its stream
+output shader from a vertex shader's code; the driver then gets a geometry shader without
+code. The frontend created a Gallium geometry shader with no code for it, which only the
+software rasterizer takes: virgl read the null code and the program died at start
+(AdvancedParticles, Skinning10 and SubD10 of the DirectX SDK). Gallium keeps stream output
+with the last shader before the rasterizer, so such a shader is now the bound vertex
+shader's code with the stream output on it, made once per vertex shader it is used with,
+and no geometry shader is bound.
+
+diff --color -u -r a/src/gallium/frontends/d3d10umd/Draw.cpp b/src/gallium/frontends/d3d10umd/Draw.cpp
+--- a/src/gallium/frontends/d3d10umd/Draw.cpp
++++ b/src/gallium/frontends/d3d10umd/Draw.cpp
+@@ -147,26 +147,38 @@
+ {
+    if (pDevice->bound_empty_gs && pDevice->bound_vs &&
+        pDevice->bound_vs->state.tokens) {
++      /* moose-ripple: stream output straight from the vertex shader. Gallium keeps the
++       * stream output with the last shader before the rasterizer, so this is the bound
++       * vertex shader's code with the stream output on it, made once for each vertex shader
++       * it is used with, and no geometry shader (GsSetShader bound none). */
+       Shader *gs = pDevice->bound_empty_gs;
+       Shader *vs = pDevice->bound_vs;
+-      bool remapped = false;
+       struct pipe_context *pipe = pDevice->pipe;
+-      if (!gs->output_resolved) {
+-         for (unsigned i = 0; i < gs->state.stream_output.num_outputs; ++i) {
+-            unsigned mapping =
++      if (!gs->so_vs_handle || gs->so_vs_serial != vs->serial) {
++         struct pipe_shader_state state = vs->state;
++         state.stream_output = gs->state.stream_output;
++         for (unsigned i = 0; i < state.stream_output.num_outputs; ++i) {
++            state.stream_output.output[i].register_index =
+                ShaderFindOutputMapping(vs, gs->state.stream_output.output[i].register_index);
+-            if (mapping != gs->state.stream_output.output[i].register_index) {
+-               gs->state.stream_output.output[i].register_index = mapping;
+-               remapped = true;
++         }
++         if (gs->so_vs_handle) {
++            if (pDevice->so_vs_bound == gs->so_vs_handle) {
++               pDevice->so_vs_bound = NULL;
+             }
++            pipe->delete_vs_state(pipe, gs->so_vs_handle);
+          }
+-         if (remapped) {
+-            pipe->delete_gs_state(pipe, gs->handle);
+-            gs->handle = pipe->create_gs_state(pipe, &gs->state);
+-         }
+-         gs->output_resolved = true;
++         gs->so_vs_handle = pipe->create_vs_state(pipe, &state);
++         gs->so_vs_serial = vs->serial;
+       }
+-      pipe->bind_gs_state(pipe, gs->handle);
++      if (gs->so_vs_handle && pDevice->so_vs_bound != gs->so_vs_handle) {
++         pipe->bind_vs_state(pipe, gs->so_vs_handle);
++         pDevice->so_vs_bound = gs->so_vs_handle;
++      }
++   } else if (pDevice->so_vs_bound) {
++      Shader *vs = pDevice->bound_vs;
++      pDevice->pipe->bind_vs_state(pDevice->pipe,
++                                   vs && vs->handle ? vs->handle : pDevice->empty_vs);
++      pDevice->so_vs_bound = NULL;
+    }
+    update_velems(pDevice);
+ 
+diff --color -u -r a/src/gallium/frontends/d3d10umd/Shader.cpp b/src/gallium/frontends/d3d10umd/Shader.cpp
+--- a/src/gallium/frontends/d3d10umd/Shader.cpp
++++ b/src/gallium/frontends/d3d10umd/Shader.cpp
+@@ -412,7 +412,21 @@
+       if (pDevice->bound_shaders[type] == pShader)
+          pDevice->bound_shaders[type] = NULL;
+    }
++   if (pDevice->bound_vs == pShader)
++      pDevice->bound_vs = NULL;
++   if (pDevice->bound_empty_gs == pShader)
++      pDevice->bound_empty_gs = NULL;
+ 
++   if (pShader->type == PIPE_SHADER_GEOMETRY && pShader->so_vs_handle) {
++      if (pDevice->so_vs_bound == pShader->so_vs_handle) {
++         Shader *vs = pDevice->bound_vs;
++         pipe->bind_vs_state(pipe, vs && vs->handle ? vs->handle : pDevice->empty_vs);
++         pDevice->so_vs_bound = NULL;
++      }
++      pipe->delete_vs_state(pipe, pShader->so_vs_handle);
++      pShader->so_vs_handle = NULL;
++   }
++
+    if (pShader->handle) {
+       switch (pShader->type) {
+       case PIPE_SHADER_FRAGMENT:
+@@ -661,6 +675,7 @@
+ 
+    pShader->type = PIPE_SHADER_VERTEX;
+    pShader->output_resolved = true;
++   pShader->serial = ++CastDevice(hDevice)->shader_serial;
+ 
+    memset(&pShader->state, 0, sizeof pShader->state);
+    ShaderInitCbViews(CastDevice(hDevice), PIPE_SHADER_VERTEX, &pShader->cb_views);
+@@ -701,6 +716,7 @@
+    }
+ 
+    pipe->bind_vs_state(pipe, state);
++   pDevice->so_vs_bound = NULL;
+ }
+ 
+ 
+@@ -800,6 +816,7 @@
+ 
+    pShader->type = PIPE_SHADER_GEOMETRY;
+    pShader->output_resolved = true;
++   pShader->so_vs_handle = NULL;
+ 
+    memset(&pShader->state, 0, sizeof pShader->state);
+    ShaderInitCbViews(CastDevice(hDevice), PIPE_SHADER_GEOMETRY, &pShader->cb_views);
+@@ -838,6 +855,7 @@
+       pShader && pShader->state.tokens ? pShader : NULL;
+    if (pShader && !pShader->state.tokens) {
+       pDevice->bound_empty_gs = pShader;
++      pipe->bind_gs_state(pipe, NULL);
+    } else {
+       pDevice->bound_empty_gs = NULL;
+       pipe->bind_gs_state(pipe, state);
+@@ -967,6 +985,8 @@
+    bool all_slot_zero = true;
+ 
+    pShader->type = PIPE_SHADER_GEOMETRY;
++   pShader->so_vs_handle = NULL;
++   pShader->so_vs_serial = 0;
+ 
+    memset(&pShader->state, 0, sizeof pShader->state);
+    ShaderInitCbViews(CastDevice(hDevice), PIPE_SHADER_GEOMETRY, &pShader->cb_views);
+@@ -1028,7 +1048,11 @@
+       }
+    }
+ 
+-   pShader->handle = pipe->create_gs_state(pipe, &pShader->state);
++   /* moose-ripple: without code this is stream output straight from the vertex shader. A
++    * geometry shader without code is nothing a hardware driver can take (virgl read the null
++    * code and crashed); the draw makes a vertex shader for it (ResolveState). */
++   pShader->handle = pShader->state.tokens ?
++      pipe->create_gs_state(pipe, &pShader->state) : NULL;
+ }
+ 
+ 
+diff --color -u -r a/src/gallium/frontends/d3d10umd/State.h b/src/gallium/frontends/d3d10umd/State.h
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -68,6 +68,12 @@
+    unsigned output_mapping[PIPE_MAX_SHADER_OUTPUTS];
+    bool output_resolved;
+    struct Shader_cb_views cb_views;
++   /* moose-ripple: vertex shaders are numbered. A stream output shader without code of its
++    * own (stream output straight from the vertex shader) keeps the bound vertex shader's
++    * code with its stream output on it, and the number of the vertex shader it is from. */
++   unsigned serial;
++   void *so_vs_handle;
++   unsigned so_vs_serial;
+ };
+ 
+ struct Query;
+@@ -104,6 +110,8 @@
+    struct Resource *so_resources[PIPE_MAX_SO_BUFFERS];
+    unsigned so_count;
+    struct Resource *draw_so_resource;
++   unsigned shader_serial;
++   void *so_vs_bound;   /* the vertex shader variant bound now, if one is */
+    Shader *bound_empty_gs;
+    Shader *bound_vs;
+ 

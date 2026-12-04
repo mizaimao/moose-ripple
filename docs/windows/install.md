@@ -26,10 +26,11 @@ OpenGL 1.1. OpenArena runs.
 Both systems also get Direct3D 10 where the host's renderer offers OpenGL 3.2
 or later (a Linux host with a desktop GPU). On a host that offers OpenGL ES
 (UTM on Apple silicon) there is no Direct3D 10, and Aero runs on the
-Direct3D 9 part. On Vista, Direct3D 10 is new and little tested: a triangle and
-texture updates in a test program, and three windowed samples of the DirectX SDK
-(BasicHLSL10; CubeMapGS, which draws a cube map with a geometry shader; ParticlesGS,
-which streams its particles out with a geometry shader and draws them back); no game
+Direct3D 9 part. Direct3D 10 is new and little tested: a triangle and
+texture updates in a test program, and the windowed samples of the DirectX SDK. On Vista
+about half of the 32 tried draw as they should (among them BasicHLSL10, CubeMapGS,
+ParticlesGS, AdvancedParticles, ShadowVolume10 and FixedFuncEMU); the others show faults
+or do not start. Windows 7 was tried with the first three, which draw the same. No game
 yet. On the test guest (Vista SP2
 without the Platform Update) Windows refuses B8G8R8A8 and B8G8R8X8 textures in Direct3D 10
 before the driver is asked.
