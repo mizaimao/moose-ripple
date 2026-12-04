@@ -1246,6 +1246,7 @@ surface_texture_now(struct ripple_cgl_context *ctx, uint32_t sid, GLenum target,
       /* CGLTexImagePBuffer (997) with the pbuffer-tie switch: the texture shares the pbuffer's
        * colour buffer, so what is drawn into the pbuffer later shows in it, but upside down
        * (see pbuffer_tie_debug). Apps seen so far (Core Image, Core Video) tie after drawing. */
+      ripple_cgl_drawable_resolve(pb, ctx->st->pipe, source);   /* multisampled: issue 325 */
       struct pipe_resource *res = ripple_cgl_drawable_color(pb, source);
       st_context_teximage(ctx->st, target, 0, res->format, res, false);
       static int tie_finish = -1;

@@ -54,6 +54,47 @@ copy_whole(struct pipe_context *pipe, struct pipe_resource *dst, struct pipe_res
    pipe->resource_copy_region(pipe, dst, 0, 0, 0, 0, src, 0, &box);
 }
 
+/* The whole of `src` into `dst` through the GPU's blit: a multisampled `src` into a plain
+ * `dst` is the resolve (as Mesa's DRI frontend does it); also multisampled to multisampled of
+ * the same count, which a plain copy may not do on every host. */
+static void
+blit_whole(struct pipe_context *pipe, struct pipe_resource *dst, struct pipe_resource *src)
+{
+   struct pipe_blit_info blit;
+
+   if (!pipe || !dst || !src || dst->width0 != src->width0 || dst->height0 != src->height0)
+      return;
+   memset(&blit, 0, sizeof(blit));
+   blit.dst.resource = dst;
+   blit.dst.format = dst->format;
+   u_box_2d(0, 0, dst->width0, dst->height0, &blit.dst.box);
+   blit.src.resource = src;
+   blit.src.format = src->format;
+   u_box_2d(0, 0, src->width0, src->height0, &blit.src.box);
+   blit.mask = PIPE_MASK_RGBA;
+   blit.filter = PIPE_TEX_FILTER_NEAREST;
+   pipe->blit(pipe, &blit);
+}
+
+/* Multisampled: the picture drawn into msaa[a] resolved into textures[a]. */
+static void
+resolve(struct pipe_context *pipe, struct ripple_cgl_drawable *d, enum st_attachment_type a)
+{
+   if (d->visual.samples > 1)
+      blit_whole(pipe, d->textures[a], d->msaa[a]);
+}
+
+void
+ripple_cgl_drawable_resolve(struct ripple_cgl_drawable *d, struct pipe_context *pipe,
+                            unsigned source)
+{
+   struct pipe_resource *res = d ? ripple_cgl_drawable_color(d, source) : NULL;
+
+   if (res && d->visual.samples > 1)
+      resolve(pipe, d, res == d->textures[ST_ATTACHMENT_FRONT_LEFT] ? ST_ATTACHMENT_FRONT_LEFT
+                                                                     : ST_ATTACHMENT_BACK_LEFT);
+}
+
 static bool
 drawable_validate(struct st_context *st, struct pipe_frontend_drawable *base,
                   const enum st_attachment_type *statts, unsigned count,
@@ -69,27 +110,36 @@ drawable_validate(struct st_context *st, struct pipe_frontend_drawable *base,
    templat.height0 = d->height ? d->height : 1;
    templat.depth0 = 1;
    templat.array_size = 1;
-   templat.nr_samples = d->visual.samples;
    templat.usage = PIPE_USAGE_DEFAULT;
 
    for (unsigned i = 0; i < count; i++) {
       enum st_attachment_type a = statts[i];
       struct pipe_resource *res = d->textures[a];
 
-      enum pipe_texture_target target = d->rect && (a == ST_ATTACHMENT_FRONT_LEFT ||
-                                                    a == ST_ATTACHMENT_BACK_LEFT)
-                                           ? PIPE_TEXTURE_RECT : PIPE_TEXTURE_2D;
+      bool color = a == ST_ATTACHMENT_FRONT_LEFT || a == ST_ATTACHMENT_BACK_LEFT;
+      bool ms_color = color && d->visual.samples > 1;
+      enum pipe_texture_target target = d->rect && color ? PIPE_TEXTURE_RECT : PIPE_TEXTURE_2D;
       if (res && res->width0 == templat.width0 && res->height0 == templat.height0 &&
-          res->target == target) {
-         pipe_resource_reference(&out[i], res);
+          res->target == target && (!ms_color || d->msaa[a])) {
+         pipe_resource_reference(&out[i], ms_color ? d->msaa[a] : res);
          continue;
       }
       templat.target = target;
+      templat.nr_samples = templat.nr_storage_samples = d->visual.samples;
       switch (a) {
       case ST_ATTACHMENT_FRONT_LEFT:
       case ST_ATTACHMENT_BACK_LEFT:
          templat.format = d->visual.color_format;
          templat.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
+         if (ms_color) {
+            /* Mesa draws into a multisampled 2D buffer (there are no multisampled rectangle
+             * textures); textures[a] below, plain, gets its resolved picture. */
+            templat.target = PIPE_TEXTURE_2D;
+            pipe_resource_reference(&d->msaa[a], NULL);
+            d->msaa[a] = screen->resource_create(screen, &templat);
+            templat.target = target;
+            templat.nr_samples = templat.nr_storage_samples = 0;
+         }
          break;
       case ST_ATTACHMENT_DEPTH_STENCIL:
          templat.format = d->visual.depth_stencil_format;
@@ -105,7 +155,7 @@ drawable_validate(struct st_context *st, struct pipe_frontend_drawable *base,
       }
       pipe_resource_reference(&d->textures[a], NULL);
       d->textures[a] = screen->resource_create(screen, &templat);
-      pipe_resource_reference(&out[i], d->textures[a]);
+      pipe_resource_reference(&out[i], ms_color ? d->msaa[a] : d->textures[a]);
       /* Not filled here: a copy issued in the middle of Mesa's framebuffer validation hung
        * WindowServer's screen capture (2 runs of 2). Filled before the first read of it. */
       if (a == ST_ATTACHMENT_FRONT_LEFT)
@@ -268,6 +318,7 @@ drawable_flush_front(struct st_context *st, struct pipe_frontend_drawable *base,
       return false;
    if (!ctx || !ctx->present_ok)
       return false;
+   resolve(st->pipe, d, statt);
    present_resource(st, d, d->textures[statt]);
    ctx->presented = true;
    return true;
@@ -345,8 +396,10 @@ ripple_cgl_drawable_destroy(struct ripple_cgl_drawable *d)
    if (d->gpu_display)
       ripple_cgl_device_display(NULL, 0, 0, 0, 0);
    st_api_destroy_drawable(&d->base);
-   for (unsigned i = 0; i < ST_ATTACHMENT_COUNT; i++)
+   for (unsigned i = 0; i < ST_ATTACHMENT_COUNT; i++) {
       pipe_resource_reference(&d->textures[i], NULL);
+      pipe_resource_reference(&d->msaa[i], NULL);
+   }
    FREE(d->pixels);
    FREE(d);
 }
@@ -523,6 +576,9 @@ ripple_cgl_context_swap(struct ripple_cgl_context *ctx)
    ctx->presented = false;
    st_context_flush(ctx->st, ST_FLUSH_FRONT, NULL, NULL, NULL);
    ctx->present_ok = false;
+   resolve(ctx->st->pipe, d, ST_ATTACHMENT_BACK_LEFT);
+   if (!d->textures[ST_ATTACHMENT_BACK_LEFT] && !ctx->presented)
+      resolve(ctx->st->pipe, d, ST_ATTACHMENT_FRONT_LEFT);
    struct pipe_resource *res = d->textures[ST_ATTACHMENT_BACK_LEFT];
    if (!res)
       res = d->textures[ST_ATTACHMENT_FRONT_LEFT];
@@ -539,10 +595,15 @@ ripple_cgl_context_swap(struct ripple_cgl_context *ctx)
       struct pipe_resource *t = d->textures[ST_ATTACHMENT_BACK_LEFT];
       d->textures[ST_ATTACHMENT_BACK_LEFT] = d->textures[ST_ATTACHMENT_FRONT_LEFT];
       d->textures[ST_ATTACHMENT_FRONT_LEFT] = t;
+      t = d->msaa[ST_ATTACHMENT_BACK_LEFT];       /* the drawn ones go with them */
+      d->msaa[ST_ATTACHMENT_BACK_LEFT] = d->msaa[ST_ATTACHMENT_FRONT_LEFT];
+      d->msaa[ST_ATTACHMENT_FRONT_LEFT] = t;
       p_atomic_inc(&d->base.stamp);
    } else if (d->textures[ST_ATTACHMENT_BACK_LEFT] && d->textures[ST_ATTACHMENT_FRONT_LEFT]) {
       copy_whole(ctx->st->pipe, d->textures[ST_ATTACHMENT_FRONT_LEFT],
                  d->textures[ST_ATTACHMENT_BACK_LEFT]);
+      blit_whole(ctx->st->pipe, d->msaa[ST_ATTACHMENT_FRONT_LEFT],
+                 d->msaa[ST_ATTACHMENT_BACK_LEFT]);
    }
    RIPPLE_CGL_DIRECT_END();
 }
@@ -581,4 +642,6 @@ ripple_cgl_drawable_fill_front(struct ripple_cgl_context *ctx)
    d->front_unfilled = false;
    copy_whole(ctx->st->pipe, d->textures[ST_ATTACHMENT_FRONT_LEFT],
               d->textures[ST_ATTACHMENT_BACK_LEFT]);
+   blit_whole(ctx->st->pipe, d->msaa[ST_ATTACHMENT_FRONT_LEFT],   /* what Mesa reads */
+              d->msaa[ST_ATTACHMENT_BACK_LEFT]);
 }

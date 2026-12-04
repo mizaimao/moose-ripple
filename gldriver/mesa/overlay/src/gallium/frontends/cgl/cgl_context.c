@@ -66,6 +66,31 @@ depth_stencil_format(struct pipe_screen *screen, const struct ripple_cgl_pixel_f
    return f;
 }
 
+/* The sample count of a multisampled drawable (issue 325): the fewest the host has of at least
+ * what the pixel format asked, else the most it has below that (a skip: fewer than asked).
+ * 0: none (asked for none, or the host has no multisampled colour buffers). */
+static unsigned
+sample_count(struct pipe_screen *screen, unsigned asked)
+{
+   const enum pipe_format color = PIPE_FORMAT_B8G8R8A8_UNORM;
+   const unsigned bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
+
+   if (asked <= 1)
+      return 0;
+   for (unsigned s = asked; s <= 16; s++)
+      if (screen->is_format_supported(screen, color, PIPE_TEXTURE_2D, s, s, bind))
+         return s;
+   for (unsigned s = asked - 1; s >= 2; s--)
+      if (screen->is_format_supported(screen, color, PIPE_TEXTURE_2D, s, s, bind)) {
+         char detail[48];
+         snprintf(detail, sizeof(detail), "%u asked, %u given", asked, s);
+         ripple_gl_skip("fewer samples than asked", detail);
+         return s;
+      }
+   ripple_gl_skip("multisampling asked, the host has none", "kCGLPFASamples");
+   return 0;
+}
+
 /* The accumulation buffer, likewise. */
 static enum pipe_format
 accum_format(struct pipe_screen *screen, const struct ripple_cgl_pixel_format *pf)
@@ -183,6 +208,8 @@ ripple_cgl_context_create(const struct ripple_cgl_pixel_format *pf,
       return NULL;
    ctx->magic = RIPPLE_CGL_MAGIC;
    ctx->pf = *pf;
+   ctx->pf.samples = sample_count(fscreen->screen, pf->samples);
+   pf = &ctx->pf;                        /* the depth buffer below gets the same count */
 
    /* Mac OS X 10.6 has only legacy (compatibility) contexts, GL 2.1 at most for apps, but
     * Mesa may expose more through extensions. */
@@ -194,6 +221,9 @@ ripple_cgl_context_create(const struct ripple_cgl_pixel_format *pf,
     * GPU without it (Apple silicon through ANGLE) gets Mesa's software decoding instead of a
     * failed upload. */
    attribs.options.allow_compressed_fallback = true;
+   /* glCopyTexImage from a multisampled window resolves it, as on Apple's GL (Mesa refuses it
+    * by default, as the GL spec does for multisampled framebuffer objects). */
+   attribs.options.allow_multisampled_copyteximage = true;
    attribs.visual.color_format = PIPE_FORMAT_B8G8R8A8_UNORM;
    attribs.visual.depth_stencil_format = depth_stencil_format(fscreen->screen, pf);
    attribs.visual.accum_format = accum_format(fscreen->screen, pf);
@@ -331,6 +361,8 @@ attach_aux_buffers(struct ripple_cgl_context *ctx)
             break;
          _mesa_init_renderbuffer(rb, 0);  /* name 0, as a window's own; GPU storage */
          rb->InternalFormat = GL_RGBA8;   /* what a resize allocates again */
+         /* As many samples as the drawable's own buffers: one framebuffer, one count. */
+         rb->NumSamples = rb->NumStorageSamples = ctx->visual.samples;
          if (fb->Width && fb->Height && !rb->AllocStorage(gl, rb, GL_RGBA8, fb->Width, fb->Height)) {
             _mesa_reference_renderbuffer(&rb, NULL);
             break;
