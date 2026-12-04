@@ -4512,7 +4512,7 @@ static BOOL stream_tl(D7_CONTEXT *c, const PRIMS *p, const BYTE *base, const DD_
     /* Built in the draw queue where that can be: room for the vertices and the indices is made
      * first, so that nothing has to be given up after the vertices are in. */
     if (own && arena_room(c, RB2K_D8_BUFFER_VERTEX, input * words * sizeof(ULONG) + 3) &&
-        (!indexed || arena_room(c, RB2K_D8_BUFFER_INDEX, input * sizeof(WORD) + 1)))
+        (!indexed || arena_room(c, RB2K_D8_BUFFER_INDEX, input * sizeof(WORD) + 3)))
         inPlace = (ULONG *)arena_fill(c, draw->target, RB2K_D8_BUFFER_VERTEX, input * words * sizeof(ULONG), 4, &vertexAt);
     vertices = inPlace ? inPlace : c->tlScratch;
     TL_MARK(2);
@@ -4580,10 +4580,19 @@ static BOOL stream_tl(D7_CONTEXT *c, const PRIMS *p, const BYTE *base, const DD_
     if (!own) program = tl_program(c, sets);
     size = n * words * sizeof(ULONG);
     if (!program || !arena_room(c, RB2K_D8_BUFFER_VERTEX, size + 3) ||
-        (indexed && !arena_room(c, RB2K_D8_BUFFER_INDEX, input * sizeof(WORD) + 1))) return FALSE;
+        (indexed && !arena_room(c, RB2K_D8_BUFFER_INDEX, input * sizeof(WORD) + 3))) return FALSE;
     if (inPlace) vertexAt = arena_filled(c, draw->target, RB2K_D8_BUFFER_VERTEX, vertexAt, size, 4);
     else vertexAt = arena_copy(c, draw->target, RB2K_D8_BUFFER_VERTEX, (const BYTE *)c->tlScratch, size, 4);
-    if (indexed) indexAt = arena_copy(c, draw->target, RB2K_D8_BUFFER_INDEX, (const BYTE *)indices, input * sizeof(WORD), 2);
+    if (indexed) {
+        /* The indices go into the open frame as the vertices did, once those are closed: one
+         * copy from the scratch array instead of one into the draw queue and the miniport's. */
+        BYTE *room = own && vertexAt != ~0UL ?
+            arena_fill(c, draw->target, RB2K_D8_BUFFER_INDEX, input * sizeof(WORD), 2, &indexAt) : NULL;
+        if (room) {
+            RtlCopyMemory(room, indices, input * sizeof(WORD));
+            indexAt = arena_filled(c, draw->target, RB2K_D8_BUFFER_INDEX, indexAt, input * sizeof(WORD), 2);
+        } else indexAt = arena_copy(c, draw->target, RB2K_D8_BUFFER_INDEX, (const BYTE *)indices, input * sizeof(WORD), 2);
+    }
     if (vertexAt == ~0UL || indexAt == ~0UL) { *hr = DDERR_GENERIC; return TRUE; }
     RtlZeroMemory(&bd, sizeof(bd));
     bd.mode = p->kind == Strip ? RbTriangleStrip : p->kind == Fan ? RbTriangleFan : RbTriangleList;
