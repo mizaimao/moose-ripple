@@ -1,0 +1,62 @@
+Direct3D 10: textures of the three-component 32-bit formats (R32G32B32_FLOAT, _UINT,
+_SINT) are made. The virgl driver refuses them for anything but a buffer, a rule of its
+OpenGL side; the host renderer has them as ordinary textures. HDRFormats10 loads such a
+texture from a file and gave up when it was refused.
+
+diff --color -u -r a/src/gallium/frontends/d3d10umd/Device.cpp b/src/gallium/frontends/d3d10umd/Device.cpp
+--- a/src/gallium/frontends/d3d10umd/Device.cpp
++++ b/src/gallium/frontends/d3d10umd/Device.cpp
+@@ -527,7 +527,7 @@
+ #endif
+    }
+ 
+-   if (screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 0, 0,
++   if (ripple_sample_format_supported(screen, format, PIPE_TEXTURE_2D, 0, 0,
+                                    PIPE_BIND_SAMPLER_VIEW)) {
+       *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
+ 
+diff --color -u -r a/src/gallium/frontends/d3d10umd/Resource.cpp b/src/gallium/frontends/d3d10umd/Resource.cpp
+--- a/src/gallium/frontends/d3d10umd/Resource.cpp
++++ b/src/gallium/frontends/d3d10umd/Resource.cpp
+@@ -343,7 +343,7 @@
+    }
+ 
+    if (templat.target != PIPE_BUFFER) {
+-      if (!screen->is_format_supported(screen,
++      if (!ripple_sample_format_supported(screen,
+                                        templat.format,
+                                        templat.target,
+                                        templat.nr_samples,
+diff --color -u -r a/src/gallium/frontends/d3d10umd/State.h b/src/gallium/frontends/d3d10umd/State.h
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -210,6 +210,29 @@
+    } while (0)
+ 
+ 
++/* moose-ripple: can a texture of this format be sampled? The virgl driver answers no for
++ * the three-component 32-bit formats on anything but a buffer (a rule made for its OpenGL
++ * side), though the host renderer has them as ordinary textures. Direct3D 10 programs make
++ * such textures without asking (HDRFormats10 loads one from a file), so for these formats
++ * the answer for a buffer is taken, as long as nothing is to be drawn into the texture. */
++static inline bool
++ripple_sample_format_supported(struct pipe_screen *screen, enum pipe_format format,
++                               enum pipe_texture_target target, unsigned samples,
++                               unsigned storage_samples, unsigned bind)
++{
++   if (screen->is_format_supported(screen, format, target, samples, storage_samples, bind))
++      return true;
++   if ((format == PIPE_FORMAT_R32G32B32_FLOAT ||
++        format == PIPE_FORMAT_R32G32B32_SINT ||
++        format == PIPE_FORMAT_R32G32B32_UINT) &&
++       target != PIPE_BUFFER && samples <= 1 &&
++       !(bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL)))
++      return screen->is_format_supported(screen, format, PIPE_BUFFER, 0, 0,
++                                         PIPE_BIND_SAMPLER_VIEW);
++   return false;
++}
++
++
+ struct Resource
+ {
+    DXGI_FORMAT Format;
