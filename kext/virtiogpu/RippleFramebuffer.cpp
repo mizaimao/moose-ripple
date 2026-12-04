@@ -110,6 +110,19 @@ bool RippleFramebuffer::start(IOService *provider)
             fHWCursor = arg != 0;
         setProperty("RippleCursor", fHWCursor ? "hardware" : "software");
     }
+    // The adapter's name for System Profiler (Graphics/Displays, "Chipset Model"): the PCI
+    // device's "model" property, where Apple's own display drivers put it. By default it says
+    // what we are; the personality property RippleModelName (install.sh --gpu-name) replaces it
+    // (issue 341). The OpenGL renderer string that programs read has its own, separate switch
+    // (RIPPLE_GL_RENDERER or /Library/Logs/RippleGL/renderer).
+    {
+        const char *name = "moose-ripple virtio-gpu";
+        OSString *custom = OSDynamicCast(OSString, getProperty("RippleModelName"));
+        if (custom && custom->getLength() > 0 && custom->getLength() < 64)
+            name = custom->getCStringNoCopy();
+        pci->setProperty("model", (void *)name, (unsigned)strlen(name) + 1);
+        setProperty("RippleModel", name);
+    }
     fCurMode = fStartupMode = fPreferred + 1;
 
     fVRAM = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
