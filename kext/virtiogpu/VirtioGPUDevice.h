@@ -88,7 +88,8 @@ public:
     bool transfer3D(bool toHost, uint32_t ctx, uint32_t id, uint32_t level, const uint32_t box[6],
                     uint32_t stride, uint32_t layerStride, uint64_t offset, uint64_t *fence);
     bool sync(uint32_t ctx);              // ctx 0: the context of the last submit
-    bool syncAsync(uint32_t ctx);         // the same, without waiting for the reply
+    bool syncAsync(uint32_t ctx, uint64_t *fence = 0);  // the same, without waiting for the reply
+    bool waitSignalled(uint64_t fence, uint32_t timeoutMs, uint32_t ctx);  // a syncAsync fence
     uint64_t signalled() const { return (uint64_t)fSignalled; }
 
     // Cursor queue: no response; the request buffer is reclaimed later.

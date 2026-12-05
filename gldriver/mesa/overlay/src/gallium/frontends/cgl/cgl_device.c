@@ -230,6 +230,42 @@ device_connection(void)
    }
 }
 
+extern FILE *ripple_gld_dbg_file(void);
+
+static bool frame_fences_refused;    /* a kernel from before FENCE: no frame limit */
+
+uint64_t
+ripple_cgl_device_frame_fence(void)
+{
+   io_connect_t conn = device_connection();
+   uint64_t out = 0;
+   uint32_t out_cnt = 1;
+
+   if (!conn || frame_fences_refused)
+      return 0;
+   if (IOConnectCallScalarMethod(conn, RIPPLE_GPU_FENCE, NULL, 0, &out, &out_cnt) !=
+       KERN_SUCCESS) {
+      frame_fences_refused = true;
+      if (ripple_gld_dbg_file())
+         fprintf(ripple_gld_dbg_file(), "frame limit: the kernel has no FENCE call; off\n");
+      return 0;
+   }
+   return out;
+}
+
+bool
+ripple_cgl_device_wait_frame_fence(uint64_t fence, uint32_t timeout_ms)
+{
+   io_connect_t conn = device_connection();
+   uint64_t in[3] = { fence, timeout_ms, RIPPLE_GPU_WAIT_THIS_ONLY }, out = 0;
+   uint32_t out_cnt = 1;
+
+   if (!conn || !fence)
+      return true;
+   return IOConnectCallScalarMethod(conn, RIPPLE_GPU_WAIT, in, 3, &out, &out_cnt) ==
+          KERN_SUCCESS && out;
+}
+
 bool
 ripple_cgl_device_surface_info(uint32_t id, struct ripple_gpu_surface_info *out)
 {

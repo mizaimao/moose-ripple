@@ -17,7 +17,11 @@
  * Apple's graphics stack uses for IOAccelerator clients (surface, GL, 2D, ...). */
 #define RIPPLE_GPU_CLIENT_TYPE      0x52504731u     /* 'RPG1' */
 #define RIPPLE_GPU_SERVICE_CLASS    "RippleAccelerator"
-#define RIPPLE_GPU_API_VERSION      2               /* 2: SURFACE_PRESENT, SURFACE_TEXTURE */
+#define RIPPLE_GPU_API_VERSION      2               /* 2: SURFACE_PRESENT, SURFACE_TEXTURE.
+                                                       Added since without a new version (a
+                                                       kext from before refuses them, and the
+                                                       GL bundle then does without): FENCE,
+                                                       WAIT's flags */
 
 /* Backends (ripple_gpu_info.backend). Each defines its command stream, capability blobs
  * and buffer parameters. */
@@ -33,7 +37,8 @@ enum ripple_gpu_method {
     RIPPLE_GPU_BUFFER_DESTROY  = 5, /* in scalar: buffer handle */
     RIPPLE_GPU_SUBMIT          = 6, /* in struct: ripple_gpu_submit + handles + commands; out scalar: fence */
     RIPPLE_GPU_TRANSFER        = 7, /* in struct: ripple_gpu_transfer; out scalar: fence */
-    RIPPLE_GPU_WAIT            = 8, /* in scalars: fence, timeout ms; out scalar: 1 signalled, 0 not */
+    RIPPLE_GPU_WAIT            = 8, /* in scalars: fence, timeout ms, and optionally RIPPLE_GPU_WAIT_*;
+                                       out scalar: 1 signalled, 0 not */
     RIPPLE_GPU_DISPLAY         = 9, /* in scalars: buffer (0 = back to the console), x, y, w, h */
     RIPPLE_GPU_SURFACE_INFO    = 10, /* in scalar: surface id; out struct: ripple_gpu_surface_info */
     RIPPLE_GPU_SURFACE_PRESENT = 11, /* in scalars: surface id, buffer, context, RIPPLE_GPU_PRESENT_*;
@@ -51,6 +56,10 @@ enum ripple_gpu_method {
     RIPPLE_GPU_BUFFER_OPEN     = 14, /* in scalar: key; out scalars: buffer handle, backing size;
                                         out struct: ripple_gpu_buffer_create (size, params as
                                         created). BUFFER_DESTROY lets go of it again */
+    RIPPLE_GPU_FENCE           = 15, /* out scalar: a fence that passes when the host GPU has
+                                        finished everything the device was sent before it (0:
+                                        nothing sent yet). Queued, not waited for: wait for it
+                                        with WAIT and RIPPLE_GPU_WAIT_THIS_ONLY */
     RIPPLE_GPU_METHOD_COUNT
 };
 
@@ -102,6 +111,11 @@ struct ripple_gpu_transfer {
 /* An accelerator surface (the standard IOAccelerator surface client, type 0): what a GL
  * driver needs to render for it. Backing addresses are only given to the task that owns the
  * surface (its own memory). */
+/* WAIT flags. */
+#define RIPPLE_GPU_WAIT_THIS_ONLY   0x1     /* wait for that fence to pass as it is, without a sync
+                                               of everything queued since (a frame limit waits for
+                                               an earlier frame, not for the one just sent) */
+
 /* SURFACE_PRESENT flags. */
 #define RIPPLE_GPU_PRESENT_TOP_FIRST 0x1    /* the buffer's first row is the picture's top row
                                                (otherwise its bottom row, as OpenGL draws) */

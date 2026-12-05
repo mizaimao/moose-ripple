@@ -185,6 +185,46 @@ drop_thread_if_waiting(struct ripple_cgl_context *ctx)
       fprintf(f, "second GL thread given up: %u waits for it in the last frame\n", waits);
 }
 
+/* Frame limit, RIPPLE_GL_FRAME_LATENCY=N (1 to 3; 0 or unset: none). After a frame is sent, a
+ * fence goes after it; then the swap waits until the GPU has finished the frame N swaps back.
+ * Without it a program runs ahead until the host GPU's queue is full, and then the host spins
+ * on that queue while QEMU holds its big lock: a guest processor stands still for 40-80 ms
+ * (Cinebench R11.5 on the rig, 5 Dec). The wait here sleeps in the guest's kernel instead. */
+extern FILE *ripple_gld_dbg_file(void);
+
+static int
+frame_latency(void)
+{
+   static int n = -1;
+   if (n < 0) {
+      n = debug_get_num_option("RIPPLE_GL_FRAME_LATENCY", 0);
+      if (n < 0 || n > 3)
+         n = 0;
+      if (ripple_gld_dbg_file())
+         fprintf(ripple_gld_dbg_file(), "frame limit: %d frame%s in flight%s\n", n,
+                 n == 1 ? "" : "s", n ? "" : " (none: no limit)");
+   }
+   return n;
+}
+
+static void
+limit_frames(struct ripple_cgl_context *ctx)
+{
+   int n = frame_latency();
+   if (!n)
+      return;
+   unsigned i = ctx->frames_swapped++;
+   ctx->frame_fences[i % 4] = ripple_cgl_device_frame_fence();
+   if (i < (unsigned)n)
+      return;
+   uint64_t wait_for = ctx->frame_fences[(i - n) % 4];
+   if (!wait_for)
+      return;
+   int64_t t = os_time_get_nano();
+   ripple_cgl_device_wait_frame_fence(wait_for, 1000);
+   ripple_frametimes_part(RIPPLE_FT_LIMIT, os_time_get_nano() - t);
+}
+
 void GLAPIENTRY
 ripple_cgl_swap(void *rend)
 {
@@ -198,6 +238,7 @@ ripple_cgl_swap(void *rend)
    ripple_cgl_client_storage_frame();
    if (ctx) {
       ripple_cgl_context_swap(ctx);
+      limit_frames(ctx);
       ripple_frametimes_swap(ctx, enter, os_time_get_nano());
    }
 }

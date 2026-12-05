@@ -440,6 +440,8 @@ void VirtioGPUDevice::drainControlLocked(bool fromInterrupt)
                     OSCompareAndSwap64((UInt64)old, fSlot[s].fence, (volatile UInt64 *)&fSignalled))
                     break;
             }
+            if (fSlot[s].fence)
+                IOLockWakeup(fCmdLock, (void *)&fSignalled, false);   // waitSignalled()
             fSlot[s].async = false;
             fSlot[s].busy = false;
             IOLockWakeup(fCmdLock, fSlot, false);   // anyone waiting for a free slot
@@ -916,7 +918,7 @@ bool VirtioGPUDevice::submit3D(uint32_t ctx, uint64_t pa, uint32_t size, uint64_
 // Like sync(), but return once queued. QEMU still handles the fenced empty submit before any
 // later command (creating the fence pushes the host GPU's queued work out), and its reply,
 // when the GPU is done, passes the fence in the drain (interrupt or the next waiter's poll).
-bool VirtioGPUDevice::syncAsync(uint32_t ctx)
+bool VirtioGPUDevice::syncAsync(uint32_t ctx, uint64_t *fence)
 {
     struct virtio_gpu_cmd_submit c;
     bzero(&c, sizeof(c));
@@ -928,8 +930,43 @@ bool VirtioGPUDevice::syncAsync(uint32_t ctx)
         return true;
     uint64_t id = 0;
     struct virtio_gpu_ctrl_hdr resp;
-    return command(&c, sizeof(c), &resp, sizeof(resp), 0, 0, &id, kAsyncFence) ==
-           VIRTIO_GPU_RESP_OK_NODATA;
+    bool ok = command(&c, sizeof(c), &resp, sizeof(resp), 0, 0, &id, kAsyncFence) ==
+              VIRTIO_GPU_RESP_OK_NODATA;
+    if (fence)
+        *fence = ok ? id : 0;
+    return ok;
+}
+
+// Wait until a fence of syncAsync() has passed, without sending a sync of everything queued
+// since. Its reply comes when QEMU next looks at its fences: prod it as command() does for a
+// sync, after 0.2 ms and then at doubling intervals up to 2 ms. The drain wakes us.
+bool VirtioGPUDevice::waitSignalled(uint64_t fence, uint32_t timeoutMs, uint32_t ctx)
+{
+    if ((uint64_t)fSignalled >= fence)
+        return true;
+    uint64_t t0 = mach_absolute_time(), timeout;
+    nanoseconds_to_absolutetime((uint64_t)timeoutMs * 1000000ULL, &timeout);
+    uint32_t prodUs = 200;
+    IOLockLock(fCmdLock);
+    while ((uint64_t)fSignalled < fence) {
+        drainControlLocked(false);
+        if ((uint64_t)fSignalled >= fence || mach_absolute_time() - t0 > timeout)
+            break;
+        uint64_t deadline;
+        clock_interval_to_deadline(prodUs, kMicrosecondScale, &deadline);
+        int woke = IOLockSleepDeadline(fCmdLock, (void *)&fSignalled, deadline, THREAD_UNINT);
+        if (woke == THREAD_TIMED_OUT) {
+            drainControlLocked(false);
+            if ((uint64_t)fSignalled < fence) {
+                prodLocked(ctx ? ctx : fLastCtx);
+                if (prodUs < 2000)
+                    prodUs *= 2;
+            }
+        }
+    }
+    bool done = (uint64_t)fSignalled >= fence;
+    IOLockUnlock(fCmdLock);
+    return done;
 }
 
 bool VirtioGPUDevice::submit3DAsync(uint32_t ctx, uint64_t pa, uint32_t size, uint64_t *fence,

@@ -58,7 +58,7 @@ enum {
    C_THREAD_WAITS,
    C_FLUSHES, C_FLUSH_NS,
    C_DRAIN_NS,
-   C_PRESENT_NS, C_TELL_WS_NS, C_SLEEP_NS,
+   C_PRESENT_NS, C_TELL_WS_NS, C_SLEEP_NS, C_LIMIT_NS,
    /* From the winsys (ripple_virgl_call_times), in its order: */
    C_SUBMITS, C_SUBMIT_NS, C_TRANSFERS, C_TRANSFER_NS, C_FENCE_WAITS, C_FENCE_WAIT_NS,
    C_COUNT
@@ -263,8 +263,8 @@ ripple_frametimes_drain(int64_t ns)
 void
 ripple_frametimes_part(unsigned part, int64_t ns)
 {
-   add(part == RIPPLE_FT_PRESENT ? C_PRESENT_NS : part == RIPPLE_FT_TELL_WS ? C_TELL_WS_NS
-                                                                          : C_SLEEP_NS, ns);
+   add(part == RIPPLE_FT_PRESENT ? C_PRESENT_NS : part == RIPPLE_FT_TELL_WS ? C_TELL_WS_NS :
+       part == RIPPLE_FT_SLEEP ? C_SLEEP_NS : C_LIMIT_NS, ns);
 }
 
 void
@@ -296,7 +296,8 @@ print_counts(FILE *f, const char *label, unsigned n, const uint64_t *sum, double
            "maps for writing %.1f (%.2f ms); shaders created %.1f (%.2f ms); new resources %.1f (%.2f ms); reads %.1f (%.2f ms); "
            "waits for the GPU %.1f (%.2f ms); waits for the second GL thread %.1f; "
            "in the kernel: submits %.1f (%.2f ms), transfers %.1f (%.2f ms), fence waits %.1f "
-           "(%.2f ms), present %.2f ms, telling WindowServer %.2f ms, swap-interval sleep %.2f ms\n",
+           "(%.2f ms), present %.2f ms, telling WindowServer %.2f ms, swap-interval sleep %.2f ms, "
+           "frame limit %.2f ms\n",
            label,
            swap_ms / n, sum[C_DRAIN_NS] / 1e6 / n, (double)sum[C_FLUSHES] / n,
            sum[C_FLUSH_NS] / 1e6 / n, (double)sum[C_UPLOADS] / n, sum[C_UPLOAD_BYTES] / 1024.0 / n,
@@ -307,7 +308,8 @@ print_counts(FILE *f, const char *label, unsigned n, const uint64_t *sum, double
            (double)sum[C_THREAD_WAITS] / n, (double)sum[C_SUBMITS] / n,
            sum[C_SUBMIT_NS] / 1e6 / n, (double)sum[C_TRANSFERS] / n, sum[C_TRANSFER_NS] / 1e6 / n,
            (double)sum[C_FENCE_WAITS] / n, sum[C_FENCE_WAIT_NS] / 1e6 / n,
-           sum[C_PRESENT_NS] / 1e6 / n, sum[C_TELL_WS_NS] / 1e6 / n, sum[C_SLEEP_NS] / 1e6 / n);
+           sum[C_PRESENT_NS] / 1e6 / n, sum[C_TELL_WS_NS] / 1e6 / n, sum[C_SLEEP_NS] / 1e6 / n,
+           sum[C_LIMIT_NS] / 1e6 / n);
 }
 
 static void
@@ -378,15 +380,15 @@ report(struct ripple_frametimes *ft, int64_t now)
       const uint64_t *k = ft->counts[i];
       fprintf(f, "  slow frame %u ended %.6f: %.2f ms; swap %.2f, flushes %.2f, submits %.0f "
               "(%.2f), transfers %.2f, fence waits %.2f, present %.2f, telling WindowServer "
-              "%.2f, sleep %.2f, outside the counted calls %.2f ms\n", i + 1, ft->end_wall[i],
+              "%.2f, sleep %.2f, frame limit %.2f, outside the counted calls %.2f ms\n", i + 1, ft->end_wall[i],
               ft->frame_ns[i] / 1e6, ft->swap_ns[i] / 1e6, k[C_FLUSH_NS] / 1e6,
               (double)k[C_SUBMITS], k[C_SUBMIT_NS] / 1e6, k[C_TRANSFER_NS] / 1e6,
               k[C_FENCE_WAIT_NS] / 1e6, k[C_PRESENT_NS] / 1e6, k[C_TELL_WS_NS] / 1e6,
-              k[C_SLEEP_NS] / 1e6,
+              k[C_SLEEP_NS] / 1e6, k[C_LIMIT_NS] / 1e6,
               (ft->frame_ns[i] - (int64_t)(k[C_UPLOAD_NS] + k[C_WRITE_MAP_NS] + k[C_SHADER_NS] +
                                            k[C_RESOURCE_NS] + k[C_READ_NS] + k[C_GPU_WAIT_NS] +
                                            k[C_FLUSH_NS] + k[C_DRAIN_NS] + k[C_PRESENT_NS] +
-                                           k[C_TELL_WS_NS] + k[C_SLEEP_NS])) / 1e6);
+                                           k[C_TELL_WS_NS] + k[C_SLEEP_NS] + k[C_LIMIT_NS])) / 1e6);
    }
 }
 

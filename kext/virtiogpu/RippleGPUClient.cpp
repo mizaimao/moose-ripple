@@ -627,13 +627,14 @@ static const IOExternalMethodDispatch sDispatch[RIPPLE_GPU_METHOD_COUNT] = {
     /* BUFFER_DESTROY */  { 0, 1, 0, 0, 0 },
     /* SUBMIT */          { 0, 0, kIOUCVariableStructureSize, 1, 0 },
     /* TRANSFER */        { 0, 0, sizeof(struct ripple_gpu_transfer), 1, 0 },
-    /* WAIT */            { 0, 2, 0, 1, 0 },
+    /* WAIT */            { 0, kIOUCVariableStructureSize, 0, 1, 0 },   // 2, or 3 with flags
     /* DISPLAY */         { 0, 5, 0, 0, 0 },
     /* SURFACE_INFO */    { 0, 1, 0, 0, sizeof(struct ripple_gpu_surface_info) },
     /* SURFACE_PRESENT */ { 0, kIOUCVariableStructureSize, 0, 1, 0 },   // 4, or 8 with a rectangle
     /* SURFACE_TEXTURE */ { 0, 3, 0, 1, 0 },
     /* BUFFER_SHARE */    { 0, 2, 0, 0, 0 },
     /* BUFFER_OPEN */     { 0, 1, 0, 2, sizeof(struct ripple_gpu_buffer_create) },
+    /* FENCE */           { 0, 0, 0, 1, 0 },
 };
 
 IOReturn RippleGPUClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
@@ -731,13 +732,38 @@ IOReturn RippleGPUClient::sMethod(OSObject *target, void *reference, IOExternalM
         break;
     case RIPPLE_GPU_WAIT: {
         // Done if the GPU has passed the fence; with a timeout, make it pass (one sync for
-        // everything queued so far). A zero timeout only looks.
+        // everything queued so far). A zero timeout only looks. With THIS_ONLY (a fence of
+        // FENCE): wait for it as it is, without the client's lock (nothing of the client's is
+        // touched, and its other threads go on submitting meanwhile).
+        if (a->scalarInputCount != 2 && a->scalarInputCount != 3) {
+            r = kIOReturnBadArgument;
+            break;
+        }
         uint64_t id = a->scalarInput[0];
+        uint64_t flags = a->scalarInputCount == 3 ? a->scalarInput[2] : 0;
+        if (flags & ~(uint64_t)RIPPLE_GPU_WAIT_THIS_ONLY) {
+            r = kIOReturnBadArgument;
+            break;
+        }
         bool done = id <= c->fDev->signalled();
-        if (!done && a->scalarInput[1])
+        if (!done && a->scalarInput[1] && (flags & RIPPLE_GPU_WAIT_THIS_ONLY)) {
+            uint32_t ms = a->scalarInput[1] > 5000 ? 5000 : (uint32_t)a->scalarInput[1];
+            uint32_t ctx = c->firstContext();
+            IOLockUnlock(c->fLock);
+            done = c->fDev->waitSignalled(id, ms, ctx);
+            IOLockLock(c->fLock);
+        } else if (!done && a->scalarInput[1]) {
             done = c->fDev->sync(c->firstContext()) && id <= c->fDev->signalled();
+        }
         a->scalarOutput[0] = done;
         r = kIOReturnSuccess;
+        break;
+    }
+    case RIPPLE_GPU_FENCE: {
+        uint64_t id = 0;
+        uint32_t ctx = c->firstContext();
+        r = !ctx || c->fDev->syncAsync(ctx, &id) ? kIOReturnSuccess : kIOReturnError;
+        a->scalarOutput[0] = id;
         break;
     }
     }
