@@ -76,6 +76,33 @@ time_call(unsigned which, int64_t t0)
    p_atomic_add(&call_times[which + 1], (uint64_t)(os_time_get_nano() - t0));
 }
 
+static bool count_commands;
+static uint64_t command_counts[RIPPLE_VIRGL_CMD_TYPES];
+
+void
+ripple_virgl_count_commands(void)
+{
+   count_commands = true;
+}
+
+void
+ripple_virgl_command_counts(uint64_t out[RIPPLE_VIRGL_CMD_TYPES])
+{
+   for (unsigned i = 0; i < RIPPLE_VIRGL_CMD_TYPES; i++)
+      out[i] = p_atomic_read(&command_counts[i]);
+}
+
+/* Each command starts with a header: type in bits 0-7, length in dwords in bits 16-31. */
+static void
+note_commands(const uint32_t *buf, unsigned ndw)
+{
+   for (unsigned i = 0; i < ndw;) {
+      uint32_t type = buf[i] & 0xff, len = buf[i] >> 16;
+      p_atomic_inc(&command_counts[MIN2(type, RIPPLE_VIRGL_CMD_TYPES - 1)]);
+      i += len + 1;
+   }
+}
+
 void
 ripple_virgl_call_times(uint64_t out[RIPPLE_VIRGL_TIMES])
 {
@@ -805,6 +832,8 @@ static int ripple_submit_cmd(struct virgl_winsys *vws, struct virgl_cmd_buf *_cb
 
    if (cbuf->base.cdw == 0)
       return 0;
+   if (unlikely(count_commands))
+      note_commands(cbuf->base.buf, cbuf->base.cdw);
 
    /* More buffers than one SUBMIT can name: attach the first ones with NOP submits. */
    if (cbuf->cres > RIPPLE_MAX_HANDLES) {

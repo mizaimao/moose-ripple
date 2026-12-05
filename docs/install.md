@@ -453,4 +453,5 @@ or start it in single-user mode (Cmd+S in OpenCore's menu, or `-s` at Chameleon'
       the swap-interval sleep.
   - `RIPPLE_GL_FRAMETIMES=0` in a program's environment turns the frame-time lines off;
     `RIPPLE_GL_FRAMETIMES=2` adds a line for each slow frame with the time it ended (seconds since
-    1970 on the guest's clock), to line it up with traces on the host.
+    1970 on the guest's clock), to line it up with traces on the host, and the virgl commands
+    per frame by type (`VIRGL_CCMD_*` numbers), slow frames against the others.

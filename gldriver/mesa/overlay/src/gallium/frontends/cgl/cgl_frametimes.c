@@ -17,7 +17,8 @@
  *     TRANSFER, fence WAIT, the present, telling WindowServer of a frame it has to fetch) and
  *     the swap-interval sleep; then the same for the longest frame alone.
  * With RIPPLE_GL_FRAMETIMES=2 also one line per slow frame with the time it ended (seconds
- * since 1970, the guest's clock), to line it up with traces on the host.
+ * since 1970, the guest's clock), to line it up with traces on the host, and the virgl commands
+ * per frame by type, slow frames against the others (counted in the winsys only then).
  * The same figures as the Vista/7 driver's Direct3D 9 timing report, so the lines compare.
  *
  * The counts come from wrappers around the Gallium calls of the context and the screen. They
@@ -77,6 +78,9 @@ struct ripple_frametimes {
    unsigned n;
    int64_t frame_ns[WINDOW], swap_ns[WINDOW];
    double end_wall[WINDOW];     /* when each frame ended, s since 1970 (RIPPLE_GL_FRAMETIMES=2) */
+   /* RIPPLE_GL_FRAMETIMES=2: the virgl commands each frame submitted, by type. */
+   uint64_t cmds_at_last[RIPPLE_VIRGL_CMD_TYPES];
+   uint32_t (*cmds)[RIPPLE_VIRGL_CMD_TYPES];
    uint64_t counts[WINDOW][C_COUNT];
 };
 
@@ -228,6 +232,10 @@ ripple_frametimes_watch(struct ripple_cgl_context *ctx, struct pipe_context *pip
    ctx->frametimes = calloc(1, sizeof(*ctx->frametimes));
    if (!ctx->frametimes)
       return;
+   if (level >= 2) {
+      ctx->frametimes->cmds = calloc(WINDOW, sizeof(*ctx->frametimes->cmds));
+      ripple_virgl_count_commands();
+   }
    WRAP(pipe->buffer_subdata, real_buffer_subdata, w_buffer_subdata);
    WRAP(pipe->texture_subdata, real_texture_subdata, w_texture_subdata);
    WRAP(pipe->buffer_map, real_buffer_map, w_buffer_map);
@@ -262,6 +270,8 @@ ripple_frametimes_part(unsigned part, int64_t ns)
 void
 ripple_frametimes_free(struct ripple_cgl_context *ctx)
 {
+   if (ctx->frametimes)
+      free(ctx->frametimes->cmds);
    free(ctx->frametimes);
    ctx->frametimes = NULL;
 }
@@ -346,6 +356,21 @@ report(struct ripple_frametimes *ft, int64_t now)
    print_counts(f, label, 1, ft->counts[longest], ft->swap_ns[longest] / 1e6);
    if (level < 2)
       return;
+   /* The virgl command types where the slow frames differ most from the others, per frame. */
+   if (ft->cmds && slow) {
+      double s[RIPPLE_VIRGL_CMD_TYPES] = {0}, o[RIPPLE_VIRGL_CMD_TYPES] = {0};
+      for (unsigned i = 0; i < WINDOW; i++)
+         for (unsigned k = 0; k < RIPPLE_VIRGL_CMD_TYPES; k++)
+            (ft->frame_ns[i] > 2 * median ? s : o)[k] += ft->cmds[i][k];
+      fprintf(f, "  virgl commands per frame, slow frames / other frames (type: counts):");
+      for (unsigned k = 0; k < RIPPLE_VIRGL_CMD_TYPES; k++) {
+         s[k] /= slow;
+         o[k] /= WINDOW - slow;
+         if (s[k] >= 0.5 || o[k] >= 0.5)
+            fprintf(f, " %u: %.1f/%.1f;", k, s[k], o[k]);
+      }
+      fputc('\n', f);
+   }
    /* Each slow frame with its end on the wall clock, to line it up with traces on the host. */
    for (unsigned i = 0; i < WINDOW; i++) {
       if (ft->frame_ns[i] <= 2 * median)
@@ -383,6 +408,14 @@ ripple_frametimes_swap(struct ripple_cgl_context *ctx, int64_t enter, int64_t le
       unsigned i = ft->n++;
       ft->frame_ns[i] = leave - ft->last_leave;
       ft->swap_ns[i] = leave - enter;
+      if (ft->cmds) {
+         uint64_t now_cmds[RIPPLE_VIRGL_CMD_TYPES];
+         ripple_virgl_command_counts(now_cmds);
+         for (unsigned k = 0; k < RIPPLE_VIRGL_CMD_TYPES; k++) {
+            ft->cmds[i][k] = (uint32_t)(now_cmds[k] - ft->cmds_at_last[k]);
+            ft->cmds_at_last[k] = now_cmds[k];
+         }
+      }
       if (level >= 2) {
          struct timeval tv;
          gettimeofday(&tv, NULL);
