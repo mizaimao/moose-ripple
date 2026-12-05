@@ -67,6 +67,21 @@
 #define CACHE_TEXTURE_BYTES     (64u << 20)
 
 static unsigned work_count;       /* submits and uploads so far (ripple_virgl_work_count) */
+static uint64_t call_times[RIPPLE_VIRGL_TIMES];   /* ripple_virgl_call_times */
+
+static void
+time_call(unsigned which, int64_t t0)
+{
+   p_atomic_add(&call_times[which], 1);
+   p_atomic_add(&call_times[which + 1], (uint64_t)(os_time_get_nano() - t0));
+}
+
+void
+ripple_virgl_call_times(uint64_t out[RIPPLE_VIRGL_TIMES])
+{
+   for (unsigned i = 0; i < RIPPLE_VIRGL_TIMES; i++)
+      out[i] = p_atomic_read(&call_times[i]);
+}
 
 /* GET_CAPS returns its blob inline (IOKit passes up to 4 KB that way). */
 static_assert(sizeof(union virgl_caps) <= 4096, "virgl caps blob too big for GET_CAPS");
@@ -151,7 +166,10 @@ static bool ripple_fence_done(struct ripple_winsys *ws, uint64_t id, uint32_t ti
 
    uint64_t in[2] = { id, timeout_ms }, out = 0;
    uint32_t out_cnt = 1;
-   if (IOConnectCallScalarMethod(ws->conn, RIPPLE_GPU_WAIT, in, 2, &out, &out_cnt) != KERN_SUCCESS)
+   int64_t t0 = os_time_get_nano();
+   kern_return_t kr = IOConnectCallScalarMethod(ws->conn, RIPPLE_GPU_WAIT, in, 2, &out, &out_cnt);
+   time_call(RIPPLE_VIRGL_WAITS, t0);
+   if (kr != KERN_SUCCESS)
       return true;                      /* the device is gone; nothing left to wait for */
    if (!out)
       return false;
@@ -491,8 +509,11 @@ static int ripple_transfer(struct virgl_winsys *vws, struct virgl_hw_res *res, u
    /* Like the DRM winsys for non-blob resources: the host works out the layout of the
     * backing itself (stride and layer_stride 0). */
    t.offset = buf_offset;
-   if (IOConnectCallMethod(ws->conn, RIPPLE_GPU_TRANSFER, NULL, 0, &t, sizeof(t), &fence,
-                           &out_cnt, NULL, NULL) != KERN_SUCCESS)
+   int64_t t0 = os_time_get_nano();
+   kern_return_t kr = IOConnectCallMethod(ws->conn, RIPPLE_GPU_TRANSFER, NULL, 0, &t, sizeof(t),
+                                          &fence, &out_cnt, NULL, NULL);
+   time_call(RIPPLE_VIRGL_TRANSFERS, t0);
+   if (kr != KERN_SUCCESS)
       return -1;
    /* Counted once the kernel has it, not before: another thread could show the screen in
     * between and remember a count this work had not reached the GPU for, and the display
@@ -748,9 +769,11 @@ static int ripple_submit(struct ripple_winsys *ws, const uint32_t *handles, unsi
    s->num_handles = nh;
    s->cmd_size = ndw * 4;
    s->flags = 0;
+   int64_t t0 = os_time_get_nano();
    kern_return_t kr = IOConnectCallMethod(ws->conn, RIPPLE_GPU_SUBMIT, NULL, 0, start,
                                           sizeof(*s) + nh * 4 + ndw * 4, fence, &out_cnt, NULL,
                                           NULL);
+   time_call(RIPPLE_VIRGL_SUBMITS, t0);
    if (kr != KERN_SUCCESS) {
       /* The kernel took none of it: everything these commands drew or copied is lost. Worth a
        * line in the debug log (the first ones). */

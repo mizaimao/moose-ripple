@@ -242,7 +242,9 @@ present_resource(struct st_context *st, struct ripple_cgl_drawable *d,
    if (d->gpu_display) {
       st_context_flush(st, 0, NULL, NULL, NULL);
       ripple_cgl_device_display_dump(pipe, res, false);   /* debug switch, cgl_device.c */
+      int64_t call = os_time_get_nano();
       ripple_cgl_device_display(res, 0, 0, w, h);
+      ripple_frametimes_part(RIPPLE_FT_PRESENT, os_time_get_nano() - call);
       present_stats("display (GPU)", t0);
       return;
    }
@@ -252,8 +254,10 @@ present_resource(struct st_context *st, struct ripple_cgl_drawable *d,
        * than the display refreshes (nothing else holds the program back on this path). */
       if (d->present_vsync) {
          int64_t next = d->last_present + 16666667, now = os_time_get_nano();
-         if (now < next)
+         if (now < next) {
             os_time_sleep((next - now) / 1000);
+            ripple_frametimes_part(RIPPLE_FT_SLEEP, os_time_get_nano() - now);
+         }
          d->last_present = now < next ? next : now;
       }
       st_context_flush(st, 0, NULL, NULL, NULL);
@@ -270,12 +274,17 @@ present_resource(struct st_context *st, struct ripple_cgl_drawable *d,
          rect[3] = y1 > y ? (uint32_t)(y1 - y) : 0;
          r = rect;
       }
+      int64_t call = os_time_get_nano();
       bool shown = ripple_cgl_device_surface_present(d->present_surface, res, true, r);
+      ripple_frametimes_part(RIPPLE_FT_PRESENT, os_time_get_nano() - call);
       /* Not shown: the surface is not a plain region of the screen just now (the window is
        * moving, or in Exposé). The kernel has kept the frame for WindowServer, which reads it
        * when it draws the window: tell it there is something new. */
-      if (!shown && d->present_refused)
+      if (!shown && d->present_refused) {
+         call = os_time_get_nano();
          d->present_refused(d->present_refused_data);
+         ripple_frametimes_part(RIPPLE_FT_TELL_WS, os_time_get_nano() - call);
+      }
       present_stats(shown ? "window (on the GPU)" : "window (on the GPU, not shown)", t0);
       return;
    }

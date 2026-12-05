@@ -13,8 +13,11 @@
  *     (texture and buffer data handed over, with their bytes), maps for writing (Mesa's upload
  *     buffers and the like: counted and timed, not sized, since a map covers more than is
  *     written), shader creations, new resources, maps for reading (they wait for the host),
- *     waits for the GPU to finish, and waits for the second GL thread; then the same for the
- *     longest frame alone.
+ *     waits for the GPU to finish, waits for the second GL thread, and the kernel calls (SUBMIT,
+ *     TRANSFER, fence WAIT, the present, telling WindowServer of a frame it has to fetch) and
+ *     the swap-interval sleep; then the same for the longest frame alone.
+ * With RIPPLE_GL_FRAMETIMES=2 also one line per slow frame with the time it ended (seconds
+ * since 1970, the guest's clock), to line it up with traces on the host.
  * The same figures as the Vista/7 driver's Direct3D 9 timing report, so the lines compare.
  *
  * The counts come from wrappers around the Gallium calls of the context and the screen. They
@@ -26,6 +29,7 @@
  */
 #include "cgl_frametimes.h"
 #include "cgl_context.h"
+#include "virgl/ripple/ripple_virgl_public.h"
 
 #include "main/glthread.h"
 #include "main/mtypes.h"
@@ -39,6 +43,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <sys/time.h>
 
 extern FILE *ripple_gld_dbg_file(void);
 
@@ -52,10 +57,15 @@ enum {
    C_THREAD_WAITS,
    C_FLUSHES, C_FLUSH_NS,
    C_DRAIN_NS,
+   C_PRESENT_NS, C_TELL_WS_NS, C_SLEEP_NS,
+   /* From the winsys (ripple_virgl_call_times), in its order: */
+   C_SUBMITS, C_SUBMIT_NS, C_TRANSFERS, C_TRANSFER_NS, C_FENCE_WAITS, C_FENCE_WAIT_NS,
    C_COUNT
 };
 
 static uint64_t totals[C_COUNT];
+_Static_assert(C_COUNT - C_SUBMITS == RIPPLE_VIRGL_TIMES, "winsys times out of step");
+static int level = -1;          /* RIPPLE_GL_FRAMETIMES: 0 off, 1 the report, 2 also each slow frame */
 
 #define WINDOW 256
 
@@ -66,6 +76,7 @@ struct ripple_frametimes {
    unsigned thread_syncs;       /* Mesa's count of waits for the second GL thread, then */
    unsigned n;
    int64_t frame_ns[WINDOW], swap_ns[WINDOW];
+   double end_wall[WINDOW];     /* when each frame ended, s since 1970 (RIPPLE_GL_FRAMETIMES=2) */
    uint64_t counts[WINDOW][C_COUNT];
 };
 
@@ -209,9 +220,9 @@ w_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence, unsigned fl
 void
 ripple_frametimes_watch(struct ripple_cgl_context *ctx, struct pipe_context *pipe)
 {
-   static int on = -1;
-   if (on < 0)
-      on = ripple_gld_dbg_file() && debug_get_bool_option("RIPPLE_GL_FRAMETIMES", true);
+   if (level < 0)
+      level = ripple_gld_dbg_file() ? debug_get_num_option("RIPPLE_GL_FRAMETIMES", 1) : 0;
+   int on = level > 0;
    if (!on || !pipe || ctx->frametimes)
       return;
    ctx->frametimes = calloc(1, sizeof(*ctx->frametimes));
@@ -242,6 +253,13 @@ ripple_frametimes_drain(int64_t ns)
 }
 
 void
+ripple_frametimes_part(unsigned part, int64_t ns)
+{
+   add(part == RIPPLE_FT_PRESENT ? C_PRESENT_NS : part == RIPPLE_FT_TELL_WS ? C_TELL_WS_NS
+                                                                          : C_SLEEP_NS, ns);
+}
+
+void
 ripple_frametimes_free(struct ripple_cgl_context *ctx)
 {
    free(ctx->frametimes);
@@ -266,14 +284,20 @@ print_counts(FILE *f, const char *label, unsigned n, const uint64_t *sum, double
    fprintf(f, "  %s: %.2f ms inside the swap (of it %.2f ms until the second GL thread had run "
            "the frame's calls); flushes %.1f (%.2f ms); uploads %.1f (%.0f KB, %.2f ms); "
            "maps for writing %.1f (%.2f ms); shaders created %.1f (%.2f ms); new resources %.1f (%.2f ms); reads %.1f (%.2f ms); "
-           "waits for the GPU %.1f (%.2f ms); waits for the second GL thread %.1f\n", label,
+           "waits for the GPU %.1f (%.2f ms); waits for the second GL thread %.1f; "
+           "in the kernel: submits %.1f (%.2f ms), transfers %.1f (%.2f ms), fence waits %.1f "
+           "(%.2f ms), present %.2f ms, telling WindowServer %.2f ms, swap-interval sleep %.2f ms\n",
+           label,
            swap_ms / n, sum[C_DRAIN_NS] / 1e6 / n, (double)sum[C_FLUSHES] / n,
            sum[C_FLUSH_NS] / 1e6 / n, (double)sum[C_UPLOADS] / n, sum[C_UPLOAD_BYTES] / 1024.0 / n,
            sum[C_UPLOAD_NS] / 1e6 / n, (double)sum[C_WRITE_MAPS] / n,
            sum[C_WRITE_MAP_NS] / 1e6 / n, (double)sum[C_SHADERS] / n, sum[C_SHADER_NS] / 1e6 / n,
            (double)sum[C_RESOURCES] / n, sum[C_RESOURCE_NS] / 1e6 / n, (double)sum[C_READS] / n,
            sum[C_READ_NS] / 1e6 / n, (double)sum[C_GPU_WAITS] / n, sum[C_GPU_WAIT_NS] / 1e6 / n,
-           (double)sum[C_THREAD_WAITS] / n);
+           (double)sum[C_THREAD_WAITS] / n, (double)sum[C_SUBMITS] / n,
+           sum[C_SUBMIT_NS] / 1e6 / n, (double)sum[C_TRANSFERS] / n, sum[C_TRANSFER_NS] / 1e6 / n,
+           (double)sum[C_FENCE_WAITS] / n, sum[C_FENCE_WAIT_NS] / 1e6 / n,
+           sum[C_PRESENT_NS] / 1e6 / n, sum[C_TELL_WS_NS] / 1e6 / n, sum[C_SLEEP_NS] / 1e6 / n);
 }
 
 static void
@@ -320,6 +344,25 @@ report(struct ripple_frametimes *ft, int64_t now)
    snprintf(label, sizeof(label), "longest frame (%.2f ms, frame %u of the %u)",
             ft->frame_ns[longest] / 1e6, longest + 1, WINDOW);
    print_counts(f, label, 1, ft->counts[longest], ft->swap_ns[longest] / 1e6);
+   if (level < 2)
+      return;
+   /* Each slow frame with its end on the wall clock, to line it up with traces on the host. */
+   for (unsigned i = 0; i < WINDOW; i++) {
+      if (ft->frame_ns[i] <= 2 * median)
+         continue;
+      const uint64_t *k = ft->counts[i];
+      fprintf(f, "  slow frame %u ended %.6f: %.2f ms; swap %.2f, flushes %.2f, submits %.0f "
+              "(%.2f), transfers %.2f, fence waits %.2f, present %.2f, telling WindowServer "
+              "%.2f, sleep %.2f, outside the counted calls %.2f ms\n", i + 1, ft->end_wall[i],
+              ft->frame_ns[i] / 1e6, ft->swap_ns[i] / 1e6, k[C_FLUSH_NS] / 1e6,
+              (double)k[C_SUBMITS], k[C_SUBMIT_NS] / 1e6, k[C_TRANSFER_NS] / 1e6,
+              k[C_FENCE_WAIT_NS] / 1e6, k[C_PRESENT_NS] / 1e6, k[C_TELL_WS_NS] / 1e6,
+              k[C_SLEEP_NS] / 1e6,
+              (ft->frame_ns[i] - (int64_t)(k[C_UPLOAD_NS] + k[C_WRITE_MAP_NS] + k[C_SHADER_NS] +
+                                           k[C_RESOURCE_NS] + k[C_READ_NS] + k[C_GPU_WAIT_NS] +
+                                           k[C_FLUSH_NS] + k[C_DRAIN_NS] + k[C_PRESENT_NS] +
+                                           k[C_TELL_WS_NS] + k[C_SLEEP_NS])) / 1e6);
+   }
 }
 
 void
@@ -329,8 +372,9 @@ ripple_frametimes_swap(struct ripple_cgl_context *ctx, int64_t enter, int64_t le
    if (!ft)
       return;
    uint64_t now_totals[C_COUNT];
-   for (unsigned c = 0; c < C_COUNT; c++)
+   for (unsigned c = 0; c < C_SUBMITS; c++)
       now_totals[c] = p_atomic_read(&totals[c]);
+   ripple_virgl_call_times(&now_totals[C_SUBMITS]);
    unsigned syncs = p_atomic_read(&ctx->glctx->GLThread.stats.num_syncs);
    now_totals[C_THREAD_WAITS] = 0;
    /* A frame runs from the end of one swap to the end of the next, so that the swap time and
@@ -339,6 +383,11 @@ ripple_frametimes_swap(struct ripple_cgl_context *ctx, int64_t enter, int64_t le
       unsigned i = ft->n++;
       ft->frame_ns[i] = leave - ft->last_leave;
       ft->swap_ns[i] = leave - enter;
+      if (level >= 2) {
+         struct timeval tv;
+         gettimeofday(&tv, NULL);
+         ft->end_wall[i] = tv.tv_sec + tv.tv_usec / 1e6;
+      }
       for (unsigned c = 0; c < C_COUNT; c++)
          ft->counts[i][c] = now_totals[c] - ft->at_last[c];
       ft->counts[i][C_THREAD_WAITS] = syncs - ft->thread_syncs;

@@ -17,6 +17,9 @@ void ripple_frametimes_watch(struct ripple_cgl_context *ctx, struct pipe_context
 /* A wait until the GPU has finished everything sent (glFinishRenderAPPLE and the like). */
 void ripple_frametimes_gpu_wait(int64_t ns);
 void ripple_frametimes_drain(int64_t ns);
+/* Parts of the present, timed where they happen (cgl_drawable.c). */
+enum { RIPPLE_FT_PRESENT, RIPPLE_FT_TELL_WS, RIPPLE_FT_SLEEP };
+void ripple_frametimes_part(unsigned part, int64_t ns);
 
 /* Around a swap of a watched context: `enter` and `leave` from os_time_get_nano(). */
 void ripple_frametimes_swap(struct ripple_cgl_context *ctx, int64_t enter, int64_t leave);
