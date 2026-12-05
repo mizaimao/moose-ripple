@@ -17,6 +17,7 @@
 #include "pipe/p_state.h"
 #include "state_tracker/st_context.h"
 #include "state_tracker/st_manager.h"
+#include "util/os_time.h"
 #include "util/u_atomic.h"
 #include "util/box.h"
 #include "util/u_inlines.h"
@@ -26,6 +27,7 @@
 #include "cgl_device.h"
 #include "cgl_dispatch.h"
 #include "cgl_drawable.h"
+#include "cgl_frametimes.h"
 #include "virgl/ripple/ripple_gpu_uapi.h"
 
 static uint32_t drawable_ids;
@@ -570,7 +572,9 @@ ripple_cgl_context_swap(struct ripple_cgl_context *ctx)
       ripple_cgl_context_make_current(ctx);
    /* The frame's calls first, if they are on the second GL thread; the flush and the present
     * below use the context from this thread (cgl_dispatch.h). */
+   int64_t drain = os_time_get_nano();
    RIPPLE_CGL_DIRECT_BEGIN();
+   ripple_frametimes_drain(os_time_get_nano() - drain);
    swap_debug(ctx);
    ctx->present_ok = true;
    ctx->presented = false;

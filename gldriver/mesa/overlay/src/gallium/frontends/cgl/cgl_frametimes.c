@@ -3,11 +3,13 @@
  * /Library/Logs/RippleGL exists (the process's log is open) and RIPPLE_GL_FRAMETIMES isn't 0.
  *
  * Every 256 swaps of a context it writes to the process's log:
- *   - the spread of frame times (swap to swap): shortest, tenth, median, ninetieth and 99th
+ *   - the spread of frame times (from the end of one swap to the end of the next): shortest, tenth, median, ninetieth and 99th
  *     percentile, longest, and how many frames took over twice the median;
  *   - the spread of the time inside the swap (the wait for the second GL thread, the flush to
  *     the host and the present);
- *   - what the slow frames (over twice the median) did, against the other frames: uploads
+ *   - what the slow frames (over twice the median) did, against the other frames: the time
+ *     inside the swap and how much of it went to the second GL thread finishing the frame's
+ *     calls, flushes to the host (they wait when the kernel's queue is full), uploads
  *     (texture and buffer data handed over, with their bytes), maps for writing (Mesa's upload
  *     buffers and the like: counted and timed, not sized, since a map covers more than is
  *     written), shader creations, new resources, maps for reading (they wait for the host),
@@ -48,6 +50,8 @@ enum {
    C_READS, C_READ_NS,
    C_GPU_WAITS, C_GPU_WAIT_NS,
    C_THREAD_WAITS,
+   C_FLUSHES, C_FLUSH_NS,
+   C_DRAIN_NS,
    C_COUNT
 };
 
@@ -56,7 +60,7 @@ static uint64_t totals[C_COUNT];
 #define WINDOW 256
 
 struct ripple_frametimes {
-   int64_t last_enter;          /* the previous swap's start, 0 before the first */
+   int64_t last_leave;          /* the previous swap's end, 0 before the first */
    int64_t window_start;
    uint64_t at_last[C_COUNT];   /* the totals at the end of the previous swap */
    unsigned thread_syncs;       /* Mesa's count of waits for the second GL thread, then */
@@ -87,6 +91,7 @@ static void *(*real_create_vs)(struct pipe_context *, const struct pipe_shader_s
 static void *(*real_create_gs)(struct pipe_context *, const struct pipe_shader_state *);
 static struct pipe_resource *(*real_resource_create)(struct pipe_screen *,
                                                      const struct pipe_resource *);
+static void (*real_flush)(struct pipe_context *, struct pipe_fence_handle **, unsigned);
 
 static uint64_t
 box_bytes(enum pipe_format format, const struct pipe_box *box)
@@ -178,6 +183,16 @@ w_resource_create(struct pipe_screen *screen, const struct pipe_resource *templa
    return r;
 }
 
+/* A flush hands the commands to the host; it waits when the kernel's queue is full. */
+static void
+w_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence, unsigned flags)
+{
+   int64_t t = os_time_get_nano();
+   real_flush(pipe, fence, flags);
+   add(C_FLUSHES, 1);
+   add(C_FLUSH_NS, os_time_get_nano() - t);
+}
+
 /* Put `wrapper` in `slot`, keeping the driver's function in `real`. Every context comes from
  * the same driver, so `real` is the same for all; a slot that already holds the wrapper (a
  * screen shared by contexts) is left alone. */
@@ -210,6 +225,7 @@ ripple_frametimes_watch(struct ripple_cgl_context *ctx, struct pipe_context *pip
    WRAP(pipe->create_vs_state, real_create_vs, w_create_vs);
    WRAP(pipe->create_gs_state, real_create_gs, w_create_gs);
    WRAP(pipe->screen->resource_create, real_resource_create, w_resource_create);
+   WRAP(pipe->flush, real_flush, w_flush);
 }
 
 void
@@ -217,6 +233,12 @@ ripple_frametimes_gpu_wait(int64_t ns)
 {
    add(C_GPU_WAITS, 1);
    add(C_GPU_WAIT_NS, ns);
+}
+
+void
+ripple_frametimes_drain(int64_t ns)
+{
+   add(C_DRAIN_NS, ns);
 }
 
 void
@@ -241,10 +263,12 @@ print_counts(FILE *f, const char *label, unsigned n, const uint64_t *sum, double
 {
    if (!n)
       return;
-   fprintf(f, "  %s: %.2f ms inside the swap; uploads %.1f (%.0f KB, %.2f ms); "
+   fprintf(f, "  %s: %.2f ms inside the swap (of it %.2f ms until the second GL thread had run "
+           "the frame's calls); flushes %.1f (%.2f ms); uploads %.1f (%.0f KB, %.2f ms); "
            "maps for writing %.1f (%.2f ms); shaders created %.1f (%.2f ms); new resources %.1f (%.2f ms); reads %.1f (%.2f ms); "
            "waits for the GPU %.1f (%.2f ms); waits for the second GL thread %.1f\n", label,
-           swap_ms / n, (double)sum[C_UPLOADS] / n, sum[C_UPLOAD_BYTES] / 1024.0 / n,
+           swap_ms / n, sum[C_DRAIN_NS] / 1e6 / n, (double)sum[C_FLUSHES] / n,
+           sum[C_FLUSH_NS] / 1e6 / n, (double)sum[C_UPLOADS] / n, sum[C_UPLOAD_BYTES] / 1024.0 / n,
            sum[C_UPLOAD_NS] / 1e6 / n, (double)sum[C_WRITE_MAPS] / n,
            sum[C_WRITE_MAP_NS] / 1e6 / n, (double)sum[C_SHADERS] / n, sum[C_SHADER_NS] / 1e6 / n,
            (double)sum[C_RESOURCES] / n, sum[C_RESOURCE_NS] / 1e6 / n, (double)sum[C_READS] / n,
@@ -309,9 +333,11 @@ ripple_frametimes_swap(struct ripple_cgl_context *ctx, int64_t enter, int64_t le
       now_totals[c] = p_atomic_read(&totals[c]);
    unsigned syncs = p_atomic_read(&ctx->glctx->GLThread.stats.num_syncs);
    now_totals[C_THREAD_WAITS] = 0;
-   if (ft->last_enter) {
+   /* A frame runs from the end of one swap to the end of the next, so that the swap time and
+    * the counts belong to the same frame as its length: a long swap makes its own frame long. */
+   if (ft->last_leave) {
       unsigned i = ft->n++;
-      ft->frame_ns[i] = enter - ft->last_enter;
+      ft->frame_ns[i] = leave - ft->last_leave;
       ft->swap_ns[i] = leave - enter;
       for (unsigned c = 0; c < C_COUNT; c++)
          ft->counts[i][c] = now_totals[c] - ft->at_last[c];
@@ -322,9 +348,9 @@ ripple_frametimes_swap(struct ripple_cgl_context *ctx, int64_t enter, int64_t le
          ft->window_start = leave;
       }
    } else {
-      ft->window_start = enter;
+      ft->window_start = leave;
    }
-   ft->last_enter = enter;
+   ft->last_leave = leave;
    memcpy(ft->at_last, now_totals, sizeof(now_totals));
    ft->thread_syncs = syncs;
 }
