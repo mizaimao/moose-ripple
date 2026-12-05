@@ -338,6 +338,17 @@ static int report(void)
                            s->lightFrames,
                            s->lightTotal / p.frequency, s->lightTotal * 10 / p.frequency % 10);
                 }
+                /* Slow scene frames: times in 0.1 ms; ops clear draw read upload flush present other
+                 * (a present's own time falls in the frame after it). */
+                for (k = 0; k < p.slowCount && k < RB2K_SLOW_FRAMES; ++k)
+                    printf("D7SLOW stretch=%lu at_ms=%lu ms10=%lu uploads=%lu upload_kb=%lu shaders=%lu shader_bytes=%lu "
+                           "buffer_uploads=%lu draws=%lu ops10=%lu,%lu,%lu,%lu,%lu,%lu,%lu fence10=%lu queue10=%lu throttle10=%lu\n",
+                           p.slow[k].segment, p.slow[k].atMs, p.slow[k].ms10, p.slow[k].uploads, p.slow[k].uploadKB,
+                           p.slow[k].shaders, p.slow[k].shaderBytes, p.slow[k].bufferUploads, p.slow[k].draws,
+                           p.slow[k].opMs10[0], p.slow[k].opMs10[1], p.slow[k].opMs10[2], p.slow[k].opMs10[3],
+                           p.slow[k].opMs10[4], p.slow[k].opMs10[5], p.slow[k].opMs10[6],
+                           p.slow[k].fenceMs10, p.slow[k].queueMs10, p.slow[k].throttleMs10);
+                if (p.slowCount > RB2K_SLOW_FRAMES) printf("D7SLOW more=%lu\n", p.slowCount - RB2K_SLOW_FRAMES);
             }
         }
         if (ExtEscape(dc, RB2K_D3D7_PROFILE_ESCAPE, 0, NULL, sizeof(p), (LPSTR)&p) > 0)

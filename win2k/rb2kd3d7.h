@@ -71,7 +71,19 @@ typedef struct {
     /* The desktop in guest memory: frames copied into its pages, copies that failed, the pages
      * older than their host resources (bit 0, bit 1), and whether a flip chain is live. */
     ULONG memoryPresents, memoryFailures, memoryStale, memoryChain;
+    /* Slow scene frames (RB2K_SLOW_MS and longer), the first RB2K_SLOW_FRAMES of them: what
+     * happened between the present before and theirs. Measurement build only. */
+    LONGLONG slowOps[RB2K_D7_OPS], slowFence, slowQueue, slowThrottle;
+    ULONG slowUploadBytes, slowShaderBytes, slowBufferUploads, slowCount;
+    struct {
+        ULONG segment, atMs, ms10;              /* stretch, ms since its start, frame time (0.1 ms) */
+        ULONG uploads, uploadKB, shaders, shaderBytes, bufferUploads, draws;
+        ULONG opMs10[RB2K_D7_OPS];              /* time inside each kind of request (0.1 ms) */
+        ULONG fenceMs10, queueMs10, throttleMs10;
+    } slow[160];
 } RB2K_D7_PROFILE;
+#define RB2K_SLOW_FRAMES 160
+#define RB2K_SLOW_MS 50
 typedef struct {
     ULONG writes, reused;
     ULONGLONG bytesAvoided;

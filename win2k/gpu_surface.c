@@ -137,6 +137,39 @@ static void pace(RB2K_GPU *gpu)
     shaders = p->shaders - p->paceShaders;
     p->paceUploads = p->op[RB2K_D7_UPLOAD].calls;
     p->paceShaders = p->shaders;
+    {
+        LONGLONG ops[RB2K_D7_OPS], fence = 0, queue = 0, throttle = gpu->d7Flight.throttleTicks + gpu->d7Flight.accessTicks;
+        ULONG k, uploadBytes = p->op[RB2K_D7_UPLOAD].bytes;
+        for (k = 0; k < RB2K_D7_OPS; ++k) {
+            ops[k] = p->op[k].ticks;
+            fence += p->op[k].fenceTicks;
+            queue += p->op[k].queueTicks;
+        }
+        if (p->paceLast && dt > 0 && !(dt >> RB2K_PACE_GAP_SHIFT) && !light && !p->paceLight &&
+            dt * 1000 >= second * RB2K_SLOW_MS && p->slowCount++ < RB2K_SLOW_FRAMES) {
+            ULONG n = p->slowCount - 1;
+            p->slow[n].segment = p->paceSegment;
+            p->slow[n].atMs = (ULONG)((now - s->start) * 1000 / second);
+            p->slow[n].ms10 = (ULONG)(dt * 10000 / second);
+            p->slow[n].uploads = uploads;
+            p->slow[n].uploadKB = (uploadBytes - p->slowUploadBytes) >> 10;
+            p->slow[n].shaders = shaders;
+            p->slow[n].shaderBytes = p->shaderBytes - p->slowShaderBytes;
+            p->slow[n].bufferUploads = p->bufferUploads - p->slowBufferUploads;
+            p->slow[n].draws = draws;
+            for (k = 0; k < RB2K_D7_OPS; ++k) p->slow[n].opMs10[k] = (ULONG)((ops[k] - p->slowOps[k]) * 10000 / second);
+            p->slow[n].fenceMs10 = (ULONG)((fence - p->slowFence) * 10000 / second);
+            p->slow[n].queueMs10 = (ULONG)((queue - p->slowQueue) * 10000 / second);
+            p->slow[n].throttleMs10 = (ULONG)((throttle - p->slowThrottle) * 10000 / second);
+        }
+        for (k = 0; k < RB2K_D7_OPS; ++k) p->slowOps[k] = ops[k];
+        p->slowFence = fence;
+        p->slowQueue = queue;
+        p->slowThrottle = throttle;
+        p->slowUploadBytes = uploadBytes;
+        p->slowShaderBytes = p->shaderBytes;
+        p->slowBufferUploads = p->bufferUploads;
+    }
     if (!p->paceLast || dt < 0 || (dt >> RB2K_PACE_GAP_SHIFT)) {
         /* The first present of a stretch. */
         if (s->frames && p->paceSegment + 1 < RB2K_PACE_SEGMENTS) s = &p->pace[++p->paceSegment];
