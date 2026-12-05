@@ -958,8 +958,11 @@ attach_pbuffer(struct gld_context *c, const uint32_t *w)
 
    /* Public CGL pbuffers (CGLCreatePBuffer: Quartz Composer, M6) keep the size in words 6 and
     * 7, repeated in 14 and 15: {0, 0, ID, target, format, 0, width, height, 1, 0, ...,
-    * width, height, target}. WindowServer's cgls ones have it in words 9 and 10. */
-   if (w[6] && w[7] && w[6] == w[14] && w[7] == w[15]) {
+    * width, height, target}. In a 32-bit process the repeat comes one word earlier, in 13 and
+    * 14 (QTKitServer drawing a movie for a 64-bit program, issue 342; Quartz Composer).
+    * WindowServer's cgls ones have it in words 9 and 10. */
+   unsigned rep = sizeof(void *) == 8 ? 14 : 13;
+   if (w[6] && w[7] && w[6] == w[rep] && w[7] == w[rep + 1]) {
       width = w[6];
       height = w[7];
    }
