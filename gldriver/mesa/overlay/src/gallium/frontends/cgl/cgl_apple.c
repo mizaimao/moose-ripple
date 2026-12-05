@@ -18,6 +18,8 @@
 #include "cgl_device.h"
 #include "cgl_dispatch.h"
 #include "cgl_drawable.h"
+#include "cgl_frametimes.h"
+#include "util/os_time.h"
 
 void
 ripple_cgl_unsupported(const char *name)
@@ -81,8 +83,11 @@ flush_render(bool wait)
    if (!gl || !gl->st)
       return;
    st_context_flush(gl->st, 0, NULL, NULL, NULL);
-   if (wait)
+   if (wait) {
+      int64_t t = os_time_get_nano();
       ripple_cgl_device_wait_idle();
+      ripple_frametimes_gpu_wait(os_time_get_nano() - t);
+   }
 }
 
 void GLAPIENTRY
@@ -180,18 +185,68 @@ drop_thread_if_waiting(struct ripple_cgl_context *ctx)
       fprintf(f, "second GL thread given up: %u waits for it in the last frame\n", waits);
 }
 
+/* Frame limit, RIPPLE_GL_FRAME_LATENCY=N (0: none; 1 to 3). After a frame is sent, a fence goes
+ * after it; then the swap waits until the GPU has finished the frame N swaps back. Without it a
+ * program runs ahead until the host GPU's queue is full, and then the host spins on that queue
+ * while QEMU holds its big lock: a guest processor stands still for 40-80 ms (Cinebench R11.5
+ * on the rig, 5 Dec). The wait here sleeps in the guest's kernel instead.
+ * Default 2 (rig, 5 Dec, none / 2 / 1 in the order 0 2 1 1 2 0): Cinebench R11.5 p99 frame time
+ * 64 and 58 ms -> 23 and 24 ms, no frame over twice the median, 1% fewer fps; OpenArena's
+ * timedemo +2% at 1024x768, -1% at 640x480. Limit 1 cost OpenArena 18 to 24%. WindowServer
+ * gets none unless its environment asks: its frames are the compositor's, paced by the
+ * display, and holding it back would hold back every window. */
+extern FILE *ripple_gld_dbg_file(void);
+
+static int
+frame_latency(void)
+{
+   static int n = -1;
+   if (n < 0) {
+      n = debug_get_num_option("RIPPLE_GL_FRAME_LATENCY",
+                               strcmp(getprogname(), "WindowServer") ? 2 : 0);
+      if (n < 0 || n > 3)
+         n = 0;
+      if (ripple_gld_dbg_file())
+         fprintf(ripple_gld_dbg_file(), "frame limit: %d frame%s in flight%s\n", n,
+                 n == 1 ? "" : "s", n ? "" : " (none: no limit)");
+   }
+   return n;
+}
+
+static void
+limit_frames(struct ripple_cgl_context *ctx)
+{
+   int n = frame_latency();
+   if (!n)
+      return;
+   unsigned i = ctx->frames_swapped++;
+   ctx->frame_fences[i % 4] = ripple_cgl_device_frame_fence();
+   if (i < (unsigned)n)
+      return;
+   uint64_t wait_for = ctx->frame_fences[(i - n) % 4];
+   if (!wait_for)
+      return;
+   int64_t t = os_time_get_nano();
+   ripple_cgl_device_wait_frame_fence(wait_for, 1000);
+   ripple_frametimes_part(RIPPLE_FT_LIMIT, os_time_get_nano() - t);
+}
+
 void GLAPIENTRY
 ripple_cgl_swap(void *rend)
 {
    /* CGLFlushDrawable on a double-buffered context: present the back buffer. */
    struct ripple_cgl_context *ctx = ripple_cgl_context_for(rend);
+   int64_t enter = os_time_get_nano();
 
    RIPPLE_CGL_ENTER(rend);
    if (ctx)
       drop_thread_if_waiting(ctx);
    ripple_cgl_client_storage_frame();
-   if (ctx)
+   if (ctx) {
       ripple_cgl_context_swap(ctx);
+      limit_frames(ctx);
+      ripple_frametimes_swap(ctx, enter, os_time_get_nano());
+   }
 }
 
 /* ---- Debug trace of GL calls (gen_dispatch.py emits the calls) ------------------------- *

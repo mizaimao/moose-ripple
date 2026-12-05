@@ -441,3 +441,33 @@ or start it in single-user mode (Cmd+S in OpenCore's menu, or `-s` at Chameleon'
   Don't add `serial=3` to the boot flags under UTM: 10.6.8 then hangs early in the boot.
 - **GL driver logs:** `sudo sh install.sh --logs`, or create `/Library/Logs/RippleGL` (mode 1777)
   yourself; each program that uses OpenGL then writes `PROGRAM-PID.log` there.
+  - Every 5 s a `stats:` line: frames presented and the frame rate while something moves.
+  - Every 256 swaps a `frame times` line: shortest, tenth, median, ninetieth and 99th
+    percentile, and longest frame time, and how many frames took over twice the median. Then
+    the same spread for the time inside the swap.
+  - After it, what the slow frames (over twice the median) did on average, what the other frames
+    did, and what the longest frame did. A frame runs from the end of one swap to the end of the
+    next.
+    - the time inside the swap, and how much of it went to the second GL thread finishing the
+      frame's calls;
+    - flushes to the host (they wait while the kernel's queue is full);
+    - uploads (calls, kilobytes, milliseconds) and maps for writing;
+    - shaders created and new resources (textures, buffers);
+    - reads (maps that wait for the host), waits for the GPU, and waits for the second GL thread.
+    - the kernel calls: SUBMIT (it returns once QEMU has run the commands on the host),
+      TRANSFER, fence WAIT, the present, telling WindowServer of a frame it has to fetch, and
+      the swap-interval sleep.
+    - the frame limit's wait (below).
+  - `RIPPLE_GL_FRAMETIMES=0` in a program's environment turns the frame-time lines off;
+    `RIPPLE_GL_FRAMETIMES=2` adds a line for each slow frame with the time it ended (seconds since
+    1970 on the guest's clock), to line it up with traces on the host, and the virgl commands
+    per frame by type (`VIRGL_CCMD_*` numbers), slow frames against the others.
+- **Leaving one program out:** create `/Library/Logs/RippleGL/no-ripple-PROGRAM` (the name as
+  `ps` shows it, e.g. `no-ripple-QTKitServer`) and that program gets Apple's software renderer
+  from its next start. It never applies to WindowServer. Use it to tell whether a fault is the
+  driver's.
+- **Frame limit:** a program's swap waits until the GPU has finished its frame from two swaps
+  back, so it can't run far ahead of the host's GPU. Without the limit, a long run ahead
+  stalls the whole guest for 40 to 80 ms when the host's GPU queue fills up
+  (`docs/re/perf-notes.md`). `RIPPLE_GL_FRAME_LATENCY=0` in a program's environment switches it
+  off, `1` to `3` set it. WindowServer has none unless its environment sets one.

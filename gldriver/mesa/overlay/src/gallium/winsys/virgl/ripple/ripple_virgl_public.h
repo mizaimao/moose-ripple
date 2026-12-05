@@ -41,6 +41,20 @@ uint32_t ripple_virgl_screen_context(struct pipe_screen *screen);
  * that is already on screen. */
 unsigned ripple_virgl_work_count(void);
 
+/* The time this process has spent in the kernel's SUBMIT, TRANSFER and fence WAIT calls so far,
+ * for the frame-time report: calls and nanoseconds of each, in that order. A SUBMIT returns
+ * when QEMU has taken the commands (it runs them on the host before it answers); a WAIT when
+ * the host GPU has finished. */
+enum { RIPPLE_VIRGL_SUBMITS, RIPPLE_VIRGL_SUBMIT_NS, RIPPLE_VIRGL_TRANSFERS,
+       RIPPLE_VIRGL_TRANSFER_NS, RIPPLE_VIRGL_WAITS, RIPPLE_VIRGL_WAIT_NS, RIPPLE_VIRGL_TIMES };
+void ripple_virgl_call_times(uint64_t out[RIPPLE_VIRGL_TIMES]);
+
+/* Counts of the virgl commands submitted so far, by command type (VIRGL_CCMD_*), once switched
+ * on (RIPPLE_GL_FRAMETIMES=2: the frame-time report compares slow frames with the others). */
+#define RIPPLE_VIRGL_CMD_TYPES 80
+void ripple_virgl_count_commands(void);
+void ripple_virgl_command_counts(uint64_t out[RIPPLE_VIRGL_CMD_TYPES]);
+
 /* Wait until the GPU has finished everything this process has sent it so far (submits and
  * uploads of every context). Costs nothing when that is already known. */
 void ripple_virgl_wait_idle(struct pipe_screen *screen);

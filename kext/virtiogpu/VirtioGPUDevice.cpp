@@ -282,6 +282,7 @@ uint32_t VirtioGPUDevice::command(const void *req, uint32_t reqLen, void *resp, 
     IOLockLock(fCmdLock);
     // A free slot (up to kSlots commands in flight; callers queue here otherwise).
     int s = -1;
+    uint64_t slotWaitT0 = 0;
     for (;;) {
         for (int i = 0; i < kSlots; i++)
             if (!fSlot[i].busy) { s = i; break; }
@@ -295,10 +296,22 @@ uint32_t VirtioGPUDevice::command(const void *req, uint32_t reqLen, void *resp, 
             if (!fSlot[i].busy) { s = i; break; }
         if (s >= 0)
             break;
+        // Every slot in flight. The async fenced submits among them come back only when QEMU
+        // sees their fence pass, which it checks after a notify or on its 10 ms timer: a
+        // sleep without a notify cost up to 10 ms (found by ripple-w7 on Vista/7, PR #424).
+        // So notify every 0.5 ms while waiting; a notify without new commands is a cheap
+        // look at the fences.
+        if (!slotWaitT0) {
+            slotWaitT0 = mach_absolute_time();
+            fSlotWaits++;
+        }
         uint64_t deadline;
-        clock_interval_to_deadline(20, kMillisecondScale, &deadline);
-        IOLockSleepDeadline(fCmdLock, fSlot, deadline, THREAD_UNINT);
+        clock_interval_to_deadline(kRingWaitUs, kMicrosecondScale, &deadline);
+        if (IOLockSleepDeadline(fCmdLock, fSlot, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
+            *fQueue[0].notify = fQueue[0].index;
     }
+    if (slotWaitT0)
+        fSlotWaitAbs += mach_absolute_time() - slotWaitT0;
     fSlot[s].busy = true;
     fSlot[s].done = false;
     uint8_t *reqBuf = (uint8_t *)fSlotMem->getBytesNoCopy() + s * (kSlotReq + kSlotResp);
@@ -440,6 +453,8 @@ void VirtioGPUDevice::drainControlLocked(bool fromInterrupt)
                     OSCompareAndSwap64((UInt64)old, fSlot[s].fence, (volatile UInt64 *)&fSignalled))
                     break;
             }
+            if (fSlot[s].fence)
+                IOLockWakeup(fCmdLock, (void *)&fSignalled, false);   // waitSignalled()
             fSlot[s].async = false;
             fSlot[s].busy = false;
             IOLockWakeup(fCmdLock, fSlot, false);   // anyone waiting for a free slot
@@ -717,6 +732,22 @@ void VirtioGPUDevice::takeSlowest(uint32_t *us, uint32_t *type, uint32_t *over10
     IOLockUnlock(fCmdLock);
 }
 
+// Since load: waits for a free command slot and for a queued command's buffers, and their
+// total time.
+void VirtioGPUDevice::ringWaitStats(uint32_t *slotWaits, uint64_t *slotWaitUs,
+                                    uint32_t *releaseWaits, uint64_t *releaseWaitUs)
+{
+    IOLockLock(fCmdLock);
+    uint64_t ns;
+    *slotWaits = fSlotWaits;
+    absolutetime_to_nanoseconds(fSlotWaitAbs, &ns);
+    *slotWaitUs = ns / 1000;
+    *releaseWaits = fReleaseWaits;
+    absolutetime_to_nanoseconds(fReleaseWaitAbs, &ns);
+    *releaseWaitUs = ns / 1000;
+    IOLockUnlock(fCmdLock);
+}
+
 // ---- Interrupts -----------------------------------------------------------------------------
 
 bool VirtioGPUDevice::setupInterrupts()
@@ -916,7 +947,7 @@ bool VirtioGPUDevice::submit3D(uint32_t ctx, uint64_t pa, uint32_t size, uint64_
 // Like sync(), but return once queued. QEMU still handles the fenced empty submit before any
 // later command (creating the fence pushes the host GPU's queued work out), and its reply,
 // when the GPU is done, passes the fence in the drain (interrupt or the next waiter's poll).
-bool VirtioGPUDevice::syncAsync(uint32_t ctx)
+bool VirtioGPUDevice::syncAsync(uint32_t ctx, uint64_t *fence)
 {
     struct virtio_gpu_cmd_submit c;
     bzero(&c, sizeof(c));
@@ -928,8 +959,43 @@ bool VirtioGPUDevice::syncAsync(uint32_t ctx)
         return true;
     uint64_t id = 0;
     struct virtio_gpu_ctrl_hdr resp;
-    return command(&c, sizeof(c), &resp, sizeof(resp), 0, 0, &id, kAsyncFence) ==
-           VIRTIO_GPU_RESP_OK_NODATA;
+    bool ok = command(&c, sizeof(c), &resp, sizeof(resp), 0, 0, &id, kAsyncFence) ==
+              VIRTIO_GPU_RESP_OK_NODATA;
+    if (fence)
+        *fence = ok ? id : 0;
+    return ok;
+}
+
+// Wait until a fence of syncAsync() has passed, without sending a sync of everything queued
+// since. Its reply comes when QEMU next looks at its fences: prod it as command() does for a
+// sync, after 0.2 ms and then at doubling intervals up to 2 ms. The drain wakes us.
+bool VirtioGPUDevice::waitSignalled(uint64_t fence, uint32_t timeoutMs, uint32_t ctx)
+{
+    if ((uint64_t)fSignalled >= fence)
+        return true;
+    uint64_t t0 = mach_absolute_time(), timeout;
+    nanoseconds_to_absolutetime((uint64_t)timeoutMs * 1000000ULL, &timeout);
+    uint32_t prodUs = 200;
+    IOLockLock(fCmdLock);
+    while ((uint64_t)fSignalled < fence) {
+        drainControlLocked(false);
+        if ((uint64_t)fSignalled >= fence || mach_absolute_time() - t0 > timeout)
+            break;
+        uint64_t deadline;
+        clock_interval_to_deadline(prodUs, kMicrosecondScale, &deadline);
+        int woke = IOLockSleepDeadline(fCmdLock, (void *)&fSignalled, deadline, THREAD_UNINT);
+        if (woke == THREAD_TIMED_OUT) {
+            drainControlLocked(false);
+            if ((uint64_t)fSignalled < fence) {
+                prodLocked(ctx ? ctx : fLastCtx);
+                if (prodUs < 2000)
+                    prodUs *= 2;
+            }
+        }
+    }
+    bool done = (uint64_t)fSignalled >= fence;
+    IOLockUnlock(fCmdLock);
+    return done;
 }
 
 bool VirtioGPUDevice::submit3DAsync(uint32_t ctx, uint64_t pa, uint32_t size, uint64_t *fence,
@@ -959,14 +1025,20 @@ bool VirtioGPUDevice::waitRelease(volatile UInt32 *busy)
     uint64_t t0 = mach_absolute_time(), timeout;
     nanoseconds_to_absolutetime(5000000000ULL, &timeout);
     IOLockLock(fCmdLock);
+    fReleaseWaits++;
     while (*busy) {
         drainControlLocked(false);
         if (!*busy || mach_absolute_time() - t0 > timeout)
             break;
+        // The buffers come back with the command's reply, which may wait for QEMU's next
+        // look at its fences: notify every 0.5 ms, as in command()'s wait for a slot.
         uint64_t deadline;
-        clock_interval_to_deadline(fIntEnabled ? 20 : 1, kMillisecondScale, &deadline);
-        IOLockSleepDeadline(fCmdLock, (void *)busy, deadline, THREAD_UNINT);
+        clock_interval_to_deadline(kRingWaitUs, kMicrosecondScale, &deadline);
+        if (IOLockSleepDeadline(fCmdLock, (void *)busy, deadline, THREAD_UNINT) ==
+            THREAD_TIMED_OUT)
+            *fQueue[0].notify = fQueue[0].index;
     }
+    fReleaseWaitAbs += mach_absolute_time() - t0;
     bool released = !*busy;
     IOLockUnlock(fCmdLock);
     return released;

@@ -42,6 +42,12 @@ bool ripple_cgl_device_surface_texture(uint32_t surface, struct pipe_resource *r
  * when nothing has been sent since the last wait. */
 void ripple_cgl_device_wait_idle(void);
 
+/* Frame limit (RIPPLE_GL_FRAME_LATENCY): a fence that passes when the host GPU has finished
+ * everything sent so far (0: none, or the kernel is older than the call), and a wait for such a
+ * fence as it is (up to `timeout_ms`), without a sync of what was sent after it. */
+uint64_t ripple_cgl_device_frame_fence(void);
+bool ripple_cgl_device_wait_frame_fence(uint64_t fence, uint32_t timeout_ms);
+
 /* Show `res` (region x, y, w, h) on the display, or present it again; NULL gives the display
  * back to the console framebuffer. */
 struct pipe_resource;

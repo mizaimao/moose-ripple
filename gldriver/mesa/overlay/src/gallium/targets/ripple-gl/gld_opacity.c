@@ -147,6 +147,15 @@ __attribute__((constructor)) static void
 gld_opacity_init(void)
 {
    *(void **)&real_set_surface_opacity = dlsym(RTLD_DEFAULT, "CGSSetSurfaceOpacity");
-   if (real_set_surface_opacity)
+   if (real_set_surface_opacity) {
+      /* The callback can't be removed again, and the patched slots point here: the bundle must
+       * never be unloaded. OpenGL unloads a renderer that declines a process (no Ripple GPU,
+       * or the no-ripple switch), and the next dlopen then called the freed image_added
+       * (Real Racing 2, 5 Dec, issue 342). Opening ourselves with RTLD_NODELETE pins us. */
+      Dl_info self;
+      if (!dladdr((void *)gld_opacity_init, &self) || !self.dli_fname ||
+          !dlopen(self.dli_fname, RTLD_NOLOAD | RTLD_NODELETE))
+         return;
       _dyld_register_func_for_add_image(image_added);
+   }
 }

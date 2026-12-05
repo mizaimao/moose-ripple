@@ -12,6 +12,7 @@
 struct gl_context;
 struct st_context;
 struct ripple_cgl_drawable;
+struct ripple_frametimes;
 
 /* What a pixel format asks for (filled from Apple's pixel format attributes). */
 struct ripple_cgl_pixel_format {
@@ -40,6 +41,9 @@ struct ripple_cgl_context {
    unsigned syncs_at_swap;       /* Mesa's count of waits for the second GL thread, last swap */
    unsigned sync_heavy_frames;   /* frames in a row that waited more than the limit */
    unsigned next_fence;          /* GL_APPLE_fence names (cgl_apple.c) */
+   struct ripple_frametimes *frametimes;   /* frame-time report, or NULL (cgl_frametimes.c) */
+   uint64_t frame_fences[4];     /* frame limit: a fence after each of the last frames (cgl_apple.c) */
+   unsigned frames_swapped;
    /* The program's own glFlush, glFinish or swap is running: the only moments a single-buffered
     * drawable is shown (cgl_drawable.c, drawable_flush_front). `presented` is set when that
     * showed it. */

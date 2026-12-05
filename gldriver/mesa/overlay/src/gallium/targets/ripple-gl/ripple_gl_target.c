@@ -17,6 +17,7 @@
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -269,6 +270,13 @@ gldInitializeLibrary(const io_service_t *accel, const uint8_t *accel_index,
    bool qe = accelerator_qe(accel);
    offer = (qe || (getenv("RIPPLE_GL") && strcmp(getprogname(), "WindowServer") != 0)) &&
            ripple_cgl_device_info(&info);
+   /* /Library/Logs/RippleGL/no-ripple-PROGRAM: not offered to that program, which then gets
+    * Apple's software renderer; for telling apart what is ours (issue 342). Never WindowServer. */
+   char off[256];
+   struct stat st;
+   snprintf(off, sizeof(off), "/Library/Logs/RippleGL/no-ripple-%s", getprogname());
+   if (offer && strcmp(getprogname(), "WindowServer") != 0 && stat(off, &st) == 0)
+      offer = false;
    lib_qe = qe;
    gld_window_set_kernel_shown(qe);
    simple_mtx_lock(&lib_lock);
@@ -958,8 +966,11 @@ attach_pbuffer(struct gld_context *c, const uint32_t *w)
 
    /* Public CGL pbuffers (CGLCreatePBuffer: Quartz Composer, M6) keep the size in words 6 and
     * 7, repeated in 14 and 15: {0, 0, ID, target, format, 0, width, height, 1, 0, ...,
-    * width, height, target}. WindowServer's cgls ones have it in words 9 and 10. */
-   if (w[6] && w[7] && w[6] == w[14] && w[7] == w[15]) {
+    * width, height, target}. In a 32-bit process the repeat comes one word earlier, in 13 and
+    * 14 (QTKitServer drawing a movie for a 64-bit program, issue 342; Quartz Composer).
+    * WindowServer's cgls ones have it in words 9 and 10. */
+   unsigned rep = sizeof(void *) == 8 ? 14 : 13;
+   if (w[6] && w[7] && w[6] == w[rep] && w[7] == w[rep + 1]) {
       width = w[6];
       height = w[7];
    }

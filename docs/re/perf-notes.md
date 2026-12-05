@@ -1727,3 +1727,85 @@ f88beaa7) 297.2 frames/s; with #323 (swap rectangles, auxiliary buffers; kext fc
 d5349c73) 299.6. Each run was checked: 12 captures a second apart all different, presents
 counted by the driver (2,473 and 2,501 in 10 s), driver skips 0, host renderer errors 0.
 No slowdown.
+
+### Cinebench's stutter, and a frame limit at the swap (2026-12-05)
+
+**What the slow frames were.** Cinebench R11.5's OpenGL test on the rig (VM 210, dbus display)
+had 6 to 22 frames in every 256 over twice the median, with a p99 of 54 to 84 ms against a
+median of 11 to 18 ms. OpenArena had none after loading.
+- The frame-time report (`RIPPLE_GL_FRAMETIMES=2`) logged each slow frame with its end on the
+  wall clock. A tracefs trace of QEMU's threads on the host was lined up with those times
+  (clock offsets measured to about 0.5 ms).
+- In nearly every slow frame, one guest processor stood still in QEMU for 38 to 96 ms,
+  waiting for QEMU's big lock. QEMU's main thread held it.
+- The main thread either worked itself, or waited for host Mesa's driver thread. That thread
+  spent 85% of those waits in i915's EXECBUFFER2. In one 50 s trace: 1,159,248 calls answered
+  EAGAIN and 21,496 reached the GPU. 68% of all those calls fell inside the slow frames.
+- QEMU opens its render node non-blocking. When the host GPU's queue is full, i915 answers
+  EAGAIN instead of waiting (`eb_throttle`; the place is from the kernel source, not traced),
+  and libdrm retries at once.
+- The guest sent the same commands in slow frames as in the others (count by command type).
+  It simply ran ahead until the host's queue was full.
+
+**The limit.** `RIPPLE_GL_FRAME_LATENCY=N`: after each swap a fence goes after the frame
+(kext call FENCE). The swap then waits until the GPU has finished the frame N swaps back
+(WAIT with `RIPPLE_GPU_WAIT_THIS_ONLY`: for that fence alone, prodding QEMU, without the
+client's lock). The wait sleeps in the guest's kernel, not in QEMU.
+
+**Numbers.** Rig, one boot, legs in the order none, 2, 1, 1, 2, none; frame times from the
+windows after loading.
+
+| | none | 2 | 1 |
+|---|---|---|---|
+| Cinebench R11.5 (frames/s) | 58.16, 58.55 | 57.78, 57.70 | 57.63, 57.68 |
+| its p99 frame time (ms) | 64.5, 57.6 | 22.5, 23.7 | 22.8, 22.8 |
+| its frames over twice the median | 82, 58 | 0, 0 | 0, 0 |
+| its longest frame (ms) | 130.5, 96.0 | 29.0, 28.6 | 28.9, 28.9 |
+| OpenArena timedemo, 1024x768 (frames/s) | 339.1, 342.0 | 345.6, 352.7 | 279.5, 277.8 |
+| its frames over twice the median | 2.7%, 2.1% | 1.4%, 1.5% | 0.6%, 0.8% |
+| OpenArena timedemo, 640x480 (frames/s) | 373.6, 386.0 | 371.2, 380.0 | 283.2, 286.9 |
+
+Cinebench's reference match was 99.38% in every leg; driver skips 0, kext errors 0. gl-gears
+could not serve as the light test: AppKit redraws its view at the screen's rate (59.5
+frames/s with any limit).
+
+**The default is 2** for every program but WindowServer: it removes Cinebench's stutter for
+1% of its frame rate, and costs a light, fast program 1% or nothing. Limit 1 cost OpenArena
+18 to 24%, the same pattern as on Vista/7 (`RIPPLE_FRAME_LATENCY` there). WindowServer gets none
+unless its environment asks: its frames are paced by the display, and holding it back would
+hold back every window. `RIPPLE_GL_FRAME_LATENCY=0` in a program's environment switches the
+limit off. A kext without the FENCE call switches it off too (one line in the debug log).
+
+**Checked with the default (bundle d9fa4501, no switch set).**
+- Pixel suite: 24 of the 24 `gl-feature-check` modes that give a verdict pass (`strings` is a
+  listing). That's every mode compared with Apple's software renderer, plus `aux`, `auxdepth`
+  and `msaa` checked against expected colours. `samepos` passes with its two known differences
+  listed.
+- Cinebench 58.11 frames/s, reference match 99.38%.
+- OpenArena 335.6 frames/s: 11 captures a second apart, all different; 2,800 presents counted
+  in 10 s; driver skips 0, kext errors 0, host renderer errors 0.
+
+### Waiting for ring room: notifying QEMU while waiting gains nothing on SL (2026-12-05)
+
+ripple-w7 found that QEMU gives a fenced command's buffers back only when it looks at its
+fences: after a notify, or on a 10 ms timer. Their kernel driver waited for room without a
+notify and lost up to 9 ms a time. The SL kext had the same two waits (`command()` for a free
+slot, `waitRelease()` for a command's buffers): it slept up to 20 ms without a notify. Both now
+notify every 0.5 ms, and the kext counts the waits since load (`RippleSlotFullWaits`,
+`RippleSlotFullWaitMicroseconds`, `RippleReleaseWaits`, `RippleReleaseWaitMicroseconds` on
+RippleFramebuffer, `ioreg -c RippleFramebuffer -l`).
+
+Rig, VM 210, dbus display, the same GL bundle, frame limit 0 2 2 0:
+
+| | before | after |
+|---|---|---|
+| Cinebench R11.5, limit 0 (frames/s) | 57.56, 58.02 | 58.09, 58.56 |
+| Cinebench R11.5, limit 2 | 58.35, 57.43 | 58.29, 58.15 |
+| OpenArena timedemo, limit 0 | 353.4, 337.6 | 342.9, 335.4 |
+| OpenArena timedemo, limit 2 | 339.6, 340.1 | 339.7, 349.3 |
+
+That's within noise; Cinebench's reference match was 99.38% in every leg. The counters say why.
+Waits for a slot are rare and short: 50 to 80 a Cinebench run, about 1 ms each. The long waits
+are for buffers: with no frame limit, 174 and 85 of them in a Cinebench run, about 25 ms each
+(4.3 s and 2.3 s). With the default limit of 2 there were 2 or 3, near 0 ms. They are waits for
+the host's GPU queue, which a notify can't shorten and the frame limit already removes.
