@@ -1784,3 +1784,28 @@ limit off. A kext without the FENCE call switches it off too (one line in the de
 - Cinebench 58.11 frames/s, reference match 99.38%.
 - OpenArena 335.6 frames/s: 11 captures a second apart, all different; 2,800 presents counted
   in 10 s; driver skips 0, kext errors 0, host renderer errors 0.
+
+### Waiting for ring room: notifying QEMU while waiting gains nothing on SL (2026-12-05)
+
+ripple-w7 found that QEMU gives a fenced command's buffers back only when it looks at its
+fences: after a notify, or on a 10 ms timer. Their kernel driver waited for room without a
+notify and lost up to 9 ms a time. The SL kext had the same two waits (`command()` for a free
+slot, `waitRelease()` for a command's buffers): it slept up to 20 ms without a notify. Both now
+notify every 0.5 ms, and the kext counts the waits since load (`RippleSlotFullWaits`,
+`RippleSlotFullWaitMicroseconds`, `RippleReleaseWaits`, `RippleReleaseWaitMicroseconds` on
+RippleFramebuffer, `ioreg -c RippleFramebuffer -l`).
+
+Rig, VM 210, dbus display, the same GL bundle, frame limit 0 2 2 0:
+
+| | before | after |
+|---|---|---|
+| Cinebench R11.5, limit 0 (frames/s) | 57.56, 58.02 | 58.09, 58.56 |
+| Cinebench R11.5, limit 2 | 58.35, 57.43 | 58.29, 58.15 |
+| OpenArena timedemo, limit 0 | 353.4, 337.6 | 342.9, 335.4 |
+| OpenArena timedemo, limit 2 | 339.6, 340.1 | 339.7, 349.3 |
+
+That's within noise; Cinebench's reference match was 99.38% in every leg. The counters say why.
+Waits for a slot are rare and short: 50 to 80 a Cinebench run, about 1 ms each. The long waits
+are for buffers: with no frame limit, 174 and 85 of them in a Cinebench run, about 25 ms each
+(4.3 s and 2.3 s). With the default limit of 2 there were 2 or 3, near 0 ms. They are waits for
+the host's GPU queue, which a notify can't shorten and the frame limit already removes.

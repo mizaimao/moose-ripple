@@ -456,6 +456,10 @@ or start it in single-user mode (Cmd+S in OpenCore's menu, or `-s` at Chameleon'
     `RIPPLE_GL_FRAMETIMES=2` adds a line for each slow frame with the time it ended (seconds since
     1970 on the guest's clock), to line it up with traces on the host, and the virgl commands
     per frame by type (`VIRGL_CCMD_*` numbers), slow frames against the others.
+- **Leaving one program out:** create `/Library/Logs/RippleGL/no-ripple-PROGRAM` (the name as
+  `ps` shows it, e.g. `no-ripple-QTKitServer`) and that program gets Apple's software renderer
+  from its next start. It never applies to WindowServer. Use it to tell whether a fault is the
+  driver's.
 - **Frame limit:** a program's swap waits until the GPU has finished its frame from two swaps
   back, so it can't run far ahead of the host's GPU. Without the limit, a long run ahead
   stalls the whole guest for 40 to 80 ms when the host's GPU queue fills up
