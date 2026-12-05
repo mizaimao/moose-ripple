@@ -147,6 +147,7 @@ typedef struct {
     RB2K_D7_OPEN_FRAME *frame;   /* the miniport's open frame, with room for frameWords words */
     ULONG frameWords;
     ULONG tlPrograms[RB2K_D8_STAGES + 1], *tlScratch, tlScratchBytes;
+    BOOL tlCompact;     /* the last placed draw's indices lay in a compact range (stream_tl) */
     /* Vertex programs for transformed vertices left in the runtime's own layout (tl_layout_program):
      * where the colours and each coordinate set lie in a vertex, and the program made for that. */
     struct { ULONG used, id, layout[2 + 2 * RB2K_D8_STAGES]; } tlLayouts[TlLayouts];
@@ -4478,8 +4479,8 @@ static BOOL stream_tl(D7_CONTEXT *c, const PRIMS *p, const BYTE *base, const DD_
     RB2K_D3D8_DRAW *draw = &c->draw8;
     RB2K_D8_BUFFER_DRAW bd;
     ULONG sets = draw->coordSets, words = 6 + 4 * sets, input, size, k, i, n = 0, program = 0, vertexAt = 0, indexAt = 0;
-    ULONG *inPlace = NULL, *vertices;
-    BOOL indexed = p->indices || p->indices32, own = FALSE, placed = FALSE;
+    ULONG *inPlace = NULL, *vertices, first = 0;
+    BOOL indexed = p->indices || p->indices32, own = FALSE, placed = FALSE, block = FALSE;
     WORD *indices;
     if (p->primitives > 0xffff) return FALSE;
     if (limit) low = 0;
@@ -4518,26 +4519,67 @@ static BOOL stream_tl(D7_CONTEXT *c, const PRIMS *p, const BYTE *base, const DD_
     TL_MARK(2);
     if (own && p->indices && high >= low && (limit || high < 0x10000)) {
         const WORD *ix = p->indices;
-        ULONG *out = vertices, stride = p->streamStride, stamp;
-        if (++tlStamp > 0xffff) {
-            RtlZeroMemory(tlPlace, sizeof(tlPlace));
-            tlStamp = 1;
-        }
-        stamp = tlStamp << 16;
-        TL_MARK(3);
-        for (i = 0; i < input; ++i) {
-            ULONG k = ix[i];
-            ULONG place = tlPlace[k];
-            if ((place & 0xffff0000UL) != stamp) {
-                const ULONG *v = (const ULONG *)(base + k * stride);
-                if (k > high) return FALSE;
-                tlPlace[k] = place = stamp | n++;
-                for (k = 0; k < words; ++k) out[k] = v[k];
-                if (bad_position((const RB2K_D3D7_VERTEX *)out)) return FALSE;
-                out += words;
+        ULONG *out = vertices, stride = p->streamStride, stamp, lowest = 0xffff, highest = 0;
+        /* A draw whose indices lie in a range at most half as long as their count (3DMark03's
+         * CPU Test 1: 1.1 vertices in the range for each one used) goes as that range in one
+         * copy, with the indices as they are and the range's first vertex as the bias: no
+         * table look-up an index and no scattered copies. Tried when the last placed draw was
+         * like that; the scan for the range is lost when this one is not. */
+        if (c->tlCompact) {
+            for (i = 0; i < input; ++i) {
+                ULONG k = ix[i];
+                if (k < lowest) lowest = k;
+                if (k > highest) highest = k;
             }
-            indices[i] = (WORD)place;
+            if (highest > high) return FALSE;
+            if ((highest - lowest + 1) * 2 <= input) {
+                const BYTE *from = base + lowest * stride;
+                ULONG span = highest - lowest + 1;
+                RtlCopyMemory(out, from, span * stride);
+                for (k = 0; k < span && !bad_position((const RB2K_D3D7_VERTEX *)(out + k * words)); ++k) {}
+                if (k == span) {
+                    n = span;
+                    first = lowest;
+                    block = TRUE;
+                }
+            } else c->tlCompact = FALSE;
         }
+        if (!block) {
+            lowest = 0xffff;
+            highest = 0;
+            if (++tlStamp > 0xffff) {
+                RtlZeroMemory(tlPlace, sizeof(tlPlace));
+                tlStamp = 1;
+            }
+            stamp = tlStamp << 16;
+            TL_MARK(3);
+            for (i = 0; i < input; ++i) {
+                ULONG k = ix[i];
+                ULONG place = tlPlace[k];
+                if ((place & 0xffff0000UL) != stamp) {
+                    const ULONG *v = (const ULONG *)(base + k * stride);
+                    if (k > high) return FALSE;
+                    if (k < lowest) lowest = k;
+                    if (k > highest) highest = k;
+                    tlPlace[k] = place = stamp | n++;
+                    for (k = 0; k < words; ++k) out[k] = v[k];
+                    if (bad_position((const RB2K_D3D7_VERTEX *)out)) return FALSE;
+                    out += words;
+                }
+                indices[i] = (WORD)place;
+            }
+            c->tlCompact = n && (highest - lowest + 1) * 2 <= input;
+        } else indices = (WORD *)ix;
+#if RB2K_DEVCHECKS
+        /* How compact the draw's vertices lie in the stream (D8TL range= and sparse= count
+         * these placed draws too): range = highest - lowest + 1 against n sent; blocks= the
+         * draws sent as their range. */
+        if (n) {
+            batchStats.rangeVertices += highest - lowest + 1;
+            batchStats.sparseDraws += highest - lowest + 1 > n;
+            batchStats.blockDraws += block;
+        }
+#endif
         placed = TRUE;
     } else if (limit) return FALSE;
     TL_MARK(4);
@@ -4576,7 +4618,7 @@ static BOOL stream_tl(D7_CONTEXT *c, const PRIMS *p, const BYTE *base, const DD_
         }
     }
     /* If every lookup missed, the vertices already follow the original topology. */
-    indexed = n != input;
+    indexed = block || n != input;
     if (!own) program = tl_program(c, sets);
     size = n * words * sizeof(ULONG);
     if (!program || !arena_room(c, RB2K_D8_BUFFER_VERTEX, size + 3) ||
@@ -4605,7 +4647,9 @@ static BOOL stream_tl(D7_CONTEXT *c, const PRIMS *p, const BYTE *base, const DD_
         bd.indexBuffer = c->arenas[RB2K_D8_BUFFER_INDEX].host;
         bd.indexOffset = indexAt;
         bd.indexSize = sizeof(WORD);
-        bd.maxIndex = n - 1;
+        bd.minIndex = first;
+        bd.maxIndex = first + n - 1;
+        bd.bias = -(LONG)first;
     }
     draw->transform = 3;
     draw->vertexProgram = program;
@@ -7027,7 +7071,8 @@ ULONG rb_d7_skips(DISPLAY *d, ULONG bytes, PVOID out)
 ULONG rb_d7_drawstats(DISPLAY *d, ULONG bytes, PVOID out)
 {
 #if RB2K_DEVCHECKS
-    if (registry && (bytes == sizeof(batchStats) || bytes == FIELD_OFFSET(RB2K_D7_BATCHSTATS, tlTicks) || bytes == FIELD_OFFSET(RB2K_D7_BATCHSTATS, gpuDraws))) {
+    if (registry && (bytes == sizeof(batchStats) || bytes == FIELD_OFFSET(RB2K_D7_BATCHSTATS, blockDraws) ||
+                     bytes == FIELD_OFFSET(RB2K_D7_BATCHSTATS, tlTicks) || bytes == FIELD_OFFSET(RB2K_D7_BATCHSTATS, gpuDraws))) {
         EngAcquireSemaphore(registry);
         RtlCopyMemory(out, &batchStats, bytes);
         EngReleaseSemaphore(registry);

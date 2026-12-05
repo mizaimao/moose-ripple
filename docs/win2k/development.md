@@ -2564,6 +2564,32 @@ game tests and the total do not move (32,219 and 32,195). A trial that only made
 serve more draws, with the scan kept, moved the work from one loop to the other and gained
 nothing.
 
+### A compact transformed stream draw goes as one block (December 2026)
+
+A profile of the CPU tests with a display that copies no frames back (driver counters every
+5 s; the guest's instruction pointer through QEMU's monitor) showed that they do not wait
+for the host: per second of the test the draw callback took 0.42 s, the miniport's draw
+requests 0.09 to 0.11 s of it and waits for frames in flight 0.01 s. Most of the rest was
+the placed table of `stream_tl`: one look-up an index (35 million a second in CPU test 1)
+and one copy a vertex from wherever it lies. A counter of the span each placed draw's indices
+cover (dev builds: `D8TL range=` and `sparse=`) gave, for each vertex gathered, 1.10 vertices
+in the span in CPU test 1 (8% of its draws wider) and 6.6 in CPU test 2 (81% wider).
+
+So a placed draw whose indices span at most half as many vertices as it has indices goes as
+that span in one copy, its indices as they are, with the span's first vertex as the draw's
+bias (`minIndex` and `maxIndex` the span). The span is found by a scan of the indices, which
+is only made when the last placed draw was compact (the table records the lowest and
+highest index it places, so it can tell); a draw whose scan finds a wide span goes through
+the table, and so does one with a bad position anywhere in the span, used or not. Dev builds
+count these draws (`D8TLGPU blocks=`).
+
+Timed on the rig (alone, `ioeventfd=on`, display `dbus`, skips 0, guest clock true), two runs
+against three of the driver before it: CPU test 1 331.8 and 333.6 frames a second against
+306.9 to 308.1 (+8%), CPU test 2 51.8 and 51.9 against 49.1 to 49.3 (+5%); the game tests
+and the total do not move (35,295 and 35,356 against 35,253 to 35,396). With `egl-headless`
+one run: CPU test 1 328.6 against 302.3, CPU test 2 51.5 against 48.8, pictures of both
+tests drawn right. The pixel tests give the same lines as before.
+
 Baseline, a 7.7-minute benchmark run: the caches never replaced an entry
 (268 fragment shaders made in all), so host shaders were not remade per
 draw. The guest spent 295 s in DrawPrimitives2, 238 s of it in draw requests

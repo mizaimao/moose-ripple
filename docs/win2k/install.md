@@ -116,6 +116,15 @@ off; there the line `args: -global virtio-vga-gl.ioeventfd=on` in the VM's confi
 NVIDIA desktop where `sdl,gl=on` worked); `egl-headless` with a VNC display
 runs without a window.
 
+A display with a window (`sdl,gl=on` or `gtk,gl=on`) is faster than `egl-headless`. For
+`egl-headless` QEMU copies every frame the guest shows back from the graphics card, and the
+guest waits meanwhile. With 3DMark03 under XP on our test rig (driver of 4 December 2026,
+`ioeventfd=on`) a display that copies nothing back (`dbus,p2p=yes,gl=on`, which shows no
+picture while no viewer is connected) gave 35,253 to 35,396 3DMarks in three runs against
+32,195, each game test 8 to 11 percent faster (Wings of Fury 710 to 723 fps against 664, Mother
+Nature 243 to 244 against 223) and the CPU tests 1 to 2 percent; XP's clock kept time with
+both. A window display was not measured with this driver. Proxmox VE's `virtio-gl` display is `egl-headless`.
+
 Keep `driftfix=slew` in the clock option. While the host draws a heavy scene
 a Windows guest misses timer interrupts, and without it the lost time is never
 made up: the guest's clock ran at 66 to 77 percent of real time through
