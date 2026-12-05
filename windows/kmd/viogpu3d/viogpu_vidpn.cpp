@@ -508,7 +508,8 @@ NTSTATUS VioGpuVidPN::IsVidPnSourceModeFieldsValid(CONST D3DKMDT_VIDPN_SOURCE_MO
     }
     else
     {
-        if (pSourceMode->Format.Graphics.PixelFormat == D3DDDIFMT_A8R8G8B8)
+        if (pSourceMode->Format.Graphics.PixelFormat == D3DDDIFMT_A8R8G8B8 ||
+            pSourceMode->Format.Graphics.PixelFormat == D3DDDIFMT_A8B8G8R8)
         {
             return STATUS_SUCCESS;
         }
@@ -907,8 +908,16 @@ NTSTATUS VioGpuVidPN::AddSingleSourceMode(_In_ CONST DXGK_VIDPNSOURCEMODESET_INT
     DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
     UNREFERENCED_PARAMETER(SourceId);
 
-    for (ULONG idx = 0; idx < GetModeCount(); ++idx)
+    // Every mode in two pixel orders: A8R8G8B8, which the desktop uses, then A8B8G8R8, which
+    // DXGI offers to full-screen programs as R8G8B8A8_UNORM, the format Direct3D 10.0 programs
+    // ask for (3DMark Vantage finds no display mode without it, on Vista and Windows 7 alike).
+    // On screen the host shows the program's primary surface in its own format, so nothing is
+    // converted.
+    static const D3DDDIFORMAT sourceFormats[] = {D3DDDIFMT_A8R8G8B8, D3DDDIFMT_A8B8G8R8};
+    const ULONG modeCount = GetModeCount();
+    for (ULONG n = 0; n < modeCount * ARRAYSIZE(sourceFormats); ++n)
     {
+        const ULONG idx = n % modeCount;
         D3DKMDT_VIDPN_SOURCE_MODE *pVidPnSourceModeInfo = NULL;
         PVIDEO_MODE_INFORMATION pModeInfo = &m_ModeInfo[idx];
         NTSTATUS Status = pVidPnSourceModeSetInterface->pfnCreateNewModeInfo(hVidPnSourceModeSet,
@@ -927,7 +936,7 @@ NTSTATUS VioGpuVidPN::AddSingleSourceMode(_In_ CONST DXGK_VIDPNSOURCEMODESET_INT
         pVidPnSourceModeInfo->Format.Graphics.PrimSurfSize.cy = pModeInfo->VisScreenHeight;
         pVidPnSourceModeInfo->Format.Graphics.VisibleRegionSize = pVidPnSourceModeInfo->Format.Graphics.PrimSurfSize;
         pVidPnSourceModeInfo->Format.Graphics.Stride = pModeInfo->ScreenStride;
-        pVidPnSourceModeInfo->Format.Graphics.PixelFormat = D3DDDIFMT_A8R8G8B8;
+        pVidPnSourceModeInfo->Format.Graphics.PixelFormat = sourceFormats[n / modeCount];
         pVidPnSourceModeInfo->Format.Graphics.ColorBasis = D3DKMDT_CB_SCRGB;
         pVidPnSourceModeInfo->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
 
@@ -1753,10 +1762,15 @@ PBYTE VioGpuVidPN::GetCTA861Data(void)
     PAGED_CODE();
     if (m_bEDID)
     {
-        PEDID_DATA_V1 edid_data = (PEDID_DATA_V1)m_EDIDs;
-        if (edid_data->ExtensionFlag)
+        // The first display's description: its base block, then its first extension block.
+        // (m_EDIDs + EDID_V1_BLOCK_SIZE stepped 128 whole descriptions, 32 KiB past this object,
+        // and ExtensionFlag, an array, was always true: a stop 0x50 at boot when that page was
+        // not mapped.)
+        PUCHAR edid = m_EDIDs[0];
+        PEDID_DATA_V1 edid_data = (PEDID_DATA_V1)edid;
+        if (edid_data->ExtensionFlag[0])
         {
-            PEDID_CTA_861 cta_data = (PEDID_CTA_861)(m_EDIDs + EDID_V1_BLOCK_SIZE);
+            PEDID_CTA_861 cta_data = (PEDID_CTA_861)(edid + EDID_V1_BLOCK_SIZE);
             if (cta_data->ExtentionTag[0] >= 2 && cta_data->Revision[0] >= 3)
             {
                 return (PBYTE)cta_data;

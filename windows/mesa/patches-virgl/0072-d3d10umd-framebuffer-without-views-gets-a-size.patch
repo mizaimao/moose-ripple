@@ -1,0 +1,32 @@
+d3d10umd: a framebuffer without views gets a size
+
+With no render target view and no depth-stencil view bound (a stream-output pass, or a draw
+an occlusion query counts), util_framebuffer_min_size gives 0x0. virgl sends that size to the
+host as the framebuffer's default size, and a GL framebuffer with no attachment and a 0x0
+default size is incomplete: the host's draw fails with GL_INVALID_FRAMEBUFFER_OPERATION, and a
+host that checks GL errors drops the whole context (3DMark Vantage, loading graphics test 1:
+"context error reported ... Unknown 1286", then "failed to dispatch DRAW_VBO", and the program
+waits for ever). D3D10 draws such a pass within the viewport, so the framebuffer now gets the
+largest size a D3D10 viewport covers, 8192x8192.
+
+---
+--- a/src/gallium/frontends/d3d10umd/OutputMerger.cpp
++++ b/src/gallium/frontends/d3d10umd/OutputMerger.cpp
+@@ -793,7 +793,16 @@
+     * actually specifies that they be identical for all bound views.
+     */
+    unsigned width, height;
+-   util_framebuffer_min_size(&pDevice->fb, &width, &height);
++   if (!util_framebuffer_min_size(&pDevice->fb, &width, &height)) {
++      /*
++       * No view bound: a stream-output pass, or one counted by an occlusion
++       * query. D3D10 draws it all the same, within the viewport. A 0x0
++       * framebuffer would reach the host as an incomplete one, whose draws GL
++       * refuses (GL_INVALID_FRAMEBUFFER_OPERATION), so it gets the largest
++       * size a D3D10 viewport can cover.
++       */
++      width = height = 8192;
++   }
+    pDevice->fb.width = width;
+    pDevice->fb.height = height;
+ 
