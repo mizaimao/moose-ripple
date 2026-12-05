@@ -1785,6 +1785,24 @@ limit off. A kext without the FENCE call switches it off too (one line in the de
 - OpenArena 335.6 frames/s: 11 captures a second apart, all different; 2,800 presents counted
   in 10 s; driver skips 0, kext errors 0, host renderer errors 0.
 
+#### The frame limit on nano and in UTM (2026-12-05)
+
+The limit was measured only on the rig at first. Same check on the two other hosts that run SL
+guests: OpenArena's timedemo (demo088-test1, 1024x768 window), `RIPPLE_GL_FRAME_LATENCY=0`
+against the default (2), in the order 0 2 2 0, kext 87063bb3 / bundle 7e626eaa (main 202031c)
+on nano and the same bundle with kext b2a84e4b in UTM.
+
+| Host | limit 0 (fps) | default 2 (fps) | frame times, median / p99 (ms) |
+|---|---|---|---|
+| nano (Iris Xe, SDL window) | 233.9, 178.8 | 236.4, 250.0 | 3.3-5.2 / 10.3-12.5, same in both |
+| UTM on macserver (ANGLE on Metal) | 23.3, 23.4 | 23.6, 23.4 | 36.7-37.7 / 66.3-66.8, same in both |
+
+The default costs neither host anything. nano's last leg (178.8, limit 0) ran slower as a whole;
+the host drifted, and the leg is a limit-0 leg anyway. Every run counted 3398 frames. In UTM the
+guest's speed level read 19.6 s on the perl loop before and after (the slow level).
+Cinebench couldn't be measured on either: it hangs the nano guest (known), and in UTM its
+licence dialog had never been accepted in that guest, so the test never started.
+
 ### Waiting for ring room: notifying QEMU while waiting gains nothing on SL (2026-12-05)
 
 ripple-w7 found that QEMU gives a fenced command's buffers back only when it looks at its

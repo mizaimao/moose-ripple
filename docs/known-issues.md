@@ -448,7 +448,7 @@ them. `gl-feature-check msaa` and `gl-feature-check auxdepth` check both.
 **Left.** `glReadPixels` of depth or stencil values while the read buffer is an auxiliary
 buffer with its own returns the drawable's values (counted as a skip; no program known).
 
-## KI-21: In UTM, Real Racing 2 shows a black screen for many minutes at start
+## KI-21: In UTM, Real Racing 2 can stay on a black screen at start (mostly fixed after 0.6.2)
 
 GitHub issue: [#342](https://github.com/mizaimao/moose-ripple/issues/342). Found on 2026-12-05.
 
@@ -458,14 +458,26 @@ takes a very long time to reach its menu; in our test it hadn't after 15 minutes
 **Cause: the intro movie.** The game plays `Contents/Resources/intro.mp4` (46 s, 1280x720
 H.264 at 17 Mbit/s) through QuickTime and draws nothing until QuickTime reports that the movie
 has ended (a sample of the game shows its draw routine checking `fmMovieViewController
-isPlaying`). The game is 64-bit, so QuickTime plays the movie in its helper `QTKitServer`; under
-emulation that helper used about a third of one CPU and didn't finish. Not our drivers' loading:
-- With the intro replaced by a 1-second clip of it, the game reached its menu in about 120 s
-  (about 90 s of it loading at full CPU) and drew it at 60 frames/s.
-- QuickTime Player alone plays the same file in real time in the same guest.
-- Why the movie stalls in `QTKitServer` is not known yet.
+isPlaying`). The game is 64-bit, so QuickTime plays the movie in its 32-bit helper
+`QTKitServer`. The GL bundle refused every pbuffer of that helper: a 32-bit program's
+pbuffer data has its size one word earlier than a 64-bit one's, and the bundle read width 0.
+So the movie was never drawn and never ended.
 
-**Workaround.** Keep the original and put a 1-second clip of it in its place, made on the Mac
+**Now (fixed after 0.6.2, PR #423).** The bundle reads 32-bit pbuffers right. The movie plays
+in real time: the helper decodes slower than that under emulation and drops frames, and the
+game reaches its menu about 2.5 minutes after start.
+
+**Still seen now and then: a QuickTime timing race.** Some starts still stop a few seconds into
+the movie. QuickTime 7 in `QTKitServer` stops its media pipeline: no video decoding, the
+sound chain running on silence. The game keeps waiting for the movie to end.
+- How often varies: 8 of 14 starts early in one boot, none of 23 later in the same boot.
+- Anything that changes timing changes it: the second GL thread on or off, tracing.
+- With our GL driver out of the game (Apple's software renderer), 3 of 3 starts reached the
+  menu.
+- No fault in our drivers was found; where QuickTime decides to stop is not known.
+- Quitting the game and starting it again gets past it.
+
+**Workaround** (for the race, or to skip the intro). Keep the original and put a 1-second clip of it in its place, made on the Mac
 with ffmpeg (Homebrew):
 
 ```
@@ -477,7 +489,10 @@ ffmpeg -i intro-original.mp4 -t 1 -c:v libx264 -profile:v main -pix_fmt yuv420p 
 Without any `intro.mp4` the game crashes at start. Escape or a click doesn't skip the movie.
 
 **Sound.** Recorded with QEMU's `wav` audio backend and our virtio-sound driver (Sound in
-[install.md](install.md)): 60 s of menu music had no gaps. While the game loaded at full CPU,
-the recording had 8 short silent holes (17 to 350 ms), so loading may still break the sound.
+[install.md](install.md)): 166 s of menu music had no gaps. The intro's sound comes in bursts
+with seconds of silence between them while QuickTime waits for the decoder. The same happens
+with Apple's software renderer. When the menu music starts while the game is still loading,
+there are short silent holes: 6 holes of 66 to 469 ms in 2.5 s (another run: 8 of 17 to
+350 ms).
 The stutter reported in #342 was with UTM's USB audio device and Core Audio, which this check doesn't
 cover.
