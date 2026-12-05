@@ -37,6 +37,8 @@ struct ripple_cgl_context {
    struct st_visual visual;      /* what its drawables are made of */
    struct ripple_cgl_drawable *draw;   /* window drawable, or NULL (FBOs only) */
    unsigned direct;              /* depth of RIPPLE_CGL_DIRECT_BEGIN (cgl_dispatch.h) */
+   unsigned syncs_at_swap;       /* Mesa's count of waits for the second GL thread, last swap */
+   unsigned sync_heavy_frames;   /* frames in a row that waited more than the limit */
    unsigned next_fence;          /* GL_APPLE_fence names (cgl_apple.c) */
    /* The program's own glFlush, glFinish or swap is running: the only moments a single-buffered
     * drawable is shown (cgl_drawable.c, drawable_flush_front). `presented` is set when that

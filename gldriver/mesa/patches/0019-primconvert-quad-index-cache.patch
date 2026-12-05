@@ -1,0 +1,128 @@
+--- a/src/gallium/auxiliary/indices/u_primconvert.c
++++ b/src/gallium/auxiliary/indices/u_primconvert.c
+@@ -50,15 +50,87 @@
+ 
+ #include "indices/u_indices.h"
+ #include "indices/u_primconvert.h"
++#include "util/u_debug.h"
+ 
++/* moose-ripple: a program that draws GL_QUADS from arrays (Cinebench R11.5 draws its whole
++ * scene that way) had a fresh triangle index list generated on the CPU and uploaded for every
++ * draw: 2.8% of its time. The list depends only on the first vertex, the count and the
++ * provoking vertex, and a list for more quads begins with the list for fewer, so one index
++ * buffer per (first vertex, provoking vertex), grown as needed, serves every such draw. No
++ * vertex offset is needed, so it works on hosts without base-vertex draws.
++ * RIPPLE_GL_QUAD_CACHE=0 in the environment turns it off. */
++#define QUAD_CACHE_SLOTS 256
++
++struct quad_cache_entry {
++   struct pipe_resource *buf;   /* NULL: free */
++   unsigned start;              /* first vertex */
++   unsigned pv;
++   unsigned quads;              /* quads the buffer holds */
++   unsigned index_size;
++};
++
+ struct primconvert_context
+ {
+    struct pipe_context *pipe;
+    struct primconvert_config cfg;
+    unsigned api_pv;
++   int quad_cache_on;           /* -1: not read yet */
++   struct quad_cache_entry quad_cache[QUAD_CACHE_SLOTS];
+ };
+ 
++/* An index buffer for `count` vertices of GL_QUADS from `start` (count a multiple of four),
++ * with a reference for the caller, or NULL (then the caller generates as before). */
++static struct pipe_resource *
++quad_cache_get(struct primconvert_context *pc, unsigned start, unsigned count,
++               unsigned *index_size, unsigned *new_count)
++{
++   if (pc->quad_cache_on < 0)
++      pc->quad_cache_on = debug_get_bool_option("RIPPLE_GL_QUAD_CACHE", true);
++   if (!pc->quad_cache_on || count < 4)
++      return NULL;
++   unsigned quads = count / 4;
++   unsigned slot = ((start * 2654435761u) >> 24) ^ pc->api_pv;
++   struct quad_cache_entry *e = &pc->quad_cache[slot % QUAD_CACHE_SLOTS];
++   if (!e->buf || e->start != start || e->pv != pc->api_pv || e->quads < quads) {
++      /* Room for twice as many quads as asked (a scene draws the same ranges again), but
++       * a 16-bit list stays 16-bit when the asked count fits in it. */
++      unsigned want = quads * 2;
++      if (start + quads * 4 <= 0xffff && start + want * 4 > 0xffff)
++         want = (0xffff - start) / 4;
++      if (e->buf && e->start == start && e->pv == pc->api_pv && e->quads > want)
++         want = e->quads;
++      enum mesa_prim mode;
++      unsigned isize, n;
++      u_generate_func gen;
++      if (u_index_generator(pc->cfg.primtypes_mask, MESA_PRIM_QUADS, start, want * 4,
++                            pc->api_pv, pc->api_pv, &mode, &isize, &n, &gen) != U_GENERATE_REUSABLE ||
++          mode != MESA_PRIM_TRIANGLES)
++         return NULL;
++      void *data = malloc((size_t)isize * n);
++      if (!data)
++         return NULL;
++      gen(start, n, data);
++      struct pipe_resource *buf =
++         pipe_buffer_create_with_data(pc->pipe, PIPE_BIND_INDEX_BUFFER, PIPE_USAGE_IMMUTABLE,
++                                      isize * n, data);
++      free(data);
++      if (!buf)
++         return NULL;
++      pipe_resource_reference(&e->buf, NULL);
++      e->buf = buf;
++      e->start = start;
++      e->pv = pc->api_pv;
++      e->quads = want;
++      e->index_size = isize;
++   }
++   struct pipe_resource *ref = NULL;
++   pipe_resource_reference(&ref, e->buf);
++   *index_size = e->index_size;
++   *new_count = quads * 6;
++   return ref;
++}
+ 
++
+ struct primconvert_context *
+ util_primconvert_create_config(struct pipe_context *pipe,
+                                struct primconvert_config *cfg)
+@@ -68,6 +140,7 @@
+       return NULL;
+    pc->pipe = pipe;
+    pc->cfg = *cfg;
++   pc->quad_cache_on = -1;
+    return pc;
+ }
+ 
+@@ -81,6 +154,8 @@
+ void
+ util_primconvert_destroy(struct primconvert_context *pc)
+ {
++   for (unsigned i = 0; i < QUAD_CACHE_SLOTS; i++)
++      pipe_resource_reference(&pc->quad_cache[i].buf, NULL);
+    FREE(pc);
+ }
+ 
+@@ -211,6 +286,20 @@
+       enum mesa_prim mode = 0;
+       unsigned index_size;
+ 
++      if (info->mode == MESA_PRIM_QUADS &&
++          (pc->cfg.primtypes_mask & BITFIELD_BIT(MESA_PRIM_TRIANGLES))) {
++         struct pipe_resource *cached =
++            quad_cache_get(pc, draw.start, draw.count, &index_size, &new_draw->count);
++         if (cached) {
++            new_info->mode = MESA_PRIM_TRIANGLES;
++            new_info->index_size = index_size;
++            new_info->index.resource = cached;
++            new_info->was_line_loop = false;
++            new_draw->start = 0;
++            new_draw->index_bias = 0;
++            return true;
++         }
++      }
+       u_index_generator(pc->cfg.primtypes_mask,
+                         info->mode, draw.start, draw.count,
+                         pc->api_pv, pc->api_pv,

@@ -11,6 +11,8 @@
 #include "state_tracker/st_context.h"
 #include "util/simple_mtx.h"
 #include "util/u_debug.h"
+#include "main/glthread.h"
+#include "util/u_atomic.h"
 
 #include "cgl_context.h"
 #include "cgl_device.h"
@@ -140,6 +142,44 @@ ripple_cgl_finish_object(void *rend, GLenum object, GLuint name)
    flush_render(true);
 }
 
+/* The second GL thread only pays when the program's thread can run ahead. Every call that
+ * returns something (glGetError, glGetUniformLocation, glIsShader, a glGet the thread does not
+ * track) makes the program's thread wait until the worker has run everything queued. Cinebench
+ * R11.5 waits about 4,700 times a frame: the worker sits idle, the waits are pure cost, while
+ * OpenArena (about 4 waits a frame) runs 19% faster with the thread. A context that gives the
+ * thread up this way made Cinebench's OpenGL test 2.7% faster (rig VM 210, 4 Dec), OpenArena
+ * unchanged. So a context that waits more than SYNCS_PER_FRAME times in each of
+ * SYNC_HEAVY_FRAMES frames in a row gives its second thread up for good.
+ * RIPPLE_GL_THREAD_DROP=0 in the environment keeps the thread regardless. */
+#define SYNCS_PER_FRAME 200
+#define SYNC_HEAVY_FRAMES 3
+
+static void
+drop_thread_if_waiting(struct ripple_cgl_context *ctx)
+{
+   static int on = -1;
+   struct gl_context *gl = ctx->glctx;
+
+   if (!gl->GLThread.enabled || ctx->direct)
+      return;
+   if (on < 0)
+      on = debug_get_bool_option("RIPPLE_GL_THREAD_DROP", true);
+   unsigned syncs = p_atomic_read(&gl->GLThread.stats.num_syncs);
+   unsigned waits = syncs - ctx->syncs_at_swap;
+   ctx->syncs_at_swap = syncs;
+   if (waits <= SYNCS_PER_FRAME) {
+      ctx->sync_heavy_frames = 0;
+      return;
+   }
+   if (!on || ++ctx->sync_heavy_frames < SYNC_HEAVY_FRAMES)
+      return;
+   _mesa_glthread_disable(gl);
+   extern FILE *ripple_gld_dbg_file(void);
+   FILE *f = ripple_gld_dbg_file();
+   if (f)
+      fprintf(f, "second GL thread given up: %u waits for it in the last frame\n", waits);
+}
+
 void GLAPIENTRY
 ripple_cgl_swap(void *rend)
 {
@@ -147,6 +187,8 @@ ripple_cgl_swap(void *rend)
    struct ripple_cgl_context *ctx = ripple_cgl_context_for(rend);
 
    RIPPLE_CGL_ENTER(rend);
+   if (ctx)
+      drop_thread_if_waiting(ctx);
    ripple_cgl_client_storage_frame();
    if (ctx)
       ripple_cgl_context_swap(ctx);
