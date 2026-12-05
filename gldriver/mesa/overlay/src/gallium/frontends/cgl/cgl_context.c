@@ -12,6 +12,7 @@
 #include <stdio.h>
 
 #include "frontend/api.h"
+#include "cgl_frametimes.h"
 #include "main/framebuffer.h"
 #include "main/glthread.h"
 #include "main/fbobject.h"
@@ -241,6 +242,7 @@ ripple_cgl_context_create(const struct ripple_cgl_pixel_format *pf,
    }
    ctx->st->frontend_context = ctx;
    ctx->glctx = ctx->st->ctx;
+   ripple_frametimes_watch(ctx, ctx->st->pipe);
    /* At most 16 texture image units per stage (32 combined), as Apple's drivers of the time
     * report (an NVIDIA GeForce 9600M GT: 16 fragment, 16 vertex, 32 combined). Mesa offers 32
     * per stage here, and programs size their own tables by Mac GPUs: BioShock set up units up to
@@ -278,6 +280,7 @@ ripple_cgl_context_destroy(struct ripple_cgl_context *ctx)
    ripple_cgl_forget(ctx);
    ripple_cgl_client_storage_context_gone(ctx->glctx);
    st_destroy_context(ctx->st);
+   ripple_frametimes_free(ctx);
    ctx->magic = 0;
    FREE(ctx);
 }

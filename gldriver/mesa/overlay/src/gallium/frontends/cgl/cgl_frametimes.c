@@ -1,0 +1,330 @@
+/*
+ * Frame-time report of the GL bundle (moose-ripple). Debug log only: on when
+ * /Library/Logs/RippleGL exists (the process's log is open) and RIPPLE_GL_FRAMETIMES isn't 0.
+ *
+ * Every 256 swaps of a context it writes to the process's log:
+ *   - the spread of frame times (swap to swap): shortest, tenth, median, ninetieth and 99th
+ *     percentile, longest, and how many frames took over twice the median;
+ *   - the spread of the time inside the swap (the wait for the second GL thread, the flush to
+ *     the host and the present);
+ *   - what the slow frames (over twice the median) did, against the other frames: uploads
+ *     (texture and buffer data handed over, with their bytes), maps for writing (Mesa's upload
+ *     buffers and the like: counted and timed, not sized, since a map covers more than is
+ *     written), shader creations, new resources, maps for reading (they wait for the host),
+ *     waits for the GPU to finish, and waits for the second GL thread; then the same for the
+ *     longest frame alone.
+ * The same figures as the Vista/7 driver's Direct3D 9 timing report, so the lines compare.
+ *
+ * The counts come from wrappers around the Gallium calls of the context and the screen. They
+ * run on whichever thread calls them (mostly the second GL thread), so the counters are atomic
+ * and process-wide: with two contexts drawing at once, each frame sees both contexts' work.
+ * A frame's counts are taken at the end of its swap, after the second GL thread has run all
+ * the frame's calls. Shader compiles inside Mesa itself (glLinkProgram) are not counted, only
+ * the creation of the driver's shader objects, which happens at the first draw with them.
+ */
+#include "cgl_frametimes.h"
+#include "cgl_context.h"
+
+#include "main/glthread.h"
+#include "main/mtypes.h"
+#include "pipe/p_context.h"
+#include "pipe/p_screen.h"
+#include "pipe/p_state.h"
+#include "util/format/u_format.h"
+#include "util/os_time.h"
+#include "util/u_atomic.h"
+#include "util/u_debug.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+extern FILE *ripple_gld_dbg_file(void);
+
+enum {
+   C_UPLOADS, C_UPLOAD_BYTES, C_UPLOAD_NS,
+   C_WRITE_MAPS, C_WRITE_MAP_NS,
+   C_SHADERS, C_SHADER_NS,
+   C_RESOURCES, C_RESOURCE_NS,
+   C_READS, C_READ_NS,
+   C_GPU_WAITS, C_GPU_WAIT_NS,
+   C_THREAD_WAITS,
+   C_COUNT
+};
+
+static uint64_t totals[C_COUNT];
+
+#define WINDOW 256
+
+struct ripple_frametimes {
+   int64_t last_enter;          /* the previous swap's start, 0 before the first */
+   int64_t window_start;
+   uint64_t at_last[C_COUNT];   /* the totals at the end of the previous swap */
+   unsigned thread_syncs;       /* Mesa's count of waits for the second GL thread, then */
+   unsigned n;
+   int64_t frame_ns[WINDOW], swap_ns[WINDOW];
+   uint64_t counts[WINDOW][C_COUNT];
+};
+
+static inline void
+add(unsigned which, uint64_t value)
+{
+   p_atomic_add(&totals[which], value);
+}
+
+/* ---- Wrappers: the driver's own functions, saved from the first context watched ---------- */
+
+static void (*real_buffer_subdata)(struct pipe_context *, struct pipe_resource *, unsigned,
+                                   unsigned, unsigned, const void *);
+static void (*real_texture_subdata)(struct pipe_context *, struct pipe_resource *, unsigned,
+                                    unsigned, const struct pipe_box *, const void *, unsigned,
+                                    uintptr_t);
+static void *(*real_buffer_map)(struct pipe_context *, struct pipe_resource *, unsigned,
+                                unsigned, const struct pipe_box *, struct pipe_transfer **);
+static void *(*real_texture_map)(struct pipe_context *, struct pipe_resource *, unsigned,
+                                 unsigned, const struct pipe_box *, struct pipe_transfer **);
+static void *(*real_create_fs)(struct pipe_context *, const struct pipe_shader_state *);
+static void *(*real_create_vs)(struct pipe_context *, const struct pipe_shader_state *);
+static void *(*real_create_gs)(struct pipe_context *, const struct pipe_shader_state *);
+static struct pipe_resource *(*real_resource_create)(struct pipe_screen *,
+                                                     const struct pipe_resource *);
+
+static uint64_t
+box_bytes(enum pipe_format format, const struct pipe_box *box)
+{
+   if (!box)
+      return 0;
+   return (uint64_t)util_format_get_blocksize(format) *
+          util_format_get_nblocksx(format, box->width) *
+          util_format_get_nblocksy(format, box->height) * MAX2(box->depth, 1);
+}
+
+static void
+w_buffer_subdata(struct pipe_context *pipe, struct pipe_resource *res, unsigned usage,
+                 unsigned offset, unsigned size, const void *data)
+{
+   int64_t t = os_time_get_nano();
+   real_buffer_subdata(pipe, res, usage, offset, size, data);
+   add(C_UPLOADS, 1);
+   add(C_UPLOAD_BYTES, size);
+   add(C_UPLOAD_NS, os_time_get_nano() - t);
+}
+
+static void
+w_texture_subdata(struct pipe_context *pipe, struct pipe_resource *res, unsigned level,
+                  unsigned usage, const struct pipe_box *box, const void *data, unsigned stride,
+                  uintptr_t layer_stride)
+{
+   int64_t t = os_time_get_nano();
+   real_texture_subdata(pipe, res, level, usage, box, data, stride, layer_stride);
+   add(C_UPLOADS, 1);
+   add(C_UPLOAD_BYTES, box_bytes(res->format, box));
+   add(C_UPLOAD_NS, os_time_get_nano() - t);
+}
+
+/* A map for reading waits until the host has the data. */
+static void
+count_map(unsigned usage, int64_t t)
+{
+   int64_t ns = os_time_get_nano() - t;
+   if (usage & PIPE_MAP_READ) {
+      add(C_READS, 1);
+      add(C_READ_NS, ns);
+   } else {
+      add(C_WRITE_MAPS, 1);
+      add(C_WRITE_MAP_NS, ns);
+   }
+}
+
+static void *
+w_buffer_map(struct pipe_context *pipe, struct pipe_resource *res, unsigned level,
+             unsigned usage, const struct pipe_box *box, struct pipe_transfer **transfer)
+{
+   int64_t t = os_time_get_nano();
+   void *p = real_buffer_map(pipe, res, level, usage, box, transfer);
+   count_map(usage, t);
+   return p;
+}
+
+static void *
+w_texture_map(struct pipe_context *pipe, struct pipe_resource *res, unsigned level,
+              unsigned usage, const struct pipe_box *box, struct pipe_transfer **transfer)
+{
+   int64_t t = os_time_get_nano();
+   void *p = real_texture_map(pipe, res, level, usage, box, transfer);
+   count_map(usage, t);
+   return p;
+}
+
+#define SHADER_WRAPPER(name, real)                                                        \
+   static void *name(struct pipe_context *pipe, const struct pipe_shader_state *state)     \
+   {                                                                                       \
+      int64_t t = os_time_get_nano();                                                      \
+      void *s = real(pipe, state);                                                         \
+      add(C_SHADERS, 1);                                                                   \
+      add(C_SHADER_NS, os_time_get_nano() - t);                                            \
+      return s;                                                                            \
+   }
+SHADER_WRAPPER(w_create_fs, real_create_fs)
+SHADER_WRAPPER(w_create_vs, real_create_vs)
+SHADER_WRAPPER(w_create_gs, real_create_gs)
+
+static struct pipe_resource *
+w_resource_create(struct pipe_screen *screen, const struct pipe_resource *templat)
+{
+   int64_t t = os_time_get_nano();
+   struct pipe_resource *r = real_resource_create(screen, templat);
+   add(C_RESOURCES, 1);
+   add(C_RESOURCE_NS, os_time_get_nano() - t);
+   return r;
+}
+
+/* Put `wrapper` in `slot`, keeping the driver's function in `real`. Every context comes from
+ * the same driver, so `real` is the same for all; a slot that already holds the wrapper (a
+ * screen shared by contexts) is left alone. */
+#define WRAP(slot, real, wrapper)                                                          \
+   do {                                                                                    \
+      if ((slot) && (slot) != (wrapper)) {                                                 \
+         if (!(real))                                                                      \
+            (real) = (slot);                                                               \
+         if ((slot) == (real))                                                             \
+            (slot) = (wrapper);                                                            \
+      }                                                                                    \
+   } while (0)
+
+void
+ripple_frametimes_watch(struct ripple_cgl_context *ctx, struct pipe_context *pipe)
+{
+   static int on = -1;
+   if (on < 0)
+      on = ripple_gld_dbg_file() && debug_get_bool_option("RIPPLE_GL_FRAMETIMES", true);
+   if (!on || !pipe || ctx->frametimes)
+      return;
+   ctx->frametimes = calloc(1, sizeof(*ctx->frametimes));
+   if (!ctx->frametimes)
+      return;
+   WRAP(pipe->buffer_subdata, real_buffer_subdata, w_buffer_subdata);
+   WRAP(pipe->texture_subdata, real_texture_subdata, w_texture_subdata);
+   WRAP(pipe->buffer_map, real_buffer_map, w_buffer_map);
+   WRAP(pipe->texture_map, real_texture_map, w_texture_map);
+   WRAP(pipe->create_fs_state, real_create_fs, w_create_fs);
+   WRAP(pipe->create_vs_state, real_create_vs, w_create_vs);
+   WRAP(pipe->create_gs_state, real_create_gs, w_create_gs);
+   WRAP(pipe->screen->resource_create, real_resource_create, w_resource_create);
+}
+
+void
+ripple_frametimes_gpu_wait(int64_t ns)
+{
+   add(C_GPU_WAITS, 1);
+   add(C_GPU_WAIT_NS, ns);
+}
+
+void
+ripple_frametimes_free(struct ripple_cgl_context *ctx)
+{
+   free(ctx->frametimes);
+   ctx->frametimes = NULL;
+}
+
+/* ---- The report ------------------------------------------------------------------------- */
+
+static int
+compare_ns(const void *a, const void *b)
+{
+   int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+   return x < y ? -1 : x > y;
+}
+
+/* One line of what `n` frames did, each on average (n = 1: that frame). */
+static void
+print_counts(FILE *f, const char *label, unsigned n, const uint64_t *sum, double swap_ms)
+{
+   if (!n)
+      return;
+   fprintf(f, "  %s: %.2f ms inside the swap; uploads %.1f (%.0f KB, %.2f ms); "
+           "maps for writing %.1f (%.2f ms); shaders created %.1f (%.2f ms); new resources %.1f (%.2f ms); reads %.1f (%.2f ms); "
+           "waits for the GPU %.1f (%.2f ms); waits for the second GL thread %.1f\n", label,
+           swap_ms / n, (double)sum[C_UPLOADS] / n, sum[C_UPLOAD_BYTES] / 1024.0 / n,
+           sum[C_UPLOAD_NS] / 1e6 / n, (double)sum[C_WRITE_MAPS] / n,
+           sum[C_WRITE_MAP_NS] / 1e6 / n, (double)sum[C_SHADERS] / n, sum[C_SHADER_NS] / 1e6 / n,
+           (double)sum[C_RESOURCES] / n, sum[C_RESOURCE_NS] / 1e6 / n, (double)sum[C_READS] / n,
+           sum[C_READ_NS] / 1e6 / n, (double)sum[C_GPU_WAITS] / n, sum[C_GPU_WAIT_NS] / 1e6 / n,
+           (double)sum[C_THREAD_WAITS] / n);
+}
+
+static void
+report(struct ripple_frametimes *ft, int64_t now)
+{
+   FILE *f = ripple_gld_dbg_file();
+   if (!f)
+      return;
+   int64_t t[WINDOW], s[WINDOW];
+   memcpy(t, ft->frame_ns, sizeof(t));
+   memcpy(s, ft->swap_ns, sizeof(s));
+   qsort(t, WINDOW, sizeof(t[0]), compare_ns);
+   qsort(s, WINDOW, sizeof(s[0]), compare_ns);
+   const int64_t median = t[WINDOW / 2];
+   uint64_t slow_sum[C_COUNT] = {0}, other_sum[C_COUNT] = {0};
+   double slow_swap = 0, other_swap = 0;
+   unsigned slow = 0, longest = 0;
+   for (unsigned i = 0; i < WINDOW; i++) {
+      bool is_slow = ft->frame_ns[i] > 2 * median;
+      uint64_t *sum = is_slow ? slow_sum : other_sum;
+      for (unsigned c = 0; c < C_COUNT; c++)
+         sum[c] += ft->counts[i][c];
+      if (is_slow) {
+         slow++;
+         slow_swap += ft->swap_ns[i] / 1e6;
+      } else {
+         other_swap += ft->swap_ns[i] / 1e6;
+      }
+      if (ft->frame_ns[i] > ft->frame_ns[longest])
+         longest = i;
+   }
+   /* Percentiles as the Vista/7 report takes them from 256 frames. */
+   fprintf(f, "frame times over %u frames (%.1f s): shortest %.2f, tenth %.2f, median %.2f, "
+           "ninetieth %.2f, 99th %.2f, longest %.2f ms; %u frames over twice the median; "
+           "inside the swap: median %.2f, ninetieth %.2f, 99th %.2f, longest %.2f ms\n",
+           WINDOW, (now - ft->window_start) / 1e9, t[0] / 1e6, t[25] / 1e6, median / 1e6,
+           t[230] / 1e6, t[253] / 1e6, t[255] / 1e6, slow, s[128] / 1e6, s[230] / 1e6,
+           s[253] / 1e6, s[255] / 1e6);
+   char label[64];
+   snprintf(label, sizeof(label), "slow frames (%u), each", slow);
+   print_counts(f, label, slow, slow_sum, slow_swap);
+   snprintf(label, sizeof(label), "other frames (%u), each", WINDOW - slow);
+   print_counts(f, label, WINDOW - slow, other_sum, other_swap);
+   snprintf(label, sizeof(label), "longest frame (%.2f ms, frame %u of the %u)",
+            ft->frame_ns[longest] / 1e6, longest + 1, WINDOW);
+   print_counts(f, label, 1, ft->counts[longest], ft->swap_ns[longest] / 1e6);
+}
+
+void
+ripple_frametimes_swap(struct ripple_cgl_context *ctx, int64_t enter, int64_t leave)
+{
+   struct ripple_frametimes *ft = ctx->frametimes;
+   if (!ft)
+      return;
+   uint64_t now_totals[C_COUNT];
+   for (unsigned c = 0; c < C_COUNT; c++)
+      now_totals[c] = p_atomic_read(&totals[c]);
+   unsigned syncs = p_atomic_read(&ctx->glctx->GLThread.stats.num_syncs);
+   now_totals[C_THREAD_WAITS] = 0;
+   if (ft->last_enter) {
+      unsigned i = ft->n++;
+      ft->frame_ns[i] = enter - ft->last_enter;
+      ft->swap_ns[i] = leave - enter;
+      for (unsigned c = 0; c < C_COUNT; c++)
+         ft->counts[i][c] = now_totals[c] - ft->at_last[c];
+      ft->counts[i][C_THREAD_WAITS] = syncs - ft->thread_syncs;
+      if (ft->n == WINDOW) {
+         report(ft, leave);
+         ft->n = 0;
+         ft->window_start = leave;
+      }
+   } else {
+      ft->window_start = enter;
+   }
+   ft->last_enter = enter;
+   memcpy(ft->at_last, now_totals, sizeof(now_totals));
+   ft->thread_syncs = syncs;
+}

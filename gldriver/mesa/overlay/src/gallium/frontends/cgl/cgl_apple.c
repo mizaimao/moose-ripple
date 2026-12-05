@@ -18,6 +18,8 @@
 #include "cgl_device.h"
 #include "cgl_dispatch.h"
 #include "cgl_drawable.h"
+#include "cgl_frametimes.h"
+#include "util/os_time.h"
 
 void
 ripple_cgl_unsupported(const char *name)
@@ -81,8 +83,11 @@ flush_render(bool wait)
    if (!gl || !gl->st)
       return;
    st_context_flush(gl->st, 0, NULL, NULL, NULL);
-   if (wait)
+   if (wait) {
+      int64_t t = os_time_get_nano();
       ripple_cgl_device_wait_idle();
+      ripple_frametimes_gpu_wait(os_time_get_nano() - t);
+   }
 }
 
 void GLAPIENTRY
@@ -185,13 +190,16 @@ ripple_cgl_swap(void *rend)
 {
    /* CGLFlushDrawable on a double-buffered context: present the back buffer. */
    struct ripple_cgl_context *ctx = ripple_cgl_context_for(rend);
+   int64_t enter = os_time_get_nano();
 
    RIPPLE_CGL_ENTER(rend);
    if (ctx)
       drop_thread_if_waiting(ctx);
    ripple_cgl_client_storage_frame();
-   if (ctx)
+   if (ctx) {
       ripple_cgl_context_swap(ctx);
+      ripple_frametimes_swap(ctx, enter, os_time_get_nano());
+   }
 }
 
 /* ---- Debug trace of GL calls (gen_dispatch.py emits the calls) ------------------------- *

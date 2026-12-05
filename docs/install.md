@@ -435,3 +435,13 @@ or start it in single-user mode (Cmd+S in OpenCore's menu, or `-s` at Chameleon'
   Don't add `serial=3` to the boot flags under UTM: 10.6.8 then hangs early in the boot.
 - **GL driver logs:** `sudo sh install.sh --logs`, or create `/Library/Logs/RippleGL` (mode 1777)
   yourself; each program that uses OpenGL then writes `PROGRAM-PID.log` there.
+  - Every 5 s a `stats:` line: frames presented and the frame rate while something moves.
+  - Every 256 swaps a `frame times` line: shortest, tenth, median, ninetieth and 99th
+    percentile, and longest frame time, and how many frames took over twice the median. Then
+    the same spread for the time inside the swap.
+  - After it, what the slow frames (over twice the median) did on average, what the other frames
+    did, and what the longest frame did:
+    - uploads (calls, kilobytes, milliseconds) and maps for writing;
+    - shaders created and new resources (textures, buffers);
+    - reads (maps that wait for the host), waits for the GPU, and waits for the second GL thread.
+  - `RIPPLE_GL_FRAMETIMES=0` in a program's environment turns the frame-time lines off.
