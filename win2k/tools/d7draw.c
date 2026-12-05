@@ -36,6 +36,7 @@ static int watch(const char *file, int seconds)
                    "flip_copies=%lu targets=%lu target_failed=%lu", s.dp2Calls, s.dp2Failures, s.lastFailure,
                    s.lastFailureOp, s.skippedCalls, s.drawFailures, s.flips, s.flipPresents, s.targets, s.targetFailures);
             if (s.flips) printf(" flip=%lx,%lx,%lx,%lx,%08lx", l[0], l[1], l[2], l[3], l[4]);
+            printf(" ps_created=%lu vs_created=%lu vs_translated=%lu", s.psCreated, s.vsCreated, s.vsTranslated);
         } else printf(" display=none");
         if (dc && ExtEscape(dc, RB2K_D3D7_PROFILE_ESCAPE, 0, NULL, sizeof(p), (LPSTR)&p) > 0)
             printf(" mp_draws=%lu mp_draw_submits=%lu mp_clears=%lu mp_presents=%lu mp_present_failed=%lu "
@@ -44,6 +45,11 @@ static int watch(const char *file, int seconds)
                    p.op[RB2K_D7_DRAW].submits, p.op[RB2K_D7_CLEAR].calls, p.op[RB2K_D7_PRESENT].calls,
                    p.op[RB2K_D7_PRESENT].failed, p.op[RB2K_D7_UPLOAD].calls, p.failCount, p.requestFailures,
                    p.commandFailures, p.memoryPresents, p.memoryFailures, p.memoryStale, p.memoryChain);
+        if (dc && ExtEscape(dc, RB2K_D3D7_PROFILE_ESCAPE, 0, NULL, sizeof(p), (LPSTR)&p) > 0)
+            printf(" host_shaders=%lu host_shader_bytes=%lu vs_made=%lu,%lu,%lu ps_made=%lu,%lu,%lu",
+                   p.shaders, p.shaderBytes,
+                   p.caches[RB2K_CACHE_VS_PROGRAM][0], p.caches[RB2K_CACHE_VS_PROGRAM][1], p.caches[RB2K_CACHE_VS_PROGRAM][2],
+                   p.caches[RB2K_CACHE_PS_SHADER][0], p.caches[RB2K_CACHE_PS_SHADER][1], p.caches[RB2K_CACHE_PS_SHADER][2]);
         printf("\n");
         if (dc) DeleteDC(dc);
         if (n % 60 == 59) report();
