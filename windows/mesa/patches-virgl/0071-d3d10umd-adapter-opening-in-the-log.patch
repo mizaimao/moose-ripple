@@ -1,0 +1,51 @@
+d3d10umd: the adapter's opening in the driver log
+
+Where a program finds no Direct3D 10 (Windows Vista: DXGI answers DXGI_ERROR_UNSUPPORTED to
+CheckInterfaceSupport and D3D10CreateDevice alike), the log did not say whether the runtime
+opened the adapter at all. OpenAdapter10 now logs the interface and runtime versions it is
+given and refuses an unknown interface with a log line rather than in silence;
+OpenAdapter10_2 logs its result and GetSupportedVersions its call. A process opens an
+adapter a handful of times, so these lines stay few.
+
+---
+--- a/src/gallium/frontends/d3d10umd/Adapter.cpp
++++ b/src/gallium/frontends/d3d10umd/Adapter.cpp
+@@ -161,6 +161,8 @@
+ OpenAdapter10(__inout D3D10DDIARG_OPENADAPTER *pOpenData)   // IN
+ {
+    LOG_ENTRYPOINT();
++   ripple_logf("d3d10: OpenAdapter10, interface 0x%08x, runtime version 0x%08x",
++               pOpenData->Interface, pOpenData->Version);
+ 
+    /*
+     * This is checked here and not on the common code because MSDN docs
+@@ -181,10 +183,8 @@
+ #endif
+       break;
+    default:
+-      if (0) {
+-         DebugPrintf("%s: unsupported interface version 0x%08x\n",
+-                     __func__, pOpenData->Interface);
+-      }
++      ripple_logf("d3d10: no adapter: interface version 0x%08x is not one we know",
++                  pOpenData->Interface);
+       return E_FAIL;
+    }
+ 
+@@ -226,6 +226,7 @@
+                      UINT64 *pSupportedDDIInterfaceVersions)
+ {
+    LOG_ENTRYPOINT();
++   ripple_logf("d3d10: GetSupportedVersions, room for %u", pSupportedDDIInterfaceVersions ? *puEntries : 0u);
+ 
+    if (pSupportedDDIInterfaceVersions &&
+        *puEntries < ARRAYSIZE(SupportedDDIInterfaceVersions)) {
+@@ -282,6 +283,8 @@
+    LOG_ENTRYPOINT();
+ 
+    HRESULT hr = OpenAdapterCommon(pOpenData);
++   ripple_logf("d3d10: OpenAdapter10_2, interface 0x%08x, runtime version 0x%08x: 0x%08lx",
++               pOpenData->Interface, pOpenData->Version, (unsigned long)hr);
+ 
+    if (SUCCEEDED(hr)) {
+       pOpenData->pAdapterFuncs_2->pfnGetSupportedVersions = GetSupportedVersions;
