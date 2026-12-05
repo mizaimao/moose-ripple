@@ -451,7 +451,13 @@ or start it in single-user mode (Cmd+S in OpenCore's menu, or `-s` at Chameleon'
     - the kernel calls: SUBMIT (it returns once QEMU has run the commands on the host),
       TRANSFER, fence WAIT, the present, telling WindowServer of a frame it has to fetch, and
       the swap-interval sleep.
+    - the frame limit's wait (below).
   - `RIPPLE_GL_FRAMETIMES=0` in a program's environment turns the frame-time lines off;
     `RIPPLE_GL_FRAMETIMES=2` adds a line for each slow frame with the time it ended (seconds since
     1970 on the guest's clock), to line it up with traces on the host, and the virgl commands
     per frame by type (`VIRGL_CCMD_*` numbers), slow frames against the others.
+- **Frame limit:** a program's swap waits until the GPU has finished its frame from two swaps
+  back, so it can't run far ahead of the host's GPU. Without the limit, a long run ahead
+  stalls the whole guest for 40 to 80 ms when the host's GPU queue fills up
+  (`docs/re/perf-notes.md`). `RIPPLE_GL_FRAME_LATENCY=0` in a program's environment switches it
+  off, `1` to `3` set it. WindowServer has none unless its environment sets one.

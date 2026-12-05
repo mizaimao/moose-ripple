@@ -185,11 +185,16 @@ drop_thread_if_waiting(struct ripple_cgl_context *ctx)
       fprintf(f, "second GL thread given up: %u waits for it in the last frame\n", waits);
 }
 
-/* Frame limit, RIPPLE_GL_FRAME_LATENCY=N (1 to 3; 0 or unset: none). After a frame is sent, a
- * fence goes after it; then the swap waits until the GPU has finished the frame N swaps back.
- * Without it a program runs ahead until the host GPU's queue is full, and then the host spins
- * on that queue while QEMU holds its big lock: a guest processor stands still for 40-80 ms
- * (Cinebench R11.5 on the rig, 5 Dec). The wait here sleeps in the guest's kernel instead. */
+/* Frame limit, RIPPLE_GL_FRAME_LATENCY=N (0: none; 1 to 3). After a frame is sent, a fence goes
+ * after it; then the swap waits until the GPU has finished the frame N swaps back. Without it a
+ * program runs ahead until the host GPU's queue is full, and then the host spins on that queue
+ * while QEMU holds its big lock: a guest processor stands still for 40-80 ms (Cinebench R11.5
+ * on the rig, 5 Dec). The wait here sleeps in the guest's kernel instead.
+ * Default 2 (rig, 5 Dec, none / 2 / 1 in the order 0 2 1 1 2 0): Cinebench R11.5 p99 frame time
+ * 64 and 58 ms -> 23 and 24 ms, no frame over twice the median, 1% fewer fps; OpenArena's
+ * timedemo +2% at 1024x768, -1% at 640x480. Limit 1 cost OpenArena 18 to 24%. WindowServer
+ * gets none unless its environment asks: its frames are the compositor's, paced by the
+ * display, and holding it back would hold back every window. */
 extern FILE *ripple_gld_dbg_file(void);
 
 static int
@@ -197,7 +202,8 @@ frame_latency(void)
 {
    static int n = -1;
    if (n < 0) {
-      n = debug_get_num_option("RIPPLE_GL_FRAME_LATENCY", 0);
+      n = debug_get_num_option("RIPPLE_GL_FRAME_LATENCY",
+                               strcmp(getprogname(), "WindowServer") ? 2 : 0);
       if (n < 0 || n > 3)
          n = 0;
       if (ripple_gld_dbg_file())
