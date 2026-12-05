@@ -1182,6 +1182,8 @@ D3D9DeleteGeneratedShader(D3D9Device *device, unsigned slot)
 {
    if (device->generated_shaders[slot].cso == device->position_t_vs)
       device->position_t_vs = NULL;
+   if (device->generated_shaders[slot].cso == device->point_gs)
+      device->point_gs = NULL;
    struct pipe_context *pipe = device->pipe;
    void *cso = device->generated_shaders[slot].cso;
    if (pipe && device->generated_shaders[slot].stage == PIPE_SHADER_GEOMETRY) {
@@ -1659,6 +1661,14 @@ static void *
 D3D9CreatePointPositionGs(D3D9Device *device, bool use_input_point_size,
                           bool use_generic_point_size, bool sprite)
 {
+   /* Everything the code below depends on. Wings of Fury in 3DMark03 draws points in most
+    * frames, and writing this shader's code for each such draw was 13% of the program's
+    * thread. */
+   const unsigned key = 1u | (use_input_point_size ? 2u : 0u) | (use_generic_point_size ? 4u : 0u) |
+      (sprite ? 8u : 0u) | (util_last_bit(D3D9NativeClipPlaneMask(device)) << 4);
+   if (device->point_gs && device->point_gs_key == key)
+      return device->point_gs;
+
    struct ureg_program *ureg = ureg_create(MESA_SHADER_GEOMETRY);
    if (!ureg)
       return NULL;
@@ -1759,7 +1769,12 @@ D3D9CreatePointPositionGs(D3D9Device *device, bool use_input_point_size,
    ureg_release_temporary(ureg, delta);
    ureg_release_temporary(ureg, size);
    ureg_END(ureg);
-   return D3D9KeepGeneratedShader(device, ureg, PIPE_SHADER_GEOMETRY);
+   void *kept = D3D9KeepGeneratedShader(device, ureg, PIPE_SHADER_GEOMETRY);
+   if (kept) {
+      device->point_gs = kept;
+      device->point_gs_key = key;
+   }
+   return kept;
 }
 
 static unsigned
