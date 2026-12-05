@@ -1,0 +1,29 @@
+d3d10umd: the front-face input through a temporary
+
+virglrenderer 0.10.4 writes TGSI's FACE input in GLSL as a bare float, "(gl_FrontFacing ?
+1.0 : -1.0)", and the CMP that turns it into D3D10's ~0/0 becomes
+"greaterThanEqual((gl_FrontFacing ? 1.0 : -1.0), vec4(0.0))", which its GLSL compiler refuses
+(no greaterThanEqual for float and vec4): the pixel shader fails and the host drops the
+context (3DMark Vantage graphics test 1, at frame 6). A MOV into a temporary first gives the
+host a vec4, and the CMP reads its x.
+
+---
+--- a/src/gallium/frontends/d3d10umd/ShaderTGSI.c
++++ b/src/gallium/frontends/d3d10umd/ShaderTGSI.c
+@@ -683,6 +683,16 @@
+        * by D3D10 */
+       struct ureg_dst tmp = ureg_DECL_temporary(ureg);
+ 
++      /*
++       * The face input is copied to a temporary first: a host renderer
++       * (virglrenderer 0.10.4) writes it in GLSL as a bare float and then
++       * compares it with a vec4 ("greaterThanEqual((gl_FrontFacing ? 1.0 :
++       * -1.0), vec4(0.0))"), which its GLSL compiler refuses; a MOV makes
++       * it a vec4.
++       */
++      ureg_MOV(ureg, tmp, reg);
++      reg = ureg_scalar(ureg_src(tmp), TGSI_SWIZZLE_X);
++
+       tmp = ureg_writemask(tmp, TGSI_WRITEMASK_X);
+ 
+       ureg_CMP(ureg, tmp, reg,
