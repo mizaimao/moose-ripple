@@ -2690,6 +2690,18 @@ device type checks, and each new value a device sets for the blend factors, the 
 mask and fog: enough to see which test of a benchmark asks for a back buffer with alpha and
 blends by it.
 
+Both also time the frames at the program's `Present` and write `presents.log` in the
+program's current folder, one `PTPACE` line per stretch (`tools/presenttime.h`). The line has
+the same fields as `D7PACE`, and the frames are counted the same way:
+- A stretch starts with a device, and again after two seconds without a present.
+- A frame with fewer than 16 draw calls is light, and so is the frame after one.
+- Only the scene frames between them are timed.
+
+The times are the program's own, from one `Present` returning to the next, so they can be
+measured on any Direct3D 8 or 9 driver: they are how other virtual machines' drivers are
+compared with ours. The percentiles are exact to 0.1 ms, where `D7PACE` gives bucket bounds.
+The file is written only when a stretch ends and when the program exits.
+
 `guiclick` drives a program's windows for unattended runs. `-press @Title#N`
 presses the button with control ID N only in a window whose title contains
 Title (3DMark05's owner-drawn buttons share IDs across windows), and nothing
