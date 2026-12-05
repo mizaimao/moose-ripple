@@ -37,6 +37,8 @@ static int watch(const char *file, int seconds)
                    s.lastFailureOp, s.skippedCalls, s.drawFailures, s.flips, s.flipPresents, s.targets, s.targetFailures);
             if (s.flips) printf(" flip=%lx,%lx,%lx,%lx,%08lx", l[0], l[1], l[2], l[3], l[4]);
             printf(" ps_created=%lu vs_created=%lu vs_translated=%lu", s.psCreated, s.vsCreated, s.vsTranslated);
+            /* the time inside the draw callback (DrawPrimitives2), against the second it is printed in */
+            if (s.frequency > 0) printf(" dp2_us=%I64d", s.dp2Ticks * 1000000 / s.frequency);
         } else printf(" display=none");
         if (dc && ExtEscape(dc, RB2K_D3D7_PROFILE_ESCAPE, 0, NULL, sizeof(p), (LPSTR)&p) > 0)
             printf(" mp_draws=%lu mp_draw_submits=%lu mp_clears=%lu mp_presents=%lu mp_present_failed=%lu "
