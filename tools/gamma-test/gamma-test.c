@@ -7,6 +7,11 @@
  *   sudo gamma-test probe ROW [COUNT [MS]]   ROW of the image the driver shows (counted from the
  *                                     top), read back from the host: each byte's mean over the
  *                                     row and eight texels; COUNT times, MS apart (default once)
+ *   gamma-test trace SECONDS          the fade above, while another thread reads the transfer
+ *                                     table every 20 ms (CGGetDisplayTransferByTable): one line
+ *                                     per change, time and the red/green/blue top of the table.
+ *                                     Shows what the system asks of any driver, so it can be
+ *                                     run on a real card for comparison (issue 89).
  * A screenshot taken in the guest never contains the table: look at the host's display
  * (scripts/screen-vnc.sh), or, where a script can't see it (UTM), use probe.
  */
@@ -16,6 +21,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/time.h>
+#include <pthread.h>
 #include <IOKit/IOKitLib.h>
 
 static int probe(int row, int count, int ms)
@@ -54,6 +60,36 @@ static int probe(int row, int count, int ms)
     return 0;
 }
 
+static volatile int trace_done;
+static struct timeval trace_t0;
+
+static void *trace_thread(void *arg)
+{
+    CGDirectDisplayID display = *(CGDirectDisplayID *)arg;
+    CGGammaValue r[256], g[256], b[256], last[3] = {-1, -1, -1};
+    unsigned lines = 0;
+    while (!trace_done && lines < 400) {
+        uint32_t n = 0;
+        CGError e = CGGetDisplayTransferByTable(display, 256, r, g, b, &n);
+        struct timeval t;
+        gettimeofday(&t, NULL);
+        double ms = (t.tv_sec - trace_t0.tv_sec) * 1e3 + (t.tv_usec - trace_t0.tv_usec) / 1e3;
+        if (e != kCGErrorSuccess || !n) {
+            printf("%8.1f ms: no table (error %d, %u entries)\n", ms, (int)e, n);
+            lines++;
+        } else if (r[n - 1] != last[0] || g[n - 1] != last[1] || b[n - 1] != last[2]) {
+            last[0] = r[n - 1];
+            last[1] = g[n - 1];
+            last[2] = b[n - 1];
+            printf("%8.1f ms: top %.3f %.3f %.3f (%u entries)\n", ms, last[0], last[1], last[2], n);
+            lines++;
+        }
+        fflush(stdout);
+        usleep(20000);
+    }
+    return NULL;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 3 && !strcmp(argv[1], "probe"))
@@ -69,7 +105,14 @@ int main(int argc, char **argv)
         printf("restored\n");
         return e != kCGErrorSuccess;
     }
-    if (argc == 3 && !strcmp(argv[1], "fade")) {
+    pthread_t tracer;
+    int tracing = argc == 3 && !strcmp(argv[1], "trace");
+    if (tracing) {
+        gettimeofday(&trace_t0, NULL);
+        pthread_create(&tracer, NULL, trace_thread, &display);
+        usleep(200000);
+    }
+    if (argc == 3 && (tracing || !strcmp(argv[1], "fade"))) {
         CGDisplayFadeInterval seconds = (CGDisplayFadeInterval)atof(argv[2]);
         CGDisplayFadeReservationToken token;
         CGError e = CGAcquireDisplayFadeReservation(kCGMaxDisplayReservationInterval, &token);
@@ -84,8 +127,13 @@ int main(int argc, char **argv)
         e = CGDisplayFade(token, seconds, kCGDisplayBlendSolidColor, kCGDisplayBlendNormal, 0, 0, 0, true);
         printf("faded in: error %d\n", (int)e);
         CGReleaseDisplayFadeReservation(token);
+        if (tracing) {
+            usleep(300000);
+            trace_done = 1;
+            pthread_join(tracer, NULL);
+        }
         return e != kCGErrorSuccess;
     }
-    fprintf(stderr, "usage: gamma-test hold PERCENT SECONDS | gamma-test fade SECONDS | gamma-test probe ROW [COUNT [MS]]\n");
+    fprintf(stderr, "usage: gamma-test hold PERCENT SECONDS | gamma-test fade|trace SECONDS | gamma-test probe ROW [COUNT [MS]]\n");
     return 2;
 }

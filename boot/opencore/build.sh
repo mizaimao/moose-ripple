@@ -1,7 +1,7 @@
 #!/bin/sh
 # Stage and validate the OpenCore files on dev.lan (repo .venv), build the boot disk on the
 # retro rig (shell tools only), and optionally write it to a VM's OpenCore disk.
-#   boot/opencore/build.sh                 validate + build /tmp/opencore-build/opencore.img on the rig
+#   boot/opencore/build.sh                 validate + build /var/lib/vz/moose-ripple/shared/tmp-opencore-build/opencore.img on the rig
 #   boot/opencore/build.sh -w VMID         ... and write it to the VM's ide0 OpenCore disk
 #                                          (VM stopped; creates the disk on first use)
 #   OC_VARIANT=DEBUG boot/opencore/build.sh -w 212    OpenCore's debug build (more logging)
@@ -35,11 +35,13 @@ duet=${OC_DUET:-bootX64-blockio}
 #    tools only; the staged files travel as a tar stream through this machine.
 # dev.lan scratch lives in /tmp: scripts/build.sh mirrors the repo there with rsync --delete.
 work=/tmp/ripple-opencore
+# Rig files live under /var/lib/vz/moose-ripple/ (Frank, 2026-12-05); the rig empties /tmp at boot.
+rigdir=/var/lib/vz/moose-ripple/shared/tmp-opencore-build
 ssh -o ConnectTimeout=15 "$DEV" "mkdir -p $work"
 scp -q -o ConnectTimeout=15 "$here/stage.py" "$here/config.plist" "$here/sources.txt" "$DEV:$work/"
 [ -d "$here/acpi" ] && scp -qr -o ConnectTimeout=15 "$here/acpi" "$DEV:$work/"
-ssh -o ConnectTimeout=15 "$RETRO" 'mkdir -p /tmp/opencore-build'
-scp -q -o ConnectTimeout=15 "$here/mkimage.sh" "$RETRO:/tmp/opencore-build/mkimage.sh"
+ssh -o ConnectTimeout=15 "$RETRO" "mkdir -p $rigdir"
+scp -q -o ConnectTimeout=15 "$here/mkimage.sh" "$RETRO:$rigdir/mkimage.sh"
 stage="~/Projects/moose-ripple/.venv/bin/python -I $work/stage.py $work $variant $duet"
 if [ -n "$pkg" ]; then
     # The package goes in as ripple/ after the staged OpenCore files (GNU tar appends).
@@ -49,7 +51,7 @@ if [ -n "$pkg" ]; then
         tar -C $work/pkg -rf $work/stage.tar ripple && cat $work/stage.tar"
 fi
 ssh -o ConnectTimeout=15 "$DEV" "$stage" |
-    ssh -o ConnectTimeout=15 "$RETRO" "bash /tmp/opencore-build/mkimage.sh /tmp/opencore-build/opencore.img" || die "build failed"
+    ssh -o ConnectTimeout=15 "$RETRO" "bash $rigdir/mkimage.sh $rigdir/opencore.img" || die "build failed"
 
 [ -n "$vmid" ] || exit 0
 
@@ -59,7 +61,7 @@ ssh -o ConnectTimeout=15 "$RETRO" "set -e
     [ \"\$(qm status $vmid)\" = 'status: stopped' ] || { echo 'VM $vmid is running' >&2; exit 1; }
     vol=local:$vmid/vm-$vmid-opencore.qcow2
     [ -f \"\$(pvesm path \$vol)\" ] || pvesm alloc local $vmid vm-$vmid-opencore.qcow2 200M --format qcow2 >/dev/null
-    qemu-img convert -n -f raw -O qcow2 /tmp/opencore-build/opencore.img \$(pvesm path \$vol)
+    qemu-img convert -n -f raw -O qcow2 $rigdir/opencore.img \$(pvesm path \$vol)
     qm config $vmid | grep -q \"^ide0: \$vol\" || qm set $vmid --ide0 \$vol >/dev/null
     qm set $vmid --boot 'order=ide0;sata0' >/dev/null
     echo \"VM $vmid ide0 = \$vol (written)\""

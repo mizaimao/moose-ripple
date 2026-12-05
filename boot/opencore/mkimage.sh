@@ -10,7 +10,7 @@ set -euo pipefail
 out=${1:?usage: mkimage.sh OUT.img < staged.tar}
 [ "$(id -u)" = 0 ] || { echo "mkimage.sh: run as root (loop device)" >&2; exit 1; }
 
-work=$(mktemp -d /tmp/opencore-img.XXXXXX)
+work=$(mktemp -d "$(dirname "$out")/opencore-img.XXXXXX")   # next to OUT, not the rig's /tmp
 loop=
 cleanup() {
     mountpoint -q "$work/mnt" 2>/dev/null && umount "$work/mnt"
