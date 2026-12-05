@@ -1753,10 +1753,15 @@ PBYTE VioGpuVidPN::GetCTA861Data(void)
     PAGED_CODE();
     if (m_bEDID)
     {
-        PEDID_DATA_V1 edid_data = (PEDID_DATA_V1)m_EDIDs;
-        if (edid_data->ExtensionFlag)
+        // The first display's description: its base block, then its first extension block.
+        // (m_EDIDs + EDID_V1_BLOCK_SIZE stepped 128 whole descriptions, 32 KiB past this object,
+        // and ExtensionFlag, an array, was always true: a stop 0x50 at boot when that page was
+        // not mapped.)
+        PUCHAR edid = m_EDIDs[0];
+        PEDID_DATA_V1 edid_data = (PEDID_DATA_V1)edid;
+        if (edid_data->ExtensionFlag[0])
         {
-            PEDID_CTA_861 cta_data = (PEDID_CTA_861)(m_EDIDs + EDID_V1_BLOCK_SIZE);
+            PEDID_CTA_861 cta_data = (PEDID_CTA_861)(edid + EDID_V1_BLOCK_SIZE);
             if (cta_data->ExtentionTag[0] >= 2 && cta_data->Revision[0] >= 3)
             {
                 return (PBYTE)cta_data;
