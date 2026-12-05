@@ -291,6 +291,18 @@ static HRESULT WINAPI draw_indexed_up(IDirect3DDevice9 *device, D3DPRIMITIVETYPE
     return realDrawIndexedUP(device, type, least, vertices, count, indices, format, data, stride);
 }
 
+/* D9TRACE_HOOKS=none: forward only (no hooks); =presents: only the frame-time hooks; unset: all. */
+static int hooks(void)
+{
+    static int mode = -1;
+    if (mode < 0) {
+        char value[16];
+        DWORD n = GetEnvironmentVariableA("D9TRACE_HOOKS", value, sizeof(value));
+        mode = n && n < sizeof(value) ? (!lstrcmpiA(value, "none") ? 0 : !lstrcmpiA(value, "presents") ? 1 : 2) : 2;
+    }
+    return mode;
+}
+
 static HRESULT WINAPI create_device(IDirect3D9 *d3d, UINT adapter, D3DDEVTYPE type, HWND window, DWORD flags,
                                     D3DPRESENT_PARAMETERS *params, IDirect3DDevice9 **device)
 {
@@ -302,6 +314,17 @@ static HRESULT WINAPI create_device(IDirect3D9 *d3d, UINT adapter, D3DDEVTYPE ty
     say(line);
     say_present("given", params);
     statesSeenCount = 0;
+    if (SUCCEEDED(hr) && *device && hooks() == 0) return hr;
+    if (SUCCEEDED(hr) && *device && hooks() == 1) {
+        IDirect3DDevice9Vtbl *v = (*device)->lpVtbl;
+        patch((void **)&v->Present, (void *)present, (void **)&realPresent);
+        patch((void **)&v->DrawPrimitive, (void *)draw, (void **)&realDraw);
+        patch((void **)&v->DrawIndexedPrimitive, (void *)draw_indexed, (void **)&realDrawIndexed);
+        patch((void **)&v->DrawPrimitiveUP, (void *)draw_up, (void **)&realDrawUP);
+        patch((void **)&v->DrawIndexedPrimitiveUP, (void *)draw_indexed_up, (void **)&realDrawIndexedUP);
+        pt_device();
+        return hr;
+    }
     if (SUCCEEDED(hr) && *device) {
         IDirect3DDevice9Vtbl *v = (*device)->lpVtbl;
         patch((void **)&v->CreateTexture, (void *)create_texture, (void **)&realCreateTexture);
@@ -333,6 +356,11 @@ IDirect3D9 *WINAPI Direct3DCreate9(UINT version)
     d3d = real(version);
     wsprintfA(line, "Direct3DCreate9 %u -> %p\r\n", version, (void *)d3d);
     say(line);
+    if (d3d && hooks() == 0) return d3d;
+    if (d3d && hooks() == 1) {
+        patch((void **)&d3d->lpVtbl->CreateDevice, (void *)create_device, (void **)&realCreateDevice);
+        return d3d;
+    }
     if (d3d) {
         IDirect3D9Vtbl *v = d3d->lpVtbl;
         patch((void **)&v->CheckDeviceFormat, (void *)check_format, (void **)&realCheckFormat);
