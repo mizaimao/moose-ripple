@@ -9,7 +9,12 @@
  *   PTPACE stretch=N at_s=S presents=P scene_frames=F scene_s=T fps_x10=R median_ms=a p95_ms=b
  *          p99_ms=c longest_ms=d over_33ms=e over_100ms=f light_frames=L draws=D
  * Percentiles are to 0.1 ms (frames of 1 s or more share the last place). The file is written
- * when a stretch ends and when the program closes, so a run costs nothing while it draws. */
+ * when a stretch ends and when the program closes, so a run costs nothing while it draws.
+ * The clock is the processor's time-stamp counter, which a guest reads without leaving the
+ * processor; QueryPerformanceCounter reads a timer device, and in a virtual machine that read
+ * can wait for the emulator's lock: at a few hundred frames a second it cost 3DMark03 up to 14%.
+ * The counter's rate is measured once against QueryPerformanceCounter when the DLL loads. */
+#include <intrin.h>
 
 #define PT_SCENE_DRAWS 16
 #define PT_PLACES 10000   /* 0.1 ms places up to 1 s */
@@ -64,10 +69,10 @@ static void pt_end_stretch(void)
     pt_place_text(p99, pt_percentile(990));
     pt_place_text(longest, (ULONG)(pt.longest * 10000 / freq));
     wsprintfA(line, "PTPACE stretch=%lu at_s=%lu presents=%lu scene_frames=%lu scene_s=%lu.%lu fps_x10=%lu "
-              "median_ms=%s p95_ms=%s p99_ms=%s longest_ms=%s over_33ms=%lu over_100ms=%lu light_frames=%lu draws=%lu\r\n",
+              "median_ms=%s p95_ms=%s p99_ms=%s longest_ms=%s over_33ms=%lu over_100ms=%lu light_frames=%lu draws=%lu clock_mhz=%lu\r\n",
               pt.stretch, (ULONG)((pt.start.QuadPart - pt.first.QuadPart) / freq), pt.presents, pt.scenes,
               sceneMs10 / 10000, (sceneMs10 / 1000) % 10, fps10, median, p95, p99, longest, pt.over33, pt.over100,
-              pt.lights, pt.draws);
+              pt.lights, pt.draws, (ULONG)(freq / 1000000));
     pt_write(line);
     ++pt.stretch;
     pt.running = FALSE;
@@ -93,10 +98,9 @@ static void pt_present(void)
     LARGE_INTEGER now;
     LONGLONG dt;
     BOOL light;
-    if (!ptLockMade) return;
-    QueryPerformanceCounter(&now);
+    if (!ptLockMade || !pt.second.QuadPart) return;
+    now.QuadPart = (LONGLONG)__rdtsc();
     EnterCriticalSection(&ptLock);
-    if (!pt.second.QuadPart) QueryPerformanceFrequency(&pt.second);
     light = pt.frameDraws < PT_SCENE_DRAWS;
     pt.draws += pt.frameDraws;
     pt.frameDraws = 0;
@@ -134,8 +138,19 @@ static void pt_device(void)
 
 static void pt_attach(void)
 {
+    LARGE_INTEGER frequency, q0, q1;
+    ULONGLONG t0, t1;
     InitializeCriticalSection(&ptLock);
     ptLockMade = TRUE;
+    /* the time-stamp counter's rate, over 50 ms of the performance counter */
+    if (!QueryPerformanceFrequency(&frequency) || !frequency.QuadPart) return;
+    QueryPerformanceCounter(&q0);
+    t0 = __rdtsc();
+    Sleep(50);
+    QueryPerformanceCounter(&q1);
+    t1 = __rdtsc();
+    if (q1.QuadPart > q0.QuadPart && t1 > t0)
+        pt.second.QuadPart = (LONGLONG)((t1 - t0) * (ULONGLONG)frequency.QuadPart / (ULONGLONG)(q1.QuadPart - q0.QuadPart));
 }
 
 static void pt_detach(void)
