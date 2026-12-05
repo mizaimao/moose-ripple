@@ -886,11 +886,19 @@ UINT CtrlQueue::QueueBuffer(PGPU_VBUFFER buf)
 
     // A full ring: wait for the host to give descriptors back, where waiting is allowed, for up
     // to five seconds (a GPU timeout comes first). Several command buffers in flight can fill it.
-    for (UINT tries = 0; ret != 0 && KeGetCurrentIrql() < DISPATCH_LEVEL && tries < 500; tries++)
+    // QEMU gives back a fenced command's descriptors only once it has seen the fence pass, which
+    // it looks for when the guest notifies it and otherwise every 10 ms. So the host is nudged
+    // every half millisecond of the wait: without, a sender that found the ring full sat out
+    // QEMU's 10 ms, and a game with two frames queued ran in bursts with 9 ms gaps (Battle of
+    // Proxycon in 3DMark03 at 188 frames a second where it can do 260).
+    for (UINT tries = 0; ret != 0 && KeGetCurrentIrql() < DISPATCH_LEVEL && tries < 10000; tries++)
     {
         LARGE_INTEGER timeout;
-        timeout.QuadPart = Int32x32To64(10, -10000);
-        KeWaitForSingleObject(&m_SpaceEvent, Executive, KernelMode, FALSE, &timeout);
+        timeout.QuadPart = -5000;
+        if (KeWaitForSingleObject(&m_SpaceEvent, Executive, KernelMode, FALSE, &timeout) == STATUS_TIMEOUT)
+        {
+            Notify();
+        }
         Lock(&SavedIrql);
         ret = AddBuf(&sg[0], outcnt, incnt, buf, NULL, 0);
         kick = KickPrepare();
