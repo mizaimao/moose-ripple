@@ -17,6 +17,7 @@
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -269,6 +270,13 @@ gldInitializeLibrary(const io_service_t *accel, const uint8_t *accel_index,
    bool qe = accelerator_qe(accel);
    offer = (qe || (getenv("RIPPLE_GL") && strcmp(getprogname(), "WindowServer") != 0)) &&
            ripple_cgl_device_info(&info);
+   /* /Library/Logs/RippleGL/no-ripple-PROGRAM: not offered to that program, which then gets
+    * Apple's software renderer; for telling apart what is ours (issue 342). Never WindowServer. */
+   char off[256];
+   struct stat st;
+   snprintf(off, sizeof(off), "/Library/Logs/RippleGL/no-ripple-%s", getprogname());
+   if (offer && strcmp(getprogname(), "WindowServer") != 0 && stat(off, &st) == 0)
+      offer = false;
    lib_qe = qe;
    gld_window_set_kernel_shown(qe);
    simple_mtx_lock(&lib_lock);
