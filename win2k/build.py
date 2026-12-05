@@ -165,6 +165,14 @@ def build_programs(work):
     trace8.write_text("LIBRARY d3d8\nEXPORTS\nDirect3DCreate8=Direct3DCreate8@4\n" + "".join(
         f"{name}=d3d8real.{name}\n" for name in ("DebugSetMute", "ValidatePixelShader", "ValidateVertexShader")))
     targets.append(("d8trace.dll", ["tools/d8trace"], ["-shared", trace8, "-I", d3d, "-luser32"]))
+    # The same frame times for OpenGL programs: a stand-in opengl32.dll; all but wglSwapBuffers go
+    # to opengl32real.dll.
+    names = [line.strip() for line in (source / "tools/opengl32.exports").read_text().splitlines()
+             if line.strip() and not line.startswith("#")]
+    glpace = work / "glpace.def"
+    glpace.write_text("LIBRARY opengl32\nEXPORTS\nwglSwapBuffers=glpace_swap@4\n" + "".join(
+        f"{name}=opengl32real.{name}\n" for name in names if name != "wglSwapBuffers"))
+    targets.append(("glpace.dll", ["tools/glpace"], ["-shared", glpace]))
     args = [bin_dir / "i686-w64-mingw32-clang", "-O2", "-D_WIN32_WINNT=0x0500",
             "-I", source, "-I", repo / "win9x/minivdd",
             "-Wl,--major-subsystem-version,5,--minor-subsystem-version,0,--major-os-version,5,--minor-os-version,0,--no-insert-timestamp"]
