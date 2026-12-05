@@ -1,0 +1,56 @@
+d3d10umd: texture and sampler pairs get host texture units of their own on every host
+
+A (texture, sampler) pair takes a host texture unit of its own when the texture is sampled
+through a second sampler; those units are counted down from the shader's view base, past what
+the shader declares. The view base was set only for hosts with fewer constant buffers than
+Direct3D 10 has (where constant buffers are read as buffer textures). On other hosts, iris
+among them, it stayed 0: every such pair found no unit and fell back to the sampler's own
+unit, which another texture had. When that texture had another dimension (3DMark Vantage
+graphics test 1: a 2D lookup on the unit of a volume texture) the host's GLSL compiler refused
+the shader ("textureLod(sampler3D, vec2, float)") and the host dropped the context; with the
+same dimension it would have sampled the wrong texture. The view base is now set on every
+host: for pixel shaders from the host's own limit (GL_MAX_TEXTURE_IMAGE_UNITS, the pixel
+shader's), at most 32; for other stages below 16 as before. The shader's pair table grows from
+16 to 32 entries with it (sixteen textures through one sampler and one through a second are
+seventeen pairs).
+
+---
+--- a/src/gallium/frontends/d3d10umd/Shader.cpp
++++ b/src/gallium/frontends/d3d10umd/Shader.cpp
+@@ -218,12 +218,22 @@
+    if (max_views <= 0)
+       max_views = screen->get_shader_param(screen, type, PIPE_SHADER_CAP_MAX_TEXTURE_SAMPLERS);
+    max_views = MIN2(max_views, PIPE_MAX_SHADER_SAMPLER_VIEWS);
++   /*
++    * The first host texture unit past the shader's own for texture and sampler pairs and for
++    * constant buffers read as buffer textures; the next count down. Pixel shaders: from the
++    * host's own limit (GL_MAX_TEXTURE_IMAGE_UNITS, the pixel shader's), at most 32 (the unit
++    * masks). Other stages: below 16, as a host may give them fewer units than a pixel shader.
++    * (This was set only for hosts with fewer constant buffers than Direct3D 10 has. Elsewhere,
++    * as on iris, it stayed 0: a pair that needed a unit of its own fell back to the sampler's
++    * unit, which another texture of a different dimension had, and the host refused the
++    * shader: 3DMark Vantage graphics test 1.)
++    */
++   if (max_views > 0)
++      views->view_base = MIN2(max_views, type == PIPE_SHADER_FRAGMENT ? 32 : 16) - 1;
+    /* Direct3D 10 slot n is constant buffer n + 1 */
+    if (max_cb > 0 && max_cb <= D3D10_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT &&
+        max_views > SHADER_MAX_CB_VIEWS) {
+       views->max_const_buffers = max_cb;
+-      /* below 16: a host may give a vertex shader fewer texture units than a pixel shader */
+-      views->view_base = MIN2(max_views, 16) - 1;
+    }
+ }
+ 
+--- a/src/gallium/frontends/d3d10umd/ShaderParse.h
++++ b/src/gallium/frontends/d3d10umd/ShaderParse.h
+@@ -173,7 +173,8 @@
+  * The caller gives the limit and the sampler view to start at; the translator says which slots
+  * and through which views. */
+ #define SHADER_MAX_CB_VIEWS 4
+-#define SHADER_MAX_TEX_PAIRS 16
++/* as many pairs as a pixel shader has units (Shader.cpp, ShaderInitCbViews) */
++#define SHADER_MAX_TEX_PAIRS 32
+ struct Shader_cb_views {
+    unsigned max_const_buffers;   /* in: PIPE_SHADER_CAP_MAX_CONST_BUFFERS, 0 = no limit */
+    unsigned view_base;           /* in: the first such slot's sampler view; the next count down */
