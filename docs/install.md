@@ -119,6 +119,13 @@ about 2% on Windows 98 (KVM). Under Snow Leopard its gain is not measured. Proxm
 example) its pointer lands away from where you click. Proxmox uses `-display egl-headless,gl=core`
 with a VNC console.
 
+A display with a window (`sdl,gl=on` or `gtk,gl=on`) is much faster than `egl-headless`. For
+`egl-headless` QEMU copies every frame the guest shows back from the graphics card, and the
+guest waits meanwhile. On the Proxmox test host (Intel UHD Graphics 630) Cinebench R11.5's
+OpenGL test ran at about 35.6 frames a second with `egl-headless` and 53.5 to 55.4 with a
+display that reads nothing back, and OpenArena's timedemo at 308.8 against 353.7. Snow
+Leopard's clock kept time with both. Proxmox VE's `virtio-gl` display is `egl-headless`.
+
 ### Windows 11 (WSL2)
 
 QEMU runs inside WSL2's Linux with KVM, and Mesa's Direct3D 12 driver hands the OpenGL work to
