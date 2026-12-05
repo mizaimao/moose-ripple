@@ -802,8 +802,15 @@ static VP_STATUS image_request(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
         if (packet->InputBufferLength != sizeof(id) || packet->OutputBufferLength)
             return ERROR_INVALID_PARAMETER;
         if (image->frameFailed) return ERROR_INVALID_DATA;
-        if (gpu->d7Frame.target == image && !rb_gpu_frame_flush(gpu, &result))
-            return command_error(gpu, &result);
+        if (gpu->d7Frame.target == image) {
+            /* A target's first scene end between two presents carries the fence that paces the
+             * frames; later ones (3DMark03 draws two scenes a frame) end unfenced: the host runs
+             * them in queue order, and each fence costs it about 36 us under QEMU's lock. */
+            BOOLEAN again = image->fencedAt == gpu->presentCount + 1;
+            if (!(again ? rb_gpu_frame_close(gpu, &result) : rb_gpu_frame_flush(gpu, &result)))
+                return command_error(gpu, &result);
+            image->fencedAt = gpu->presentCount + 1;
+        }
         return NO_ERROR;
     }
     /* A DirectDraw lock, blit, present or release can observe this image
@@ -991,7 +998,9 @@ static VP_STATUS image_request(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
         if (packet->InputBufferLength != sizeof(RB2K_DD_PRESENT) || packet->OutputBufferLength)
             return ERROR_INVALID_PARAMETER;
         {
-            VP_STATUS shown = present(gpu, image, packet->InputBuffer, PresentAsked);
+            VP_STATUS shown;
+            ++gpu->presentCount;
+            shown = present(gpu, image, packet->InputBuffer, PresentAsked);
             if (!shown) pace(gpu);
             return shown;
         }

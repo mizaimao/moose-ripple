@@ -199,6 +199,12 @@ BOOLEAN rb_gpu_frame_flush(RB2K_GPU *gpu, RB2K_GPU_RESULT *r)
     return submit_frame(gpu, r, TRUE);
 }
 
+/* The open frame's end without a fence: answered once the host has read it. */
+BOOLEAN rb_gpu_frame_close(RB2K_GPU *gpu, RB2K_GPU_RESULT *r)
+{
+    return submit_frame_as(gpu, r, TRUE, FALSE);
+}
+
 /* Room for count words at the end of the image's open frame. The caller
  * writes all of them before its next frame request. */
 ULONG *rb_gpu_frame_reserve(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image, ULONG count)
