@@ -282,6 +282,7 @@ uint32_t VirtioGPUDevice::command(const void *req, uint32_t reqLen, void *resp, 
     IOLockLock(fCmdLock);
     // A free slot (up to kSlots commands in flight; callers queue here otherwise).
     int s = -1;
+    uint64_t slotWaitT0 = 0;
     for (;;) {
         for (int i = 0; i < kSlots; i++)
             if (!fSlot[i].busy) { s = i; break; }
@@ -295,10 +296,22 @@ uint32_t VirtioGPUDevice::command(const void *req, uint32_t reqLen, void *resp, 
             if (!fSlot[i].busy) { s = i; break; }
         if (s >= 0)
             break;
+        // Every slot in flight. The async fenced submits among them come back only when QEMU
+        // sees their fence pass, which it checks after a notify or on its 10 ms timer: a
+        // sleep without a notify cost up to 10 ms (found by ripple-w7 on Vista/7, PR #424).
+        // So notify every 0.5 ms while waiting; a notify without new commands is a cheap
+        // look at the fences.
+        if (!slotWaitT0) {
+            slotWaitT0 = mach_absolute_time();
+            fSlotWaits++;
+        }
         uint64_t deadline;
-        clock_interval_to_deadline(20, kMillisecondScale, &deadline);
-        IOLockSleepDeadline(fCmdLock, fSlot, deadline, THREAD_UNINT);
+        clock_interval_to_deadline(kRingWaitUs, kMicrosecondScale, &deadline);
+        if (IOLockSleepDeadline(fCmdLock, fSlot, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
+            *fQueue[0].notify = fQueue[0].index;
     }
+    if (slotWaitT0)
+        fSlotWaitAbs += mach_absolute_time() - slotWaitT0;
     fSlot[s].busy = true;
     fSlot[s].done = false;
     uint8_t *reqBuf = (uint8_t *)fSlotMem->getBytesNoCopy() + s * (kSlotReq + kSlotResp);
@@ -719,6 +732,22 @@ void VirtioGPUDevice::takeSlowest(uint32_t *us, uint32_t *type, uint32_t *over10
     IOLockUnlock(fCmdLock);
 }
 
+// Since load: waits for a free command slot and for a queued command's buffers, and their
+// total time.
+void VirtioGPUDevice::ringWaitStats(uint32_t *slotWaits, uint64_t *slotWaitUs,
+                                    uint32_t *releaseWaits, uint64_t *releaseWaitUs)
+{
+    IOLockLock(fCmdLock);
+    uint64_t ns;
+    *slotWaits = fSlotWaits;
+    absolutetime_to_nanoseconds(fSlotWaitAbs, &ns);
+    *slotWaitUs = ns / 1000;
+    *releaseWaits = fReleaseWaits;
+    absolutetime_to_nanoseconds(fReleaseWaitAbs, &ns);
+    *releaseWaitUs = ns / 1000;
+    IOLockUnlock(fCmdLock);
+}
+
 // ---- Interrupts -----------------------------------------------------------------------------
 
 bool VirtioGPUDevice::setupInterrupts()
@@ -996,14 +1025,20 @@ bool VirtioGPUDevice::waitRelease(volatile UInt32 *busy)
     uint64_t t0 = mach_absolute_time(), timeout;
     nanoseconds_to_absolutetime(5000000000ULL, &timeout);
     IOLockLock(fCmdLock);
+    fReleaseWaits++;
     while (*busy) {
         drainControlLocked(false);
         if (!*busy || mach_absolute_time() - t0 > timeout)
             break;
+        // The buffers come back with the command's reply, which may wait for QEMU's next
+        // look at its fences: notify every 0.5 ms, as in command()'s wait for a slot.
         uint64_t deadline;
-        clock_interval_to_deadline(fIntEnabled ? 20 : 1, kMillisecondScale, &deadline);
-        IOLockSleepDeadline(fCmdLock, (void *)busy, deadline, THREAD_UNINT);
+        clock_interval_to_deadline(kRingWaitUs, kMicrosecondScale, &deadline);
+        if (IOLockSleepDeadline(fCmdLock, (void *)busy, deadline, THREAD_UNINT) ==
+            THREAD_TIMED_OUT)
+            *fQueue[0].notify = fQueue[0].index;
     }
+    fReleaseWaitAbs += mach_absolute_time() - t0;
     bool released = !*busy;
     IOLockUnlock(fCmdLock);
     return released;

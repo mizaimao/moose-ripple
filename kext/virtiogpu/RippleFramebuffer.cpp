@@ -316,6 +316,13 @@ void RippleFramebuffer::refreshAction(OSObject *owner, IOTimerEventSource *sende
         fb->setProperty("RippleSlowestCommandMicroseconds", slowUs, 32);
         fb->setProperty("RippleSlowestCommandType", slowType, 32);
         fb->setProperty("RippleCommandsOver100ms", over, 32);
+        uint32_t slotWaits, releaseWaits;
+        uint64_t slotUs, releaseUs;
+        fb->fDev->ringWaitStats(&slotWaits, &slotUs, &releaseWaits, &releaseUs);
+        fb->setProperty("RippleSlotFullWaits", slotWaits, 32);        // since load
+        fb->setProperty("RippleSlotFullWaitMicroseconds", slotUs, 64);
+        fb->setProperty("RippleReleaseWaits", releaseWaits, 32);
+        fb->setProperty("RippleReleaseWaitMicroseconds", releaseUs, 64);
         uint32_t ints, byInt, byPoll;
         fb->fDev->interruptStats(&ints, &byInt, &byPoll);
         fb->setProperty("RippleInterrupts", ints, 32);

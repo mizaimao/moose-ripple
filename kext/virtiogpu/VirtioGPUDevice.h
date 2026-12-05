@@ -36,6 +36,8 @@ public:
     uint32_t getCapset(uint32_t id, uint32_t version, void *buf, uint32_t size);
 
     // Slowest control command since the last call (for diagnostics), in microseconds.
+    void ringWaitStats(uint32_t *slotWaits, uint64_t *slotWaitUs, uint32_t *releaseWaits,
+                       uint64_t *releaseWaitUs);
     void takeSlowest(uint32_t *us, uint32_t *type, uint32_t *over100ms);
     // Completion counts: interrupts taken, commands completed from the interrupt, by polling.
     void interruptStats(uint32_t *ints, uint32_t *byInt, uint32_t *byPoll) const
@@ -103,7 +105,8 @@ protected:
 
 private:
     enum { kNumBars = 6, kCtrlQueueSize = 64, kCursorSlots = 16,
-           kSlots = 16, kSlotReq = 4096, kSlotResp = 4096 };   // in-flight control commands
+           kSlots = 16, kSlotReq = 4096, kSlotResp = 4096,   // in-flight control commands
+           kRingWaitUs = 500 };   // notify interval while waiting for ring room
 
     struct Queue {
         ripple_vq                 vq;
@@ -124,6 +127,8 @@ private:
     volatile UInt32 fLastCtx;             // context of the last submit (for sync(0))
     uint64_t fSlowestAbs;               // slowest command (absolute time) and its type
     uint32_t fSlowestType, fOver100ms, fAsyncFailed;
+    uint32_t fSlotWaits, fReleaseWaits;    // ring waits since load (ringWaitStats)
+    uint64_t fSlotWaitAbs, fReleaseWaitAbs;
     bool     fAsync;
     bool     fQueueCreates;
     void    *fKickCall;                  // thread_call_t; 0: queued commands kick inline
