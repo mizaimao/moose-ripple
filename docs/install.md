@@ -213,6 +213,12 @@ shows up as `Intel virgl OpenGL Engine`: UTM doesn't pass on the GPU's name, and
 uses the GPU for renderer names it knows. Install with `sudo sh install.sh --hwcursor` (step 4):
 with Quartz Extreme on, UTM shows the pointer only as a hardware cursor.
 
+If a boot stops after `mig_table_max_displ = 73` with nothing more on the screen, the kernel has
+panicked early because the emulated CPU clock runs at exactly 1 GHz (KI-9 in
+[known-issues.md](known-issues.md)). The OpenCore disk from the release patches this; an OpenCore
+disk made before 2026-11-12 (copied from an older VM, say) doesn't. Use the release's disk, or
+stop the VM and start it again: each boot measures the clock anew, and most boots come up.
+
 The first boots are slow under emulation: Spotlight indexes the disk (`mds` and `mdworker`, about
 145% CPU) and the kext cache is rebuilt. In a test VM, `sudo mdutil -a -i off` stops the indexing.
 
@@ -271,7 +277,7 @@ no driver for UTM's USB 3.0 bus):
 ```
 
 In eleven UTM boots with the USB audio device, one panicked early in the boot; the cause isn't
-known.
+known. A guess, not checked: KI-9, the slow-clock panic described in the UTM section above.
 
 ## 3. Prepare Snow Leopard
 

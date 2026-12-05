@@ -189,6 +189,18 @@ for a slow TSC, so the kernel panics. Our drivers aren't loaded yet at that poin
 ([boot/opencore/README.md](../boot/opencore/README.md#kernel-patches-1068)). Rebuild the boot
 disk (`boot/opencore/build.sh`) to get them. Chameleon has no equivalent.
 
+**Seen again on 2026-12-05 with an old boot disk.** A UTM VM made from a copy of a VM set up on
+2026-11-10, before the fix, had an OpenCore disk without the two patches. 5 of 13 boots
+panicked; the kernel's `tscFreq` (read from guest memory) was below 1,000,067,800 Hz on
+exactly those boots (lowest 1,000,017,428). With a disk built from the current
+`boot/opencore`, 8 of 8 boots came up, two of them with a TSC below the old threshold
+(1,000,050,220 and 1,000,051,396 Hz), and the guest clock kept time.
+
+- **Check:** the disk's `EFI/OC/config.plist` has two `Kernel > Patch` entries whose comments
+  start with `10.6.8 rtclock` and `10.6.8 commpage`. The release's OpenCore disk has them.
+- **Workaround on an old disk:** stop the VM and start it again; each boot measures the TSC anew,
+  and in our tests about two boots in three came up.
+
 ## KI-10: A wrong SMC key looks like a network hang
 
 No GitHub issue: a setup pitfall, not a bug.
@@ -435,3 +447,37 @@ them. `gl-feature-check msaa` and `gl-feature-check auxdepth` check both.
 
 **Left.** `glReadPixels` of depth or stencil values while the read buffer is an auxiliary
 buffer with its own returns the drawable's values (counted as a skip; no program known).
+
+## KI-21: In UTM, Real Racing 2 shows a black screen for many minutes at start
+
+GitHub issue: [#342](https://github.com/mizaimao/moose-ripple/issues/342). Found on 2026-12-05.
+
+**Symptom.** Under UTM on Apple silicon, Real Racing 2 (1.1.2) starts with a black window and
+takes a very long time to reach its menu; in our test it hadn't after 15 minutes.
+
+**Cause: the intro movie.** The game plays `Contents/Resources/intro.mp4` (46 s, 1280x720
+H.264 at 17 Mbit/s) through QuickTime and draws nothing until QuickTime reports that the movie
+has ended (a sample of the game shows its draw routine checking `fmMovieViewController
+isPlaying`). The game is 64-bit, so QuickTime plays the movie in its helper `QTKitServer`; under
+emulation that helper used about a third of one CPU and didn't finish. Not our drivers' loading:
+- With the intro replaced by a 1-second clip of it, the game reached its menu in about 120 s
+  (about 90 s of it loading at full CPU) and drew it at 60 frames/s.
+- QuickTime Player alone plays the same file in real time in the same guest.
+- Why the movie stalls in `QTKitServer` is not known yet.
+
+**Workaround.** Keep the original and put a 1-second clip of it in its place, made on the Mac
+with ffmpeg (Homebrew):
+
+```
+cd "Real Racing 2.app/Contents/Resources"
+mv intro.mp4 intro-original.mp4
+ffmpeg -i intro-original.mp4 -t 1 -c:v libx264 -profile:v main -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart intro.mp4
+```
+
+Without any `intro.mp4` the game crashes at start. Escape or a click doesn't skip the movie.
+
+**Sound.** Recorded with QEMU's `wav` audio backend and our virtio-sound driver (Sound in
+[install.md](install.md)): 60 s of menu music had no gaps. While the game loaded at full CPU,
+the recording had 8 short silent holes (17 to 350 ms), so loading may still break the sound.
+The stutter reported in #342 was with UTM's USB audio device and Core Audio, which this check doesn't
+cover.
