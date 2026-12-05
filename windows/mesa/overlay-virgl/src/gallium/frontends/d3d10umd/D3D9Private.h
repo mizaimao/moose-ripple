@@ -207,6 +207,12 @@ struct D3D9Device
       bool fog;
    } position_t_vs_key;
    void *position_t_vs;
+   /* Frames in flight (D3D9LimitFramesInFlight): RIPPLE_FRAME_LATENCY, read at the first
+    * Present; the fences of the last frames, the oldest waited for before the next goes. */
+   bool frame_latency_read;
+   unsigned frame_latency;
+   unsigned frame_fence_next;
+   struct pipe_fence_handle *frame_fences[4];
    HANDLE render_targets[4];
    UINT render_target_subresources[4];
    HANDLE depth_stencil;

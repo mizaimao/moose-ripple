@@ -2812,6 +2812,31 @@ D3D9DrawDump(D3D9Device *device)
 }
 #endif
 
+/* At most frame_latency frames on their way to the host: before Present returns, the frame that
+ * many Presents ago is waited for. Without a limit a program queues frames as fast as it can
+ * make them until Windows holds a Present back, then waits there for several at once: frames
+ * come in bursts (3DMark03's Pixel Shader 2.0 test: most a fraction of a millisecond apart,
+ * every few a wait of several). RIPPLE_FRAME_LATENCY: 0 is no limit, 1 to 4 frames. */
+static void
+D3D9LimitFramesInFlight(D3D9Device *device)
+{
+   if (!device->frame_latency_read) {
+      const char *value = getenv("RIPPLE_FRAME_LATENCY");
+      device->frame_latency = value ? MIN2((unsigned)atoi(value), ARRAYSIZE(device->frame_fences)) : 0;
+      device->frame_latency_read = true;
+   }
+   if (!device->frame_latency || !device->pipe || !device->screen)
+      return;
+   struct pipe_screen *screen = device->screen;
+   struct pipe_fence_handle **slot = &device->frame_fences[device->frame_fence_next];
+   if (*slot) {
+      screen->fence_finish(screen, NULL, *slot, OS_TIMEOUT_INFINITE);
+      screen->fence_reference(screen, slot, NULL);
+   }
+   device->pipe->flush(device->pipe, slot, 0);
+   device->frame_fence_next = (device->frame_fence_next + 1) % device->frame_latency;
+}
+
 static HRESULT
 D3D9FlushFrontbuffer(D3D9Device *device, D3D9Resource *src_resource,
                      UINT src_subresource_index, D3DKMT_HANDLE dst_allocation,
@@ -2917,6 +2942,7 @@ D3D9FlushFrontbuffer(D3D9Device *device, D3D9Resource *src_resource,
                                      0,
                                      NULL);
    pipe_resource_reference(&resolved, NULL);
+   D3D9LimitFramesInFlight(device);
    return present_info.status;
 }
 

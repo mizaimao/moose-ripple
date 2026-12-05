@@ -169,10 +169,11 @@ D3D9TimesReport(uint64_t now)
       unsigned slow = 0;
       for (unsigned i = 0; i < 256; ++i)
          slow += d3d9_frame_ticks[i] > 2 * t[128];
-      ripple_logf("  frame times: shortest %.3f, tenth %.3f, median %.3f, ninetieth %.3f, longest %.3f ms; "
-                  "%u frames over twice the median; inside Present: median %.3f, ninetieth %.3f, longest %.3f ms",
-                  t[0] * per_tick, t[25] * per_tick, t[128] * per_tick, t[230] * per_tick, t[255] * per_tick,
-                  slow, p[128] * per_tick, p[230] * per_tick, p[255] * per_tick);
+      ripple_logf("  frame times: shortest %.3f, tenth %.3f, median %.3f, ninetieth %.3f, 99th %.3f, longest %.3f ms; "
+                  "%u frames over twice the median; inside Present: median %.3f, ninetieth %.3f, 99th %.3f, longest %.3f ms",
+                  t[0] * per_tick, t[25] * per_tick, t[128] * per_tick, t[230] * per_tick, t[253] * per_tick,
+                  t[255] * per_tick, slow, p[128] * per_tick, p[230] * per_tick, p[253] * per_tick,
+                  p[255] * per_tick);
    }
    for (unsigned i = 0; i < D3D9_TIMED_CALLBACKS; ++i) {
       D3D9TimeStat *s = &d3d9_time_callbacks[i];

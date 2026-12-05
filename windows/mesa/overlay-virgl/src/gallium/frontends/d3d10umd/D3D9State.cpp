@@ -1606,6 +1606,9 @@ D3D9DestroyDevice(HANDLE hDevice)
    D3D9DestroyGeneratedShaders(device);
    for (UINT i = 0; i < ARRAYSIZE(device->null_textures); ++i)
       pipe_resource_reference(&device->null_textures[i], NULL);
+   for (UINT i = 0; i < ARRAYSIZE(device->frame_fences); ++i)
+      if (device->frame_fences[i] && device->screen)
+         device->screen->fence_reference(device->screen, &device->frame_fences[i], NULL);
    if (device->pipe)
       device->pipe->destroy(device->pipe);
    if (device->screen)
