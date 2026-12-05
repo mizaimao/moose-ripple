@@ -52,6 +52,7 @@ typedef struct RB2K_IMAGE {
     BOOLEAN defined, hasSurface, uniform;
     ULONG color;
     BOOLEAN frameFailed;
+    ULONG fencedAt;         /* 1 + the present count at this image's last fenced frame end */
     BOOLEAN depth16;
     BOOLEAN stencil8;       /* a depth image of 24 bits with 8 of stencil (with depth16 set) */
     struct RB2K_IMAGE *depthBuffer, *depthOwner;
@@ -241,6 +242,7 @@ typedef struct {
     /* The image whose whole readback staging holds for further presents;
      * zero once staging or any image may have changed. */
     ULONG presentCache;
+    ULONG presentCount;     /* DirectDraw presents so far */
     ULONG imageSamples;                 /* draws that sampled a render target texture */
     RB2K_DMA_SEGMENT rvdStaging[RB2K_RVD_SEGMENTS];
     ULONG rvdContexts;
@@ -382,6 +384,7 @@ ULONG *rb_gpu_frame_reserve(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_IMAGE *
 BOOLEAN rb_gpu_frame_words(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_IMAGE *image,
                            const ULONG *words, ULONG count);
 BOOLEAN rb_gpu_frame_flush(RB2K_GPU *gpu, RB2K_GPU_RESULT *result);
+BOOLEAN rb_gpu_frame_close(RB2K_GPU *gpu, RB2K_GPU_RESULT *result);
 BOOLEAN rb_gpu_d7_draw(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_IMAGE *image,
                        const RB2K_D3D7_DRAW *draw, const RB2K_TEXTURE *texture, const RB2K_TEXTURE *texture1);
 BOOLEAN rb_gpu_d7_valid(const RB2K_D3D7_DRAW *draw);
