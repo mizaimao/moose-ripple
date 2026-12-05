@@ -40,6 +40,9 @@ public:
     // or a 16-bit word. Returns true if what is shown has to change.
     bool setTable(uint32_t channelCount, uint32_t dataCount, uint32_t dataWidth, const void *data);
     bool active() const { return !fIdentity; }
+    // One value through the table: channel 0 red, 1 green, 2 blue (the pointer's picture, which
+    // the host draws itself and so never passes through draw()).
+    uint8_t map(unsigned channel, uint8_t v) const { return fTable[channel][v]; }
 
     // Draw region r of resource `src` (srcWidth x srcHeight, virgl format number, `top`: its
     // rows run top first, as a 2D resource's do) through the table. Returns the image to scan

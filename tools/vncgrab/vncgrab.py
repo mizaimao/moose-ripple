@@ -8,6 +8,7 @@
 # Runs on dev.lan in the repo's .venv; scripts/screen-vnc.sh connects its stdin/stdout to
 # `qm vncproxy` on the rig (the web console's path), which sets that one-off password on the
 # VM's VNC server for 30 seconds. RFB 3.8, VNC authentication, raw encoding.
+# VNCGRAB_CURSOR=1: also ask for the pointer's picture and print a line about each one sent.
 import os
 import struct
 import sys
@@ -124,8 +125,32 @@ def handshake(c, password):
     c.read(struct.unpack(">I", c.read(4))[0])     # desktop name
     # SetPixelFormat: 32 bpp, depth 24, little-endian, true colour, R/G/B at 16/8/0.
     c.write(struct.pack(">BxxxBBBBHHHBBBxxx", 0, 32, 24, 0, 1, 255, 255, 255, 16, 8, 0))
-    c.write(struct.pack(">BxHii", 2, 2, 0, -223))  # encodings: Raw, DesktopSize
+    if os.environ.get("VNCGRAB_CURSOR"):
+        # ...and Cursor: QEMU then sends the pointer's picture as the guest set it (the host
+        # draws the pointer, so no frame holds it). frame() prints what it gets.
+        c.write(struct.pack(">BxHiii", 2, 3, 0, -223, -239))
+    else:
+        c.write(struct.pack(">BxHii", 2, 2, 0, -223))  # encodings: Raw, DesktopSize
     return w, h
+
+
+def cursor_report(hot_x, hot_y, cw, ch, pixels, mask):
+    """One line on stderr about a pointer picture: the mean and the brightest blue, green and
+    red over the pixels its mask shows."""
+    n, total, top = 0, [0, 0, 0], [0, 0, 0]
+    stride = (cw + 7) // 8
+    for y in range(ch):
+        for x in range(cw):
+            if mask[y * stride + x // 8] & (0x80 >> (x % 8)):
+                n += 1
+                for k in range(3):
+                    v = pixels[(y * cw + x) * 4 + k]
+                    total[k] += v
+                    top[k] = max(top[k], v)
+    mean = ["%.1f" % (t / n) if n else "-" for t in total]
+    print("pointer %dx%d, hot spot %d,%d: %d pixels shown; mean red %s green %s blue %s; "
+          "brightest red %d green %d blue %d" % (cw, ch, hot_x, hot_y, n, mean[2], mean[1], mean[0],
+                                                 top[2], top[1], top[0]), file=sys.stderr)
 
 
 def frame(c, w, h, y0=0, rows=0):
@@ -138,22 +163,27 @@ def frame(c, w, h, y0=0, rows=0):
         t = c.read(1)[0]
         if t == 0:
             nrect = struct.unpack(">xH", c.read(3))[0]
-            resized = False
+            resized = drawn = False
             for _ in range(nrect):
                 x, y, rw, rh, enc = struct.unpack(">HHHHi", c.read(12))
                 if enc == -223:
                     w, h, resized = rw, rh, True
                     fb = bytearray(w * h * 4)
                     continue
+                if enc == -239:                   # the pointer's picture and its mask
+                    cursor_report(x, y, rw, rh, c.read(rw * rh * 4), c.read((rw + 7) // 8 * rh))
+                    continue
                 if enc != 0:
                     raise RuntimeError("unexpected encoding %d" % enc)
+                drawn = True
                 data = c.read(rw * rh * 4)
                 for row in range(rh):
                     o = ((y + row) * w + x) * 4
                     fb[o:o + rw * 4] = data[row * rw * 4:(row + 1) * rw * 4]
-            if not resized:
+            if resized:
+                c.write(struct.pack(">BBHHHH", 3, 0, 0, 0, w, h))
+            elif drawn:                           # (an update with only a pointer: keep waiting)
                 return w, h, fb
-            c.write(struct.pack(">BBHHHH", 3, 0, 0, 0, w, h))
         elif t == 1:                              # SetColourMapEntries
             ncol = struct.unpack(">xHH", c.read(5))[1]
             c.read(ncol * 6)

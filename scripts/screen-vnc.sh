@@ -7,6 +7,8 @@
 #                     (raw 1280x800 is 4 MB a frame), saved as OUT-00.png..OUT-11.png. The
 #                     connection takes about 1.5 s to set up: start it that long before the
 #                     event (e.g. in the background, then click with scripts/qmp-input.sh).
+# VNCGRAB_CURSOR=1: also print a line about each pointer picture QEMU sends (the host draws
+# the pointer, so no frame holds it): its size, mean and brightest colour.
 # The client, tools/vncgrab/vncgrab.py, runs on dev.lan in the repo's .venv (standard library
 # only). This script joins its stdin/stdout to `qm vncproxy` on the rig through a FIFO here,
 # with a one-off random VNC password that Proxmox expires after 30 s. Nothing runs or is
@@ -32,7 +34,7 @@ trap 'rm -f "$fifo"' EXIT
 
 scp -q $SSH_OPTS "$ROOT/tools/vncgrab/vncgrab.py" "$DEV:/tmp/$tag.py"
 ssh "$RETRO" "LC_PVE_TICKET=$pw qm vncproxy $VMID" <"$fifo" |
-    ssh $SSH_OPTS "$DEV" "mkdir -p /tmp/$tag.d && VNC_PASSWORD=$pw ~/Projects/moose-ripple/.venv/bin/python -I /tmp/$tag.py -n $n -i $i /tmp/$tag.d/f.png" >"$fifo"
+    ssh $SSH_OPTS "$DEV" "mkdir -p /tmp/$tag.d && VNC_PASSWORD=$pw VNCGRAB_CURSOR=${VNCGRAB_CURSOR:-} ~/Projects/moose-ripple/.venv/bin/python -I /tmp/$tag.py -n $n -i $i /tmp/$tag.d/f.png" >"$fifo"
 if [ "$n" = 1 ]; then
     ssh $SSH_OPTS "$DEV" "cat /tmp/$tag.d/f.png; rm -rf /tmp/$tag.d /tmp/$tag.py" >"$out.tmp"
     mv "$out.tmp" "$out"

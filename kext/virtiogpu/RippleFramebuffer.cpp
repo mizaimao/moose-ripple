@@ -140,6 +140,10 @@ bool RippleFramebuffer::start(IOService *provider)
                      kCursorSize * kCursorSize * 4, 0xFFFFFFFFFFFFF000ULL);
     if (!fCursorMem || fCursorMem->prepare() != kIOReturnSuccess)
         goto fail;
+    fCursorOrig = (UInt8 *)IOMalloc(kCursorSize * kCursorSize * 4);
+    fCursorImageLock = IOLockAlloc();
+    if (!fCursorOrig || !fCursorImageLock)
+        goto fail;
 
     if (!fGamma.init(fDev))
         LOG("no memory for the gamma commands; gamma tables will not be applied");
@@ -347,6 +351,8 @@ void RippleFramebuffer::free()
     if (fDev)        fDev->release();
     if (fVRAM)       { fVRAM->complete();      fVRAM->release(); }
     if (fCursorMem)  { fCursorMem->complete(); fCursorMem->release(); }
+    if (fCursorOrig) IOFree(fCursorOrig, kCursorSize * kCursorSize * 4);
+    if (fCursorImageLock) IOLockFree(fCursorImageLock);
     if (fShadow)     fShadow->release();
     super::free();
 }
@@ -560,10 +566,13 @@ IOReturn RippleFramebuffer::setCursorImage(void *cursorImage)
         IOFree(tmp, bytes);
         return kIOReturnUnsupported;
     }
-    UInt8 *dst = (UInt8 *)fCursorMem->getBytesNoCopy();
+    IOLockLock(fCursorImageLock);
+    UInt8 *dst = fCursorOrig;
     bzero(dst, bytes);
     for (UInt32 y = 0; y < info.cursorHeight; y++)
         memcpy(dst + y * kCursorSize * 4, tmp + y * info.cursorWidth * 4, info.cursorWidth * 4);
+    fCursorHave = true;
+    IOLockUnlock(fCursorImageLock);
     IOFree(tmp, bytes);
     if (fCursorLogs < 3) {
         fCursorLogs++;
@@ -573,12 +582,36 @@ IOReturn RippleFramebuffer::setCursorImage(void *cursorImage)
     fCursorHotX = info.cursorHotSpotX;
     fCursorHotY = info.cursorHotSpotY;
 
+    sendCursorImage();
+    return kIOReturnSuccess;
+}
+
+// The host draws the pointer over the scanout, so the gamma image never holds it: its picture
+// goes through the table here, at each new picture and each new table (a fade to black left
+// the pointer bright, issue 89). Colour bytes are mapped as they are; alpha stays.
+void RippleFramebuffer::sendCursorImage()
+{
+    if (!fCursorRes || !fCursorHave)
+        return;
+    IOLockLock(fCursorImageLock);
+    UInt8 *dst = (UInt8 *)fCursorMem->getBytesNoCopy();
+    const IOByteCount bytes = kCursorSize * kCursorSize * 4;
+    if (fGamma.active()) {
+        for (IOByteCount i = 0; i < bytes; i += 4) {       // blue, green, red, alpha
+            dst[i] = fGamma.map(2, fCursorOrig[i]);
+            dst[i + 1] = fGamma.map(1, fCursorOrig[i + 1]);
+            dst[i + 2] = fGamma.map(0, fCursorOrig[i + 2]);
+            dst[i + 3] = fCursorOrig[i + 3];
+        }
+    } else {
+        memcpy(dst, fCursorOrig, bytes);
+    }
     VirtioGPUDevice::Rect r = { 0, 0, kCursorSize, kCursorSize };
     fDev->transferToHost2D(fCursorRes, r, 0);
+    IOLockUnlock(fCursorImageLock);
     fCursorShown = false;              // the next showCursor() sends UPDATE_CURSOR
     if (fCursorVisible)
         showCursor();
-    return kIOReturnSuccess;
 }
 
 void RippleFramebuffer::showCursor()
@@ -697,6 +730,7 @@ IOReturn RippleFramebuffer::gammaAction(OSObject *owner, void *argp, void *, voi
         fb->fGammaPublished = fb->fGamma.active();
         fb->setProperty("RippleGammaTable", fb->fGammaPublished ? "applied" : "identity");
     }
+    fb->sendCursorImage();
     if (!fb->fEnabled)
         return kIOReturnSuccess;
     // Draw through the new table, or, with the identity, put the frame itself back.

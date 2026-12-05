@@ -42,6 +42,14 @@ showing), drawn through the table by a small virgl context of the driver's own, 
 again whenever that picture or the table changes. It needs a host with virgl; on a 2D-only
 host `setGammaTable` answers "unsupported", as before.
 
+The pointer is not in that image: the host draws it over the screen from the picture the
+cursor queue gave it. So the driver keeps the picture as Mac OS X set it and sends it through
+the table again each time the picture or the table changes (colour bytes mapped, alpha kept;
+issue 89: a fade to black left the pointer bright). `VNCGRAB_CURSOR=1 scripts/screen-vnc.sh`
+prints the pointer picture QEMU holds, its mean and brightest colour. Checked on VM 210
+(2026-12-04): brightest 255 with no table, 76 held at 30%, 0 held at 0% (the screen 0 too),
+255 again after; main's kext kept 255 under the 30% table.
+
 `ioreg -c RippleFramebuffer -l | grep RippleGammaTable` says `identity` or `applied`. After a
 normal boot it is `identity`.
 

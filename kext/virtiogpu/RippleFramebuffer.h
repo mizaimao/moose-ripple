@@ -74,6 +74,9 @@ class RippleFramebuffer : public IOFramebuffer
     SInt32   fCursorX, fCursorY;
     uint32_t fCursorHotX, fCursorHotY;   // hot spot of the current image
     uint32_t fCursorLogs;
+    UInt8   *fCursorOrig;        // the pointer's picture as Mac OS X gave it; fCursorMem holds
+    IOLock  *fCursorImageLock;   // it through the gamma table (the host draws the pointer)
+    bool     fCursorHave;
 
     bool  buildModes(uint32_t prefW, uint32_t prefH);
     bool  validMode(IODisplayModeID m) const { return m >= 1 && m <= (IODisplayModeID)fModeCount; }
@@ -90,6 +93,7 @@ class RippleFramebuffer : public IOFramebuffer
     static IOReturn probeAction(OSObject *owner, void *row, void *, void *, void *);
     bool  gammaPresent();        // what is on the display, drawn through the gamma table
     void  showCursor();
+    void  sendCursorImage();     // fCursorOrig through the gamma table, to the host
     void  publishCapsets();     // host GPU capability sets into the registry (diagnostics)
 
 public:
