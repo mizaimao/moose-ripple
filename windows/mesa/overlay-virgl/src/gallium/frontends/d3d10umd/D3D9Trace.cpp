@@ -132,10 +132,14 @@ D3D9TimesReport(uint64_t now)
    /* The tick clock is what timeGetTime, Sleep and most games go by. It moves with the timer
     * interrupts, so it falls behind the performance counter when the host delivers them late. */
    const DWORD tick = GetTickCount();
+   /* the wall clock at the end of the window, UTC: to match the lines with samples taken on the host */
+   SYSTEMTIME wall;
+   GetSystemTime(&wall);
    ripple_logf("times over %u frames: %.2f ms a frame, %.2f ms of it inside the driver; "
-               "the tick clock moved %.0f%% of that time",
+               "the tick clock moved %.0f%% of that time; ended %02u:%02u:%02u.%03u UTC",
                d3d9_time_frames, ms / frames, inside * per_tick / frames,
-               ms > 0 ? (double)(tick - d3d9_time_window_tick) * 100.0 / ms : 0.0);
+               ms > 0 ? (double)(tick - d3d9_time_window_tick) * 100.0 / ms : 0.0,
+               wall.wHour, wall.wMinute, wall.wSecond, wall.wMilliseconds);
    /* the largest first; a few lines say where the time is */
    for (unsigned pass = 0; pass < 2; ++pass) {
       bool shown[400] = {};
