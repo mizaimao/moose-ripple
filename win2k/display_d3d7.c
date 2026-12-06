@@ -2420,6 +2420,11 @@ static HRESULT triangles(D7_CONTEXT *c, LPD3DNTHAL_DRAWPRIMITIVES2DATA a, ULONG 
         (!d3d7_stages(c) || cube_stages(c, 3, FALSE) || cube_stages(c, 3, TRUE) || sized_points(c, p) ||
          missing_texture_differs(c)))
         return shader_triangles(c, p);
+    /* So do object-space triangles that can be drawn from host buffers (ff_host_draw): their
+     * vertices stay on the host instead of being copied a triangle at a time. */
+    if (p->stream && !c->pixelShader && p->host && d->ffHost && per == 3 && c->shade != D3DSHADE_FLAT &&
+        !p->gathered && !c->streamUser && (p->fvf & D3DFVF_POSITION_MASK) && (p->fvf & D3DFVF_POSITION_MASK) != D3DFVF_XYZRHW)
+        return shader_triangles(c, p);
     /* Two stages are drawn; a third one counts as the stage-one skip. */
     if (st->colorOp != D3DTOP_DISABLE && st1->colorOp != D3DTOP_DISABLE && c->stages[2].colorOp != D3DTOP_DISABLE) {
         skip(c, RB2K_D7_SKIP_STAGE1, p->primitives);
