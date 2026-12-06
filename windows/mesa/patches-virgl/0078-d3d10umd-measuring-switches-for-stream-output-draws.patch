@@ -1,10 +1,12 @@
-d3d10umd: measuring switch RIPPLE_NOVIEW for draws with no pixel shader and no views
+d3d10umd: measuring switches RIPPLE_NOVIEW and RIPPLE_SOCOUNT for stream output draws
 
-Not for merging as it is: a measuring switch, off unless RIPPLE_NOVIEW is set in the process
-environment. Draws with no pixel shader, no render target and no depth view (stream output
+Not for merging as it is: measuring switches, off unless set in the process environment.
+RIPPLE_NOVIEW: draws with no pixel shader, no render target and no depth view (stream output
 passes) while no occlusion query counts samples: 1 binds the rasterizer state with
 rasterizer_discard (Direct3D 10 does no pixel work there; the host rasterized them over the
 8192x8192 framebuffer of patch 0072), 2 drops them (a ceiling only).
+RIPPLE_SOCOUNT=0: draws with stream output targets are not counted for DrawAuto (no query
+read at once, so no wait for the host; DrawAuto then draws nothing).
 
 ---
 --- a/src/gallium/frontends/d3d10umd/State.h
@@ -96,7 +98,22 @@ rasterizer_discard (Direct3D 10 does no pixel work there; the host rasterized th
  
 --- a/src/gallium/frontends/d3d10umd/Draw.cpp
 +++ b/src/gallium/frontends/d3d10umd/Draw.cpp
-@@ -485,6 +485,41 @@
+@@ -67,7 +67,13 @@
+    {
+       struct pipe_context *pipe = pDevice->pipe;
+ 
+-      if (!pDevice->so_count) {
++      /* measuring switch RIPPLE_SOCOUNT=0: no count and no wait (DrawAuto then draws 0) */
++      static int count = -1;
++      if (count < 0) {
++         const char *v = getenv("RIPPLE_SOCOUNT");
++         count = v ? atoi(v) : 1;
++      }
++      if (!pDevice->so_count || !count) {
+          return;
+       }
+       query = pipe->create_query(pipe, PIPE_QUERY_PRIMITIVES_EMITTED, 0);
+@@ -485,7 +491,42 @@
           }
           pipe->bind_rasterizer_state(pipe, handle);
           pDevice->rasterizer_clip = planes;
@@ -123,7 +140,7 @@ rasterizer_discard (Direct3D 10 does no pixel work there; the host rasterized th
 +      bool views = false;
 +      for (unsigned i = 0; i < pDevice->fb.nr_cbufs; ++i) {
 +         views = views || pDevice->fb.cbufs[i] != NULL;
-+      }
+       }
 +      if (!views && noview >= 2) {
 +         pDevice->noview_skip = true;
 +      } else if (!views) {
@@ -135,10 +152,11 @@ rasterizer_discard (Direct3D 10 does no pixel work there; the host rasterized th
 +         }
 +         pipe->bind_rasterizer_state(pipe, rs->discard_handle);
 +         pDevice->rasterizer_clip = ~0u;   /* the next draw binds its own state again */
-       }
++      }
     }
  }
-@@ -534,6 +569,9 @@
+ 
+@@ -534,6 +575,9 @@
     Device *pDevice = CastDevice(hDevice);
  
     ResolveState(pDevice);
@@ -148,7 +166,7 @@ rasterizer_discard (Direct3D 10 does no pixel work there; the host rasterized th
     SoCount so_count(pDevice);
     DrawTrace trace(pDevice, "Draw", VertexCount, 1);
  
-@@ -582,6 +620,9 @@
+@@ -582,6 +626,9 @@
     }
  
     ResolveState(pDevice);
@@ -158,7 +176,7 @@ rasterizer_discard (Direct3D 10 does no pixel work there; the host rasterized th
     SoCount so_count(pDevice);
     DrawTrace trace(pDevice, "DrawIndexed", IndexCount, 1);
  
-@@ -630,6 +671,9 @@
+@@ -630,6 +677,9 @@
     }
  
     ResolveState(pDevice);
@@ -168,7 +186,7 @@ rasterizer_discard (Direct3D 10 does no pixel work there; the host rasterized th
     SoCount so_count(pDevice);
     DrawTrace trace(pDevice, "DrawInstanced", VertexCountPerInstance, InstanceCount);
  
-@@ -687,6 +731,9 @@
+@@ -687,6 +737,9 @@
     }
  
     ResolveState(pDevice);
@@ -178,7 +196,7 @@ rasterizer_discard (Direct3D 10 does no pixel work there; the host rasterized th
     SoCount so_count(pDevice);
     DrawTrace trace(pDevice, "DrawIndexedInstanced", IndexCountPerInstance, InstanceCount);
  
-@@ -746,6 +793,9 @@
+@@ -746,6 +799,9 @@
     }
  
     ResolveState(pDevice);
