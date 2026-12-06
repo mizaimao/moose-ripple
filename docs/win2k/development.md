@@ -3362,6 +3362,33 @@ flip. `d9full readback` checks every RGB pixel in eight changing frames per back
 with an offscreen render-target read between flips. Run the fullscreen checks with the test
 window in front.
 
+### Fixed-function triangles in object space
+
+A Direct3D 8 or 9 draw without a vertex shader whose positions are in object space (the
+card transforms and lights them) used to be unrolled in the display driver: `shader_triangles`
+copied the three vertices of every triangle into the command stream, and the miniport's
+fixed-function vertex shaders (`ps_vertex_text`, `ps_lit_text`) read them from the constant
+buffer by vertex number. 3DMark 2001 SE's High Polygon test drew 1.05 M triangles a frame that
+way: 261 MB of commands and 1,172 doorbell kicks a frame, 231 ms in the driver, 4.4 M
+triangles a second on nano.
+
+Such a draw of triangles, strips or fans now goes as transform 4 (`ff_host_draw` in
+`display_d3d7.c`): stream zero and the index buffer go to the host as for a vertex shader
+(`buffer_draw`), and the record carries an element word for each field the fixed-function
+shaders read (`RB2K_D8_FF_FIELDS`: position, diffuse, specular, normal, coordinate sets). The
+miniport (`ff_shader` in `gpu_triangle.c`) makes the same shaders with each field fetch reading
+the vertex input instead (a missing diffuse is white, a missing specular and normal zero, a
+missing coordinate set 0, 0, 0, 1), with the same constants, lights and outputs, so the pixel
+side does not change. Eight shaders and their vertex layouts are kept per colour context. The
+older two-stage path (`triangles`) hands such draws to `shader_triangles` too.
+
+Still copied: flat shading (the first vertex's colours), points and lines, draws from the
+application's memory, layouts that `ff_gather` reads from more than one stream, and a texture
+transform of a set with fewer than four coordinates (Direct3D puts a one after the last
+coordinate, the host's fetch 0, 0, 1). `RippleD3D8FfHost = 0` switches the path off. On
+nano (untimed) High Polygon went to 3.7 kicks and 185 KB a frame, 487 M triangles a second
+with one light and 228 M with eight; the pixel tests are unchanged.
+
 ### Streamed vertices are built in the draw queue
 
 3DMark03's CPU Test 2 streams 16 to 24 MB of transformed vertices a frame in 2,400 to 5,300
