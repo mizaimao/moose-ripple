@@ -216,6 +216,14 @@ the end and drew right, and on Windows 95 OSR2.5, where the Quake III demo ran t
 `+set net_noudp 1` (the VM had no network card; Quake III cannot start its own local game
 without one).
 
+On Windows 95 OSR2.5, a DirectDraw game requesting 16-bit colour can fail just after
+Windows starts. Change the desktop resolution in Display Properties, keeping the current
+colour depth, then switch back if desired. On the Iris Xe test host with the published
+0.6.2 files and DirectX 8.0a, changing from 640×480 to 800×600 and back at 32 bits
+made 640×480 at 16 bits available to DirectDraw. `ddtest restore` then entered that mode,
+lost and restored its surfaces, and flipped successfully. Restarting Windows can bring
+the problem back.
+
 On 2026-11-28, the 0.6.1 release files matched the disc on both a fresh Windows 98 SE
 installation and an upgraded guest. With DirectX 9.0c, both passed all 125 Direct3D 9
 hardware vertex processing cases, all 123 software vertex processing cases and all 51
@@ -250,7 +258,8 @@ Learnt in the 0.6.0 clean install (2026-11-26):
   Logic on that disk). Remove it and restart.
 - **DirectX 7 or later.** With the DirectX 6.1 that Windows 98 SE ships, DirectDraw gets no video
   memory or flips from the HAL (ddtest in software, also with `D3D8` = `"0"`), while OpenGL works.
-  Install DirectX 9.0c (December 2006) on 98 SE and Me, DirectX 7 or 8.1 on 95.
+  Install DirectX 9.0c (December 2006) on 98 SE and Me. On Windows 95, use DirectX 7
+  or DirectX 8.0a, the last runtime for that system.
 
 On Windows 95, the bundled IE4 installation supplies `MSVCRT.DLL` for OpenGL.
 Microsoft's DirectX 7 runtime also supplies that library and the Direct3D 7 and

@@ -104,8 +104,14 @@ DirectX 8.0a (51 of 52 on 2 December; the last case needs 8.1), and
 the Quake III Arena demo. Quake III needs a network adapter for its
 local game even when playing alone: on a Windows 95 VM without one it
 stops with "Disconnected from server" after loading the map. Give the
-VM a network card, or start it with +set net_noudp 1. Known there: a
-DirectDraw program's switch to a 16-bit mode fails (also with 0.6.1).
+VM a network card, or start it with +set net_noudp 1.
+
+If a DirectDraw game cannot switch to 16-bit colour after Windows 95
+starts, change the desktop resolution once while keeping the same colour
+depth. You can then switch back to the resolution you normally use.
+On the 32-bit desktop, changing from 640x480 to 800x600 and back let
+DirectDraw enter 640x480 at 16 bits and restore the game after Alt+Tab.
+Repeat the resolution change after restarting Windows if needed.
 
 Not tested: Direct3D 8 and 9 games (those paths have run benchmarks and
 tests only). Most games of the time have not been tried.
