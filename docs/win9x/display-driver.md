@@ -119,8 +119,17 @@ the GPU only while the mouse pointer is hidden, as games hide it (with the point
 frames go through GDI into the card's memory, where the software pointer lives). The first
 run of the test left the pointer on and saw no ramp; the test hides it now.
 
-Not checked yet: a Direct3D program that sets a ramp of its own (it goes through the same
-copy, which was seen asking for the ramp during 3DMark 2000), and Quake III.
+On Windows 95 OSR2.5 with DirectX 8.0a, a full-screen Direct3D 8 program cleared to RGB
+`20 40 60` and set its own ramp. The host displayed `20 40 60` with the identity,
+`40 80 c0` with the doubled ramp, and `20 40 60` after restoring the identity.
+Quake III Arena's demo001 set the same three sampled ramp entries to twice their
+identity values (clamped to 255) with one overbright bit. It left them at the
+identity with zero overbright bits and restored the desktop ramp on exit.
+
+The 0.6.2 driver omitted the full-screen gamma capability from Direct3D, so a game
+checking capabilities could hide its brightness control even though the ramp worked.
+The driver now reports primary-surface gamma to DirectDraw and full-screen gamma to
+Direct3D in the same modes where the display driver accepts it.
 
 ## Files
 

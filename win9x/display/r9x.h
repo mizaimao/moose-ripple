@@ -191,6 +191,7 @@ void dbg_hex(DWORD v);
 
 /* DirectDraw (ddraw16.c) */
 int  dd_escape(WORD function, LPVOID in, LPVOID out);
+WORD display_has_gamma(void);
 void dd_mode_set(DWORD lfb, DWORD vram, WORD width, WORD height, WORD bpp, WORD pitch);
 void dd_mode_lost(void);
 

@@ -8130,6 +8130,8 @@ static void d8_caps(RB_D3DCAPS8 *c)
        and without it refuses a device that asks for that interval. No present here waits for
        the vertical blank. */
     c->caps2 = RB_D3DCAPS2_CANRENDERWINDOWED | 0x00400000UL;
+    if (shared->hal.ddCaps[RDD_DWCAPS2] & RDD_CAPS2_PRIMARYGAMMA)
+        c->caps2 |= RDD_CAPS2_PRIMARYGAMMA;     /* D3DCAPS2_FULLSCREENGAMMA */
     c->presentationIntervals = RB_D3DPRESENT_INTERVAL_IMMEDIATE | RB_D3DPRESENT_INTERVAL_ONE;
     c->devCaps = hw->dwDevCaps & ~D3DDEVCAPS_FLOATTLVERTEX;
     c->primitiveMiscCaps = tri->dwMiscCaps | 0x80 |    /* D3DPMISCCAPS_COLORWRITEENABLE (colour_mask) */

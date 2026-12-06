@@ -39,7 +39,10 @@ typedef struct { rdd_u32 dwHALVersion, dwReserved1, dwReserved2; } RDD_VERSIONDA
 typedef struct { char szName[260]; char szEntryPoint[64]; rdd_u32 dwContext; } RDD_DRIVERDATA32;
 typedef struct { rdd_u32 dwSize, lpSetInfo, lpVidMemAlloc, lpVidMemFree; } RDD_DDRAWFNS;
 
-/* DDHALINFO, field for field; `ddCaps` (DDCORECAPS) is the DLL's business. */
+/* DDCORECAPS starts with dwSize, dwCaps and dwCaps2. The display driver updates the
+   primary gamma bit on every mode set. The 32-bit DLL fills in the remaining caps. */
+#define RDD_DWCAPS2 2
+#define RDD_CAPS2_PRIMARYGAMMA 0x00020000UL
 typedef struct {
     rdd_u32 dwSize;
     rdd_u32 lpDDCallbacks, lpDDSurfaceCallbacks, lpDDPaletteCallbacks;    /* 16:16 */
@@ -49,7 +52,7 @@ typedef struct {
     rdd_u32 pfSize, pfFlags, pfFourCC, pfRGBBitCount, pfRBitMask, pfGBitMask, pfBBitMask, pfAlphaMask;
     rdd_u32 dwOffscreenAlign, dwOverlayAlign, dwTextureAlign, dwZBufferAlign, dwAlphaAlign;
     rdd_u32 dwNumHeaps, pvmList;        /* pvmList: 16:16 */
-    unsigned char ddCaps[316];
+    rdd_u32 ddCaps[79];
     rdd_u32 dwMonitorFrequency;
     rdd_u32 GetDriverInfo;              /* flat */
     rdd_u32 dwModeIndex;
