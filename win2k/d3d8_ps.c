@@ -1655,6 +1655,7 @@ unsigned int rb_stage_translate(const RB_STAGE_STATE *stages, unsigned int count
 {
     PS s;
     unsigned int i, k, log2e = 4, factor = 0, transforms = 0, base, bump = ~0u, bumpLum = 0;
+    unsigned int floatFactor = fog & RB_STAGE_FLOAT_FACTOR;
     char *z = (char *)&s, tex[64];
     for (k = 0; k < sizeof(s); ++k) z[k] = 0;
     info->samplers = info->coords = info->reason = info->detail = info->constants = info->pointSize = 0;
@@ -1665,7 +1666,7 @@ unsigned int rb_stage_translate(const RB_STAGE_STATE *stages, unsigned int count
     /* The stages whose texture is a cube map or a volume, as for version 1 shaders. */
     s.cube = (fog >> RB_PS_CUBE_SHIFT) & 255;
     s.volume = (fog >> RB_PS_VOLUME_SHIFT) & 255;
-    fog &= (1u << RB_PS_CUBE_SHIFT) - 1;
+    fog &= ((1u << RB_PS_CUBE_SHIFT) - 1) & ~RB_STAGE_FLOAT_FACTOR;
     for (i = 0; i < count && stages[i].colorOp != TopDisable; ++i) {
         const RB_STAGE_STATE *st = &stages[i];
         if ((st->colorArg1 & TaSelect) == TaFactor || (st->colorArg2 & TaSelect) == TaFactor ||
@@ -1696,14 +1697,16 @@ unsigned int rb_stage_translate(const RB_STAGE_STATE *stages, unsigned int count
     for (k = 0; k < RB_PS2_COORD_SETS; ++k) { put(&s.t, "DCL SAMP["); number(&s.t, k); put(&s.t, "]\n"); }
     put(&s.t, "DCL CONST[0.."); number(&s.t, base - 1 + (fog ? 2 : 0)); put(&s.t, "]\n");
     put(&s.t, "DCL TEMP[0..11]\n"
-              "IMM[0] FLT32 {0x3f000000, 0x3f800000, 0x40000000, 0x40800000}\n"
-              "IMM[1] UINT32 {16, 8, 0, 24}\n"
-              "IMM[2] FLT32 {0x00000000, 0x00000000, 0x00000000, 0x3b808081}\n"
-              "IMM[3] UINT32 {255, 0, 0, 0}\n");
+              "IMM[0] FLT32 {0x3f000000, 0x3f800000, 0x40000000, 0x40800000}\n");
+    put(&s.t, floatFactor ? "IMM[1] FLT32 {0x0, 0x0, 0x0, 0x0}\n" : "IMM[1] UINT32 {16, 8, 0, 24}\n");
+    put(&s.t, "IMM[2] FLT32 {0x00000000, 0x00000000, 0x00000000, 0x3b808081}\n");
+    put(&s.t, floatFactor ? "IMM[3] FLT32 {0x0, 0x0, 0x0, 0x0}\n" : "IMM[3] UINT32 {255, 0, 0, 0}\n");
     if (fog) put(&s.t, "IMM[4] FLT32 {0x3fb8aa3b, 0x00000000, 0x00000000, 0x00000000}\n");
     line(&s, "MOV TEMP[0], IN[0]", 0, 0, 0, 0, 0, 0);
     line(&s, "MOV TEMP[5], IMM[2].xxxx", 0, 0, 0, 0, 0, 0);
-    if (factor) {
+    if (factor && floatFactor)
+        line(&s, "MOV TEMP[9], CONST[0]", 0, 0, 0, 0, 0, 0);
+    else if (factor) {
         line(&s, "USHR TEMP[9], CONST[0].xxxx, IMM[1]", 0, 0, 0, 0, 0, 0);
         line(&s, "AND TEMP[9], TEMP[9], IMM[3].xxxx", 0, 0, 0, 0, 0, 0);
         line(&s, "U2F TEMP[9], TEMP[9]", 0, 0, 0, 0, 0, 0);

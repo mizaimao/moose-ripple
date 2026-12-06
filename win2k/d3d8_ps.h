@@ -124,6 +124,8 @@ unsigned int rb_vs_translate(const unsigned int *tokens, unsigned int count, con
  * n (below RB_STAGE_TRANSFORMS, with no texture transform) has its bump matrix
  * (00, 01, 10, 11) in CONST[8+4n] and its luminance scale and offset in
  * CONST[9+4n].x and .y; it moves the next stage's lookup. */
+/* rb_stage_translate flag for float-only fragment programs: CONST[0] holds RGBA. */
+#define RB_STAGE_FLOAT_FACTOR 0x4000
 #define RB_STAGE_TRANSFORMS 6
 #define RB_TTFF_PROJECTED 256
 typedef struct {

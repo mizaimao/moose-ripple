@@ -34,6 +34,12 @@ device, Device Manager still lists an earlier display adapter, for
 example Cirrus Logic from before the VM's display was changed. Remove
 that entry under Display adapters and restart.
 
+Direct3D 7 textures
+
+The HAL and T&L HAL support 8-bit indexed textures with editable palettes.
+Fixed-function environment bump mapping supports signed V8U8 offsets and
+luminance maps in L6V5U5 and X8L8V8U8 format.
+
 Direct3D 8 and 9
 
 Since 0.6.0 the driver offers the Direct3D 8 and 9 driver interface by
