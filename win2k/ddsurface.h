@@ -50,6 +50,7 @@
 #define RB2K_DD_DRAWS_AT 2048           /* accepts IOCTL_RB2K_D3D7_DRAWS_AT */
 #define RB2K_DD_TL_PACKED 4096          /* RippleTlPacked: transformed vertices are repacked field by field as before (measuring) */
 #define RB2K_DD_FF_HOST 8192            /* object-space fixed-function draws on host buffers (transform 4); RippleD3D8FfHost=0 turns it off */
+#define RB2K_DD_XF_HOST 16384           /* and transformed-vertex draws too (field 0 FLOAT4); RippleD3D8XfHost=0 turns it off */
 #define RB2K_DD_IOCTL(n) CTL_CODE(FILE_DEVICE_VIDEO,n,METHOD_BUFFERED,FILE_ANY_ACCESS)
 #define IOCTL_RB2K_DD_QUERY   RB2K_DD_IOCTL(0x901)
 #define IOCTL_RB2K_DD_CREATE  RB2K_DD_IOCTL(0x902)
@@ -240,6 +241,10 @@ typedef struct {
  * FLOAT3. vertexConstants is 0 and count is the draw's count, as for transform 3. */
 #define RB2K_D8_FF_FIELDS 12
 #define RB2K_D8_FF_ABSENT 0xffffffffUL
+/* In a set's field: the stage transforms it, so a set of one or two floats is padded as Direct3D
+ * pads it, (u, 1, 0, 0) or (u, v, 1, 0), not as a vertex fetch does. The type is the rest. */
+#define RB2K_D8_FF_PADDED 0x80UL
+#define RB2K_D8_FF_TYPE(e) ((e) & 0x7f)
 #define RB2K_D8_FF_WORDS (RB2K_D8_BUFFER_DRAW_WORDS + RB2K_D8_FF_FIELDS)
 typedef struct { ULONG clears, triangles; } RB2K_D3D7_COMPLETED;
 #define RB2K_D3D7_VERTICES 96

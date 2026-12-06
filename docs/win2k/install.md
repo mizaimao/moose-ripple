@@ -130,6 +130,16 @@ a Windows guest misses timer interrupts, and without it the lost time is never
 made up: the guest's clock ran at 66 to 77 percent of real time through
 3DMark03's game tests, and the benchmark printed a score 29 percent too high.
 
+On an Intel host whose processor has APICv (hardware interrupt virtualization), which Linux's
+KVM turns on by default where the processor supports it, Windows XP ran slower under KVM in our
+measurements. On an i9-10900K with Linux 6.12 and QEMU 10.0.13, 3DMark03's CPU Test 1 under XP
+gave 220 to 253 fps with APICv on and 340 to 346 with it off (December 2026); the game tests
+changed by 0 to 9 percent. The cause is under investigation, and no guest or QEMU setting is
+known to avoid it. To check a host: `cat /sys/module/kvm_intel/parameters/enable_apicv` (`Y` is
+on). Turning it off is a host-wide choice for every VM (`modprobe kvm_intel enable_apicv=0` with
+no VM running, or the same as an option in `/etc/modprobe.d`), and may slow other guests, so it
+is not a general recommendation.
+
 ## 2. Install
 
 1. Download `moose-ripple-win2k-VERSION.zip` from

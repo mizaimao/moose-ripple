@@ -167,6 +167,16 @@ static int report(void)
         printf("D7LWMIP draws=%lu last=%lux%lu format=%lu handle=%lu lower=%lu blts_one_level=%lu blts_size=%lu "
                "blts_other=%lu last_src=%lux%lu\n", s.lwDraws, s.lwSize >> 16, s.lwSize & 0xffff, s.lwFormat, s.lwHandle,
                s.lwLower, s.lwBltOneLevel, s.lwBltSize, s.lwBltOther, s.lwBltSrcSize >> 16, s.lwBltSrcSize & 0xffff);
+        {
+            int site, k2;
+            for (site = 0; site < 2; ++site) {
+                printf("D7FFWHY site=%s", site ? "triangles" : "shader");
+                for (k2 = 0; k2 < 10; ++k2) printf(" %lu", s.ffWhy[site][k2]);
+                printf("\n");
+            }
+            printf("D7XFBUF static=%lu/%lu rewritten=%lu/%lu untracked=%lu/%lu\n", s.xfCount[0], s.xfBytes[0],
+                   s.xfCount[1], s.xfBytes[1], s.xfCount[2], s.xfBytes[2]);
+        }
         printf("D7RTT target_textures=%lu texture_skips=%lu,%lu,%lu,%lu\n", s.targetTextures, s.texSkips[0],
                s.texSkips[1], s.texSkips[2], s.texSkips[3]);
         printf("D7FLIP targets");

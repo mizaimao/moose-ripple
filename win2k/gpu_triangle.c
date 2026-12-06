@@ -1353,7 +1353,8 @@ BOOLEAN rb_gpu_d8_valid(const RB2K_D3D8_DRAW *d)
     if (d->cull < CullNone || d->cull > CullCcw || (d->constantCount != 8 && d->constantCount != 16 && d->constantCount != 32)) return FALSE;
     if (d->transform == 3 && (d->lighting || !d->vertexProgram || d->vertexConstants > RB2K_D8_VS_CONSTANTS)) return FALSE;
     /* Object space on host buffers: triangles, the point sizes of the fixed-function shaders not among them. */
-    if (d->transform == 4 && (d->vertexConstants || d->primitive != RB2K_PRIM_TRIANGLES || (d->pointFlags & RB2K_POINT_SIZED)))
+    if (d->transform == 4 && (d->vertexConstants || (d->primitive != RB2K_PRIM_TRIANGLES && d->primitive != RB2K_PRIM_POINTS) ||
+                              (d->pointFlags & RB2K_POINT_SIZED)))
         return FALSE;
     if (d->transform == 2 && (d->lighting || !d->vertexProgram || d->vertexConstants > RB2K_D8_VS_CONSTANTS ||
         !d->vertexWords || d->vertexWords % 4 || d->vertexWords > RB2K_D8_VS_VERTEX_WORDS)) return FALSE;
@@ -1518,7 +1519,7 @@ static const char *find_span(const char *a, const char *end, const char *what)
  * vertex attributes instead: IN[n] for the n-th field present (colours as D3DCOLOR's bytes, put
  * in order), or Direct3D's default for a field the vertex lacks. Both bases have IMM[0].x one and
  * IMM[0].z zero. 0 when the base has a fetch of another shape. */
-static ULONG ff_text(char *out, ULONG size, const char *base, BOOLEAN lit, const ULONG *fields)
+static ULONG ff_text(char *out, ULONG size, const char *base, BOOLEAN lit, BOOLEAN transformed, const ULONG *fields)
 {
     static const char addr[] = "CONST[ADDR[0].x";
     TEXT t;
@@ -1542,8 +1543,15 @@ static ULONG ff_text(char *out, ULONG size, const char *base, BOOLEAN lit, const
             if (*q != ']' || q[1] == '.' || f >= RB2K_D8_FF_FIELDS) return 0;
             put_span(&t, p, m);
             if (in[f] != ~0UL) {
-                put(&t, "IN["); number(&t, in[f]); put(&t, f == 1 || f == 2 ? "].zyxw" : "]");
+                ULONG type = RB2K_D8_FF_TYPE(fields[f]);
+                BOOLEAN padded = f > 2 && (fields[f] & RB2K_D8_FF_PADDED) != 0;
+                put(&t, "IN["); number(&t, in[f]);
+                /* A fetch gives (u, 0, 0, 1) or (u, v, 0, 1); a transformed set wants a one after its last float. */
+                put(&t, f == 1 || f == 2 ? "].zyxw" : padded && type == 0 ? "].xwyy" : padded && type == 1 ? "].xywz" : "]");
             } else if (!f) return 0;
+            /* Absent: diffuse white, specular and normal zero, a set (0, 0, 0, 1); the transformed
+             * shader's IMM[0] is {0.5, 1, 2, 0}, the object-space one's {1, 2, 0, 0}. */
+            else if (transformed) put(&t, f == 1 ? "IMM[0].yyyy" : f == 2 ? "IMM[0].wwww" : "IMM[0].wwwy");
             else put(&t, f == 1 ? "IMM[0].xxxx" : f == 2 || (lit && f == 4) ? "IMM[0].zzzz" : "IMM[0].zzzx");
             put_span(&t, q + 1, e);
         } else put_span(&t, p, e);
@@ -1561,8 +1569,10 @@ static BOOLEAN ff_shader(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image, c
     RB2K_D7_STATE *s = &image->d7;
     const ULONG *fields = d->vertices + RB2K_D8_BUFFER_DRAW_WORDS;
     ULONG key[1 + RB2K_D8_FF_FIELDS], words[4 + 4 * RB2K_D8_FF_FIELDS], n = 0, i, k;
-    BOOLEAN clip = d->clipMask != 0, lit = d->lighting != 0;
-    key[0] = (lit ? 1 : 0) | (clip ? 2 : 0);
+    /* transformed: the position is FLOAT4, as the program gave it (ps_vertex_text's transformed shader). */
+    BOOLEAN transformed = RB2K_D8_ELEMENT_TYPE(fields[0]) == 3;
+    BOOLEAN clip = !transformed && d->clipMask != 0, lit = !transformed && d->lighting != 0;
+    key[0] = (lit ? 1 : 0) | (clip ? 2 : 0) | (transformed ? 4 : 0);
     for (k = 0; k < RB2K_D8_FF_FIELDS; ++k) key[1 + k] = fields[k];
     for (i = 0; i < s->ffUsed; ++i) {
         for (k = 0; k <= RB2K_D8_FF_FIELDS && s->ffKeys[i][k] == key[k]; ++k) {}
@@ -1582,8 +1592,8 @@ static BOOLEAN ff_shader(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image, c
             if (!rb_gpu_frame_words(gpu, r, image, words, n)) return FALSE;
             n = 0;
         }
-        size = lit ? ps_lit_text(base, clip, FALSE) : ps_vertex_text(base, TRUE, clip, FALSE);
-        size = size ? ff_text(text, sizeof(text), base, lit, fields) : 0;
+        size = lit ? ps_lit_text(base, clip, FALSE) : ps_vertex_text(base, !transformed, clip, FALSE);
+        size = size ? ff_text(text, sizeof(text), base, lit, transformed, fields) : 0;
         if (!size) { r->status = ERROR_INVALID_DATA; r->stage = RB2K_STAGE_TRANSFER; return FALSE; }
         if (!shader(gpu, r, image, FfShaderBase + i, VertexStage, text, size)) return FALSE;
         for (k = 0; k < RB2K_D8_FF_FIELDS; ++k) count += fields[k] != RB2K_D8_FF_ABSENT;
@@ -1595,7 +1605,7 @@ static BOOLEAN ff_shader(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image, c
             words[n++] = RB2K_D8_ELEMENT_OFFSET(e);
             words[n++] = 0;                             /* per vertex */
             words[n++] = RB2K_D8_ELEMENT_STREAM(e);
-            words[n++] = elementFormats[RB2K_D8_ELEMENT_TYPE(e)];
+            words[n++] = elementFormats[RB2K_D8_FF_TYPE(e)];
         }
         for (k = 0; k <= RB2K_D8_FF_FIELDS; ++k) s->ffKeys[i][k] = key[k];
         ++gpu->d7Profile.caches[RB2K_CACHE_VS_PROGRAM][Fresh];
@@ -1622,6 +1632,11 @@ BOOLEAN rb_gpu_d8_draw(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image, con
     BOOLEAN shaded = d->transform == 2 || d->transform == 3, buffered = d->transform >= 3, sameConstants;
     /* sized: the fixed-function vertex shader works out each point's size (point_lines). */
     BOOLEAN sized = d->transform < 2 && (d->pointFlags & RB2K_POINT_SIZED) != 0;
+    /* object: object-space vertices (transform 1, or 4 with a FLOAT3 position); a transformed
+     * transform-4 draw is not clipped to the viewport or by user planes, as transform 0. */
+    BOOLEAN object = d->transform == 1 ||
+                     (d->transform == 4 && RB2K_D8_ELEMENT_TYPE(d->vertices[RB2K_D8_BUFFER_DRAW_WORDS]) != 3);
+    BOOLEAN clipped = d->transform && (shaded || object);   /* to the viewport, and by user planes */
     const RB2K_D8_BUFFER_DRAW *bd = (const RB2K_D8_BUFFER_DRAW *)(d->vertices + 4 * d->vertexConstants);
     ULONG lit = !shaded && d->lighting != 0, lights = lit ? d->lightCount : 0;
     ULONG stages = 0, fill = 0, count = buffered ? 0 : d->count, streams = 0;
@@ -1632,7 +1647,7 @@ BOOLEAN rb_gpu_d8_draw(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image, con
                   (d->transform ? 56 : 0) + (lit ? 36 + 32 * lights : 0) + 4 * ffPlanes + (sized ? 4 * PointConstants : 0);
     ULONG sets = d->coordSets, words8 = RB2K_D8_VERTEX_WORDS(sets);
     ULONG stride = shaded ? d->vertexWords / 4 : lit ? 4 + (sets ? sets : 1) : 3 + sets, perVertex = 4 * stride;
-    ULONG total = 28 + (d->transform || d->scissorOn ? 4 : 0) + extra + perVertex * count, *p;
+    ULONG total = 28 + (clipped || d->scissorOn ? 4 : 0) + extra + perVertex * count, *p;
     ULONG width = dimension_bits(image->width), height = dimension_bits(image->height);
     gpu->d8Step = 1;
     if (!rb_gpu_prepare_target(gpu, r, image)) return FALSE;
@@ -1697,8 +1712,8 @@ BOOLEAN rb_gpu_d8_draw(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image, con
         }
     }
     gpu->d8Step = 3;
-    if (!fixed_states(gpu, r, image, d->depthState, d->alphaTest, d->blend, d->cull, d->transform || d->scissorOn, d->stencil,
-                      d->stencilRef, d->transform ? d->clipMask : 0,
+    if (!fixed_states(gpu, r, image, d->depthState, d->alphaTest, d->blend, d->cull,
+                      clipped || d->scissorOn, d->stencil, d->stencilRef, clipped ? d->clipMask : 0,
                       d->primitive, d->pointSize, d->pointFlags, 0xffu << 2)) return FALSE;
     /* The pixel program's host shader, like the vertex program's. The fixed-function draws
      * bind their fragment shaders through s->shader, which this leaves with none bound. */
@@ -1793,10 +1808,10 @@ BOOLEAN rb_gpu_d8_draw(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image, con
     *p++ = width - (1UL << 23);
     *p++ = height - (1UL << 23);
     *p++ = 0x3f000000;
-    if (d->transform || d->scissorOn) {
+    if (clipped || d->scissorOn) {
         /* Transformed draws are clipped to the viewport, and with the scissor test to its rectangle too. */
         ULONG x0 = 0, y0 = 0, x1 = image->width, y1 = image->height;
-        if (d->transform) {
+        if (clipped) {
             x0 = d->viewport[0]; y0 = d->viewport[1];
             if (x1 > d->viewport[0] + d->viewport[2]) x1 = d->viewport[0] + d->viewport[2];
             if (y1 > d->viewport[1] + d->viewport[3]) y1 = d->viewport[1] + d->viewport[3];

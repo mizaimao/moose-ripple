@@ -10,7 +10,7 @@
 /* Host state objects one colour context has created for Direct3D draws.
  * Each table maps a validated key to a fixed object handle range. */
 enum { RB2K_D7_DSA_KEYS = 16, RB2K_D7_BLEND_KEYS = 8, RB2K_D7_SAMPLER_KEYS = 8,
-       RB2K_D7_SHADER_KEYS = 16, RB2K_D8_SAMPLER_KEYS = 16, RB2K_D7_FF_KEYS = 8 };
+       RB2K_D7_SHADER_KEYS = 16, RB2K_D8_SAMPLER_KEYS = 16, RB2K_D7_FF_KEYS = 32 };
 typedef struct {
     ULONG keys[RB2K_D7_SHADER_KEYS > RB2K_D7_DSA_KEYS ? RB2K_D7_SHADER_KEYS : RB2K_D7_DSA_KEYS][6];
     ULONG used, next, bound;
@@ -223,6 +223,7 @@ typedef struct {
     PVOID adapter;
     BOOLEAN tlPacked;        /* RippleTlPacked: passed on to the display driver (RB2K_DD_TL_PACKED) */
     BOOLEAN ffHost;          /* RippleD3D8FfHost (on unless 0): passed on as RB2K_DD_FF_HOST */
+    BOOLEAN xfHost;          /* RippleD3D8XfHost (on unless 0): passed on as RB2K_DD_XF_HOST */
     BOOLEAN noDirectUploads; /* RippleD3D7DirectUploads=0: IOCTL_RB2K_D8_BUFFER_DIRECT is refused */
     BOOLEAN earlyIdleOnly;   /* RippleD3D7EarlyIdleOnly: no early packet while a frame's end is in flight */
     BOOLEAN depthMoveWait;   /* RippleDepthMoveWait: a depth buffer leaving a target waits for that target's frame */

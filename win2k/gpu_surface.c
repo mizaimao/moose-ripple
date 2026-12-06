@@ -48,7 +48,8 @@ static VP_STATUS query(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
                                  RB2K_DD_Z24S8 | RB2K_DD_LARGE_DRAW_QUEUE |
                                  (gpu->drawsByCopy ? 0 : RB2K_DD_DRAWS_AT) |
                                  (gpu->tlPacked ? RB2K_DD_TL_PACKED : 0) |
-                                 (gpu->d3d8 && gpu->vertexShaders && gpu->hostBuffers && gpu->ffHost ? RB2K_DD_FF_HOST : 0);
+                                 (gpu->d3d8 && gpu->vertexShaders && gpu->hostBuffers && gpu->ffHost ? RB2K_DD_FF_HOST : 0) |
+                                 (gpu->d3d8 && gpu->vertexShaders && gpu->hostBuffers && gpu->ffHost && gpu->xfHost ? RB2K_DD_XF_HOST : 0);
     }
     packet->StatusBlock->Information = sizeof(*caps);
     return NO_ERROR;
@@ -546,6 +547,7 @@ static BOOLEAN draw_one8(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_IMAGE *ima
     RB2K_IMAGE *depth = NULL;
     RB2K_TEXTURE *textures[RB2K_D8_SAMPLERS], alias[RB2K_D8_SAMPLERS];
     ULONG i, program, vertex = 0, header = FIELD_OFFSET(RB2K_D3D8_DRAW, vertices), words = 0;
+    ULONG ffFields[RB2K_D8_FF_FIELDS];
     *status = ERROR_INVALID_PARAMETER;
     if (length >= header) {
         /* Vertices as the stream held them after the vertex shader's
@@ -575,15 +577,21 @@ static BOOLEAN draw_one8(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_IMAGE *ima
             gpu->programs[vertex].text[0] != 'V')
             return refuse(gpu, RB2K_D7_SITE_PROGRAM, *status, d->vertexProgram);
     }
-    /* A program that reads attributes draws only from host buffers, and the other kind never. */
+    /* A program that reads attributes draws only from host buffers, and the other kind never.
+     * Transform 4's fields are checked without their RB2K_D8_FF_PADDED flags. */
+    if (d->transform == 4) {
+        const ULONG *f = d->vertices + RB2K_D8_BUFFER_DRAW_WORDS;
+        for (i = 0; i < RB2K_D8_FF_FIELDS; ++i) ffFields[i] = f[i] == RB2K_D8_FF_ABSENT ? f[i] : f[i] & ~RB2K_D8_FF_PADDED;
+    }
     if (d->transform == 3 ?
         !buffer_draw_valid(gpu, (const RB2K_D8_BUFFER_DRAW *)(d->vertices + 4 * d->vertexConstants), d->count,
                            gpu->programs[vertex].elements, gpu->programs[vertex].elementCount) :
         d->transform == 4 ?
-        /* The position is FLOAT3, from a stream that is given; every field present is checked. */
-        (RB2K_D8_ELEMENT_TYPE(d->vertices[RB2K_D8_BUFFER_DRAW_WORDS]) != 2 ||
-         !buffer_draw_valid(gpu, (const RB2K_D8_BUFFER_DRAW *)d->vertices, d->count,
-                            d->vertices + RB2K_D8_BUFFER_DRAW_WORDS, RB2K_D8_FF_FIELDS)) :
+        /* The position is FLOAT3 (object space), or FLOAT4 (transformed, unlit), from a stream that
+         * is given; every field present is checked. */
+        ((RB2K_D8_ELEMENT_TYPE(d->vertices[RB2K_D8_BUFFER_DRAW_WORDS]) != 2 &&
+          (RB2K_D8_ELEMENT_TYPE(d->vertices[RB2K_D8_BUFFER_DRAW_WORDS]) != 3 || d->lighting)) ||
+         !buffer_draw_valid(gpu, (const RB2K_D8_BUFFER_DRAW *)d->vertices, d->count, ffFields, RB2K_D8_FF_FIELDS)) :
         d->transform == 2 && gpu->programs[vertex].elementCount)
         return refuse(gpu, RB2K_D7_SITE_PROGRAM, *status, 0x80000000UL | d->vertexProgram);
     if (d->depth) {

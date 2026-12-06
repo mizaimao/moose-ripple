@@ -245,6 +245,7 @@ typedef struct D8_BUFFER {
      * the bytes streamed in call streamedCall with their place in the arena streamedHost. */
     ULONG checkedCall, checkedFirst, checkedLast, checkedWrite;
     ULONG streamedCall, streamedFrom, streamedBytes, streamedPlace, streamedHost;
+    ULONG xfWrite;      /* the write count at its last draw of transformed vertices (xf_count) */
 } D8_BUFFER;
 /* Static meshes often draw several different ranges of the same index buffer.
  * Each nonzero write serial identifies one lifetime of unchanged contents. */
@@ -2396,6 +2397,9 @@ static BOOL d3d7_stages(const D7_CONTEXT *c)
            (c->stages[0].colorOp == D3DTOP_DISABLE || stage_words(c, 1, &color, &alpha, &texture) != StageUnsupported);
 }
 
+static void ff_why(D7_CONTEXT *c, const PRIMS *p, ULONG per, BOOL sized, ULONG site);
+static D8_BUFFER *stream_buffer(D7_CONTEXT *c, ULONG n);
+
 static HRESULT triangles(D7_CONTEXT *c, LPD3DNTHAL_DRAWPRIMITIVES2DATA a, ULONG stride, const PRIMS *p)
 {
     ULONG per = prim_per(p);   /* vertices a primitive has: 3, 2 for lines, 1 for points */
@@ -2427,9 +2431,11 @@ static HRESULT triangles(D7_CONTEXT *c, LPD3DNTHAL_DRAWPRIMITIVES2DATA a, ULONG 
         return shader_triangles(c, p);
     /* So do object-space triangles that can be drawn from host buffers (ff_host_draw): their
      * vertices stay on the host instead of being copied a triangle at a time. */
-    if (p->stream && !c->pixelShader && p->host && d->ffHost && per == 3 && c->shade != D3DSHADE_FLAT &&
-        !p->gathered && !c->streamUser && (p->fvf & D3DFVF_POSITION_MASK) && (p->fvf & D3DFVF_POSITION_MASK) != D3DFVF_XYZRHW)
+    if (p->stream && !c->pixelShader && p->host && d->ffHost && ((per == 3 && c->shade != D3DSHADE_FLAT) || per == 1) &&
+        !p->gathered && !c->streamUser && (p->fvf & D3DFVF_POSITION_MASK) &&
+        ((p->fvf & D3DFVF_POSITION_MASK) != D3DFVF_XYZRHW || (d->xfHost && c->dx8 && !(p->fvf & FvfFog))))
         return shader_triangles(c, p);
+    ff_why(c, p, per, p->stream && sized_points(c, p), 1);
     /* Two stages are drawn; a third one counts as the stage-one skip. */
     if (st->colorOp != D3DTOP_DISABLE && st1->colorOp != D3DTOP_DISABLE && c->stages[2].colorOp != D3DTOP_DISABLE) {
         skip(c, RB2K_D7_SKIP_STAGE1, p->primitives);
@@ -3215,6 +3221,35 @@ static BOOL stream_tl(D7_CONTEXT *c, const PRIMS *p, const BYTE *base, const DD_
 
 static BOOL ff_host_draw(D7_CONTEXT *c, const PRIMS *p, RB2K_D3D8_DRAW *draw, const ULONG *fields, HRESULT *hr);
 
+/* Counts why a fixed-function draw at site (0 shader_triangles, 1 triangles) does or does not
+ * go to host buffers (RB2K_D7_DRAWSTATS ffWhy). */
+static void ff_why(D7_CONTEXT *c, const PRIMS *p, ULONG per, BOOL sized, ULONG site)
+{
+    DISPLAY *d = c->display;
+    ULONG why, pos = p->stream ? (p->fvf & D3DFVF_POSITION_MASK) : 0;
+    if (!p->stream || !p->host || c->streamUser) why = 0;
+    else if (c->pixelShader) why = 1;
+    else if (!pos || pos == D3DFVF_XYZRHW) {
+        /* Transformed vertices: from a buffer written since its last such draw (rewritten), not
+         * (static), or one whose writes are not tracked; draws and the bytes their primitives
+         * cover, the vertices counted as they come (a strip's or an index list's reuse not). */
+        D8_BUFFER *vb = stream_buffer(c, 0);
+        BUFFER_WRITES *w = vb ? buffer_writes(d, vb->global) : NULL;
+        ULONG kind = !w || w->memory != vb->global->fpVidMem ? 2 : w->write && !w->locks && w->write == vb->xfWrite ? 0 : 1;
+        ++d->d7draw.xfCount[kind];
+        d->d7draw.xfBytes[kind] += p->primitives * per * p->streamStride;
+        if (w) vb->xfWrite = w->write;
+        why = d->xfHost ? (per == 2 ? 3 : per == 3 && c->shade == D3DSHADE_FLAT ? 4 : sized ? 5 : p->gathered ? 6 : 8) : 2;
+    }
+    else if (per == 2) why = 3;
+    else if (per == 3 && c->shade == D3DSHADE_FLAT) why = 4;
+    else if (sized) why = 5;
+    else if (p->gathered) why = 6;
+    else if (!d->ffHost) why = 7;
+    else why = 8;
+    ++d->d7draw.ffWhy[site][why];
+}
+
 static HRESULT shader_triangles(D7_CONTEXT *c, const PRIMS *p)
 {
     LONGLONG tlEntry = (tlLast = (LONGLONG)__builtin_ia32_rdtsc());
@@ -3350,18 +3385,29 @@ static HRESULT shader_triangles(D7_CONTEXT *c, const PRIMS *p)
      * on the host (transform 4): the fields' elements instead of a copy of every triangle. A
      * texture transform of a stage with fewer than four coordinates is left to the copy, which
      * puts a one after the last coordinate as Direct3D does (the host's fetch puts 0, 1). */
-    if (objectSpace && p->host && d->ffHost && per == 3 && c->shade != D3DSHADE_FLAT && !sized && !p->gathered) {
+    ff_why(c, p, per, sized, 0);
+    if ((objectSpace || (d->xfHost && !fogAt)) && p->host && d->ffHost &&
+        ((per == 3 && c->shade != D3DSHADE_FLAT) || per == 1) && !sized && !p->gathered) {
         ULONG fields[RB2K_D8_FF_FIELDS];
         BOOL lit = draw->lighting != 0, take = TRUE;
         for (k = 0; k < RB2K_D8_FF_FIELDS; ++k) fields[k] = RB2K_D8_FF_ABSENT;
-        fields[0] = 2;                                      /* FLOAT3 at byte 0 */
+        fields[0] = objectSpace ? 2 : 3;                    /* FLOAT3 at byte 0, or FLOAT4 (transformed) */
         if (diffuse) fields[1] = 4 | diffuse << 16;         /* D3DCOLOR */
         if (specular) fields[2] = 4 | specular << 16;
         if (lit && normal) fields[4] = 2 | normal << 16;
         for (k = 0; k < used; ++k) {
             if (!(sh->coords & (1UL << k)) || !coordFloats[k]) continue;
-            if (fixed && (c->stages[k].transform & 0xff) && coordFloats[k] < 4) take = FALSE;
-            fields[lit ? (k ? 4 + k : 3) : 3 + k] = (coordFloats[k] - 1) | coordOffset[k] << 16;
+            /* Direct3D transforms a set of one or two floats as (u, 1, 0, 0) or (u, v, 1, 0) (see the copy below). */
+            fields[lit ? (k ? 4 + k : 3) : 3 + k] = (coordFloats[k] - 1) | coordOffset[k] << 16 |
+                (fixed && (c->stages[k].transform & 0xff) && coordFloats[k] < 3 ? RB2K_D8_FF_PADDED : 0);
+        }
+        if (!take) ++d->d7draw.ffWhy[0][9];
+        if (take && !objectSpace) {
+            /* A transformed draw is not clipped to it (the miniport), but transform 4 carries a viewport. */
+            RtlCopyMemory(draw->viewport, c->viewport, sizeof(c->viewport));
+            draw->viewport[4] = c->zRange[0];
+            draw->viewport[5] = c->zRange[1];
+            draw->clipMask = 0;
         }
         if (take && ff_host_draw(c, p, draw, fields, &hr)) return hr;
     }
@@ -4983,18 +5029,19 @@ static BOOL ff_host_draw(D7_CONTEXT *c, const PRIMS *p, RB2K_D3D8_DRAW *draw, co
     RB2K_D8_BUFFER_DRAW bd;
     D8_BUFFER *vb, *ib = NULL;
     ULONG type = p->hostType, count = p->primitives, stride = c->streamStride, width = c->indexStride;
-    ULONG vertices = type == RbTriangleList ? 3 * count : count + 2, extent = 0, k;
+    ULONG vertices = type == RbTriangleList ? 3 * count : type == RbPointList ? count : count + 2, extent = 0, k;
     ULONG low = 0, high = vertices - 1, how, indexHow = SyncMirror, from, bytes, place = 0, indexPlace = 0;
     ULONG needVertex = 0, needIndex = 0, indexByte = p->hostIndexByte;
     BOOL indexed = p->hostIndexed, changed = FALSE, rebase = FALSE;
     LONGLONG first = p->hostFirst, bias, rest, offset, drawBias, lowest, f, t;
     *hr = DD_OK;
     if (c->streamUser) { ++st->hostLeft[RB2K_HOST_LEFT_USER]; return FALSE; }
-    if ((type != RbTriangleList && type != RbTriangleStrip && type != RbTriangleFan) || vertices > 0xffffff ||
+    if ((type != RbTriangleList && type != RbTriangleStrip && type != RbTriangleFan && type != RbPointList) ||
+        vertices > 0xffffff ||
         (indexed && width != 2 && width != 4)) { ++st->hostLeft[RB2K_HOST_LEFT_SHADE]; return FALSE; }
     for (k = 0; k < RB2K_D8_FF_FIELDS; ++k)
         if (fields[k] != RB2K_D8_FF_ABSENT)
-            extent = max(extent, RB2K_D8_ELEMENT_OFFSET(fields[k]) + size[RB2K_D8_ELEMENT_TYPE(fields[k])]);
+            extent = max(extent, RB2K_D8_ELEMENT_OFFSET(fields[k]) + size[RB2K_D8_FF_TYPE(fields[k])]);
     vb = stream_buffer(c, 0);
     if (!vb || !stride || stride > 255 || stride % 4 || extent > stride) { ++st->hostLeft[RB2K_HOST_LEFT_STREAM]; return FALSE; }
     /* Vertex zero of the draw is bias whole vertices and rest bytes into the stream, as in buffer_draw. */
@@ -5047,7 +5094,7 @@ static BOOL ff_host_draw(D7_CONTEXT *c, const PRIMS *p, RB2K_D3D8_DRAW *draw, co
         ++st->hostStreamed;
     }
     RtlZeroMemory(&bd, sizeof(bd));
-    bd.mode = type;     /* triangles, strips and fans have Gallium's numbers */
+    bd.mode = type == RbPointList ? 0 : type;     /* triangles, strips and fans have Gallium's numbers */
     bd.count = vertices;
     bd.streams = 1;
     bd.stream[0].stride = stride;
