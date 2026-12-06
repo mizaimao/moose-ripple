@@ -172,6 +172,9 @@ d3dddi_destroy_allocation(struct gdikmt_device *dev, HANDLE hResource,
 
    memset(&arg, 0, sizeof(arg));
    if (hResource) {
+      /* only primaries and shared resources; one freed after its resource is gone would
+       * crash the runtime (d3d10umd patch 0075, DestroyDevice) */
+      ripple_logf("deallocating through the runtime's resource %p", hResource);
       arg.hResource = hResource;
    } else {
       arg.NumAllocations = 1;
