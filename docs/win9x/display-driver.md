@@ -216,9 +216,10 @@ the end and drew right, and on Windows 95 OSR2.5, where the Quake III demo ran t
 `+set net_noudp 1` (the VM had no network card; Quake III cannot start its own local game
 without one).
 
-On Windows 95 OSR2.5, a DirectDraw game requesting 16-bit colour can fail just after
-Windows starts. Change the desktop resolution in Display Properties, keeping the current
-colour depth, then switch back if desired. On the Iris Xe test host with the published
+On Windows 95 OSR2.5 with the published 0.6.2 driver, a DirectDraw game requesting
+16-bit colour can fail just after Windows starts. Change the desktop resolution in
+Display Properties, keeping the current colour depth, then switch back if desired.
+On the Iris Xe test host with the published
 0.6.2 files and DirectX 8.0a, changing from 640×480 to 800×600 and back at 32 bits
 made 640×480 at 16 bits available to DirectDraw. `ddtest restore` then entered that mode,
 lost and restored its surfaces, and flipped successfully. If you have built the test
@@ -228,6 +229,13 @@ It reapplies the current resolution and colour depth for this Windows session. O
 16-bit restore test passed. The same command at 640×480×32 let the first DirectDraw
 program after startup enter 16-bit mode and restore its surfaces. Repeat the reset
 after restarting Windows if needed.
+
+The 16-bit display module in 0.6.2 declares Windows 3.10 in the NE executable
+header's expected Windows version field. On the same Win95 guest, changing that
+word alone to 4.00 let `ddtest restore` enter 16-bit mode on two fresh starts.
+Putting the 0.6.2 file back brought back the failure. The build now sets this
+field to 4.00 after binding resources. Windows 95 can then change colour depth
+for the first DirectDraw program in the session.
 
 On 2026-11-28, the 0.6.1 release files matched the disc on both a fresh Windows 98 SE
 installation and an upgraded guest. With DirectX 9.0c, both passed all 125 Direct3D 9
