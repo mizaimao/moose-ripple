@@ -2396,6 +2396,8 @@ static BOOL d3d7_stages(const D7_CONTEXT *c)
            (c->stages[0].colorOp == D3DTOP_DISABLE || stage_words(c, 1, &color, &alpha, &texture) != StageUnsupported);
 }
 
+static void ff_why(D7_CONTEXT *c, const PRIMS *p, ULONG per, BOOL sized, ULONG site);
+
 static HRESULT triangles(D7_CONTEXT *c, LPD3DNTHAL_DRAWPRIMITIVES2DATA a, ULONG stride, const PRIMS *p)
 {
     ULONG per = prim_per(p);   /* vertices a primitive has: 3, 2 for lines, 1 for points */
@@ -2430,6 +2432,7 @@ static HRESULT triangles(D7_CONTEXT *c, LPD3DNTHAL_DRAWPRIMITIVES2DATA a, ULONG 
     if (p->stream && !c->pixelShader && p->host && d->ffHost && per == 3 && c->shade != D3DSHADE_FLAT &&
         !p->gathered && !c->streamUser && (p->fvf & D3DFVF_POSITION_MASK) && (p->fvf & D3DFVF_POSITION_MASK) != D3DFVF_XYZRHW)
         return shader_triangles(c, p);
+    ff_why(c, p, per, p->stream && sized_points(c, p), 1);
     /* Two stages are drawn; a third one counts as the stage-one skip. */
     if (st->colorOp != D3DTOP_DISABLE && st1->colorOp != D3DTOP_DISABLE && c->stages[2].colorOp != D3DTOP_DISABLE) {
         skip(c, RB2K_D7_SKIP_STAGE1, p->primitives);
@@ -3215,6 +3218,24 @@ static BOOL stream_tl(D7_CONTEXT *c, const PRIMS *p, const BYTE *base, const DD_
 
 static BOOL ff_host_draw(D7_CONTEXT *c, const PRIMS *p, RB2K_D3D8_DRAW *draw, const ULONG *fields, HRESULT *hr);
 
+/* Counts why a fixed-function draw at site (0 shader_triangles, 1 triangles) does or does not
+ * go to host buffers (RB2K_D7_DRAWSTATS ffWhy). */
+static void ff_why(D7_CONTEXT *c, const PRIMS *p, ULONG per, BOOL sized, ULONG site)
+{
+    DISPLAY *d = c->display;
+    ULONG why, pos = p->stream ? (p->fvf & D3DFVF_POSITION_MASK) : 0;
+    if (!p->stream || !p->host || c->streamUser) why = 0;
+    else if (c->pixelShader) why = 1;
+    else if (!pos || pos == D3DFVF_XYZRHW) why = 2;
+    else if (per != 3) why = 3;
+    else if (c->shade == D3DSHADE_FLAT) why = 4;
+    else if (sized) why = 5;
+    else if (p->gathered) why = 6;
+    else if (!d->ffHost) why = 7;
+    else why = 8;
+    ++d->d7draw.ffWhy[site][why];
+}
+
 static HRESULT shader_triangles(D7_CONTEXT *c, const PRIMS *p)
 {
     LONGLONG tlEntry = (tlLast = (LONGLONG)__builtin_ia32_rdtsc());
@@ -3350,6 +3371,7 @@ static HRESULT shader_triangles(D7_CONTEXT *c, const PRIMS *p)
      * on the host (transform 4): the fields' elements instead of a copy of every triangle. A
      * texture transform of a stage with fewer than four coordinates is left to the copy, which
      * puts a one after the last coordinate as Direct3D does (the host's fetch puts 0, 1). */
+    ff_why(c, p, per, sized, 0);
     if (objectSpace && p->host && d->ffHost && per == 3 && c->shade != D3DSHADE_FLAT && !sized && !p->gathered) {
         ULONG fields[RB2K_D8_FF_FIELDS];
         BOOL lit = draw->lighting != 0, take = TRUE;
@@ -3363,6 +3385,7 @@ static HRESULT shader_triangles(D7_CONTEXT *c, const PRIMS *p)
             if (fixed && (c->stages[k].transform & 0xff) && coordFloats[k] < 4) take = FALSE;
             fields[lit ? (k ? 4 + k : 3) : 3 + k] = (coordFloats[k] - 1) | coordOffset[k] << 16;
         }
+        if (!take) ++d->d7draw.ffWhy[0][9];
         if (take && ff_host_draw(c, p, draw, fields, &hr)) return hr;
     }
     (void)tlEntry;
