@@ -848,10 +848,21 @@ static int tnl7_on;                     /* Direct3D 7 is offered vertex processi
                                            T&L HAL device (unless D3D7TnL is "0") */
 
 /* ---- Surface handles: DirectX 7 names surfaces in the command stream by handle --------------- */
+typedef struct palette8 {
+    struct palette8 *next;
+    DWORD handle, colours[256], opaque;
+} PALETTE8;
+
+typedef struct {
+    LPDDRAWI_DDRAWSURFACE_LCL surface;
+    PALETTE8 *palette;
+} SURFACE_SLOT;
+
 typedef struct {
     OWNER o;
     LPDDRAWI_DIRECTDRAW_LCL lcl;
-    LPDDRAWI_DDRAWSURFACE_LCL *surf;    /* by handle; process heap */
+    SURFACE_SLOT *surf;                 /* by handle; process heap */
+    PALETTE8 *palettes;                 /* palette handles in this DirectDraw local */
     DWORD n;
     /* Direct3D 8 vertex and index buffers (execute buffers), by handle: the runtime's surface
        records for them live only during CreateSurfaceEx, so their memory and size are kept here.
@@ -911,6 +922,7 @@ static DDLOCAL *ddlocal(LPDDRAWI_DIRECTDRAW_LCL lcl, int create)
     ddlocals[free].o = m;
     ddlocals[free].lcl = lcl;
     ddlocals[free].surf = NULL;
+    ddlocals[free].palettes = NULL;
     ddlocals[free].n = 0;
     ddlocals[free].buf = NULL;
     ddlocals[free].nbuf = 0;
@@ -926,7 +938,7 @@ static void handle_set(DDLOCAL *d, DWORD h, LPDDRAWI_DDRAWSURFACE_LCL s)
 {
     if (h >= d->n) {
         DWORD n = h + 64 > d->n * 2 ? h + 64 : d->n * 2;     /* handles keep growing */
-        LPDDRAWI_DDRAWSURFACE_LCL *a = (LPDDRAWI_DDRAWSURFACE_LCL *)alloc(n * sizeof(*a));
+        SURFACE_SLOT *a = (SURFACE_SLOT *)alloc(n * sizeof(*a));
         if (!a)
             return;
         if (d->surf) {
@@ -936,7 +948,9 @@ static void handle_set(DDLOCAL *d, DWORD h, LPDDRAWI_DDRAWSURFACE_LCL s)
         d->surf = a;
         d->n = n;
     }
-    d->surf[h] = s;
+    if (!s || s != d->surf[h].surface)
+        d->surf[h].palette = NULL;
+    d->surf[h].surface = s;
 }
 
 /* ---- Direct3D 8 buffers the driver allocates ------------------------------------------------ */
@@ -1221,8 +1235,8 @@ static void sub_handles(DDLOCAL *d, DWORD top, struct shadow *sh, int set)
             continue;
         if (set)
             handle_set(d, h, &sh[i].l);
-        else if (h < d->n && d->surf[h] == &sh[i].l)
-            d->surf[h] = NULL;
+        else if (h < d->n && d->surf[h].surface == &sh[i].l)
+            memset(&d->surf[h], 0, sizeof d->surf[h]);
     }
 }
 
@@ -1303,17 +1317,17 @@ static LPDDRAWI_DDRAWSURFACE_LCL handle_get(LPDDRAWI_DIRECTDRAW_LCL lcl, DWORD h
     LPDDRAWI_DDRAWSURFACE_LCL s, o;
     DWORD h2;
 
-    if (!d || !h || h >= d->n || !(s = d->surf[h]))
+    if (!d || !h || h >= d->n || !(s = d->surf[h].surface))
         return NULL;
     if (!s->lpSurfMore || s->lpSurfMore->dwSurfaceHandle == h)
         return s;
     o = chain_find(s, s, h, 0);
     if (!o)
         return s;
-    d->surf[h] = o;
+    d->surf[h].surface = o;
     h2 = s->lpSurfMore->dwSurfaceHandle;
     if (h2 && h2 < d->n)
-        d->surf[h2] = s;
+        d->surf[h2].surface = s;
     return o;
 }
 
@@ -1461,6 +1475,9 @@ int d3d_surface_format_ok(LPDDSURFACEDESC desc)
     if (desc->ddsCaps.dwCaps & DDSCAPS_ZBUFFER)
         return (pf->dwFlags & DDPF_ZBUFFER) &&
                (pf->dwZBufferBitDepth == 16 || pf->dwZBufferBitDepth == 32);
+    if (pf->dwFlags & DDPF_PALETTEINDEXED8)
+        return (desc->ddsCaps.dwCaps & (DDSCAPS_TEXTURE | DDSCAPS_3DDEVICE)) == DDSCAPS_TEXTURE &&
+               (pf->dwFlags & DDPF_RGB) && pf->dwRGBBitCount == 8;
     if (desc->ddsCaps.dwCaps & DDSCAPS_TEXTURE) {
         PIXFMT f = gl_format(pf);
         return f.bytes != 0 || f.block != 0;
@@ -2808,6 +2825,28 @@ static DWORD channel(DWORD v, DWORD mask)
     return bits >= 8 ? v >> (bits - 8) : (v * 255 + mask / 2) / mask;
 }
 
+/* Convert the indices of one mip level to BGRA, applying a colour key to the index itself. */
+static DWORD *palette_copy(LPDDRAWI_DDRAWSURFACE_GBL g, const PALETTE8 *p, int keyed, DWORD key)
+{
+    DWORD *out, *pixel;
+    DWORD x, y;
+
+    if (!g->wHeight || !g->wWidth || g->wWidth > 0xffffffffUL / sizeof *out / g->wHeight)
+        return NULL;
+    out = (DWORD *)alloc((DWORD)g->wWidth * g->wHeight * sizeof *out);
+    if (!out)
+        return NULL;
+    pixel = out;
+    for (y = 0; y < g->wHeight; y++) {
+        const BYTE *row = (const BYTE *)g->fpVidMem + y * g->lPitch;
+        for (x = 0; x < g->wWidth; x++) {
+            BYTE index = row[x];
+            *pixel++ = keyed && index == key ? 0 : p->colours[index] | p->opaque;
+        }
+    }
+    return out;
+}
+
 /* A level of a texture with a colour key, as 32-bit BGRA for OpenGL: texels of the key colour
    (red, green and blue compared) become black with alpha 0, the others keep their colour and
    alpha (255 if the format has none). NULL if there is no memory for it. */
@@ -2839,8 +2878,9 @@ static DWORD *keyed_copy(LPDDRAWI_DDRAWSURFACE_GBL g, const DDPIXELFORMAT *pf, D
 /* All levels of a texture to the bound OpenGL texture: new storage (TexImage2D) or the same
    storage again (TexSubImage2D). A texture drawn with its colour key (keyed) goes as 32-bit
    copies with the key's texels made transparent (keyed_copy). */
-static void texture_upload(GLF *gl, const PIXFMT *f, const DDPIXELFORMAT *pf,
-                           LPDDRAWI_DDRAWSURFACE_LCL *lv, DWORD levels, int fresh, int keyed)
+static int texture_upload(GLF *gl, const PIXFMT *f, const DDPIXELFORMAT *pf,
+                           LPDDRAWI_DDRAWSURFACE_LCL *lv, DWORD levels, int fresh, int keyed,
+                           const PALETTE8 *palette)
 {
     DWORD l;
 
@@ -2856,15 +2896,20 @@ static void texture_upload(GLF *gl, const PIXFMT *f, const DDPIXELFORMAT *pf,
                 gl->CompressedTexSubImage2D(GL_TEXTURE_2D, l, 0, 0, g->wWidth, g->wHeight,
                                             f->internal, bytes, (const GLvoid *)g->fpVidMem);
         }
-        return;
+        return 1;
     }
     gl->PixelStorei(GL_UNPACK_ALIGNMENT, 1);
     for (l = 0; l < levels; l++) {
         LPDDRAWI_DDRAWSURFACE_GBL g = lv[l]->lpGbl;
-        if (keyed) {
-            DWORD *copy = keyed_copy(g, pf, lv[0]->ddckCKSrcBlt.dwColorSpaceLowValue);
-            if (!copy)
-                continue;
+        if (keyed || palette) {
+            DWORD key = lv[0]->ddckCKSrcBlt.dwColorSpaceLowValue;
+            DWORD *copy = palette ? palette_copy(g, palette, keyed, key) : keyed_copy(g, pf, key);
+            if (!copy) {
+                gl->PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+                return 0;
+            }
+            if (fresh && !l)
+                gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_BLUE);
             gl->PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
             if (fresh)
                 gl->TexImage2D(GL_TEXTURE_2D, l, GL_RGBA8, g->wWidth, g->wHeight, 0, GL_BGRA,
@@ -2888,6 +2933,7 @@ static void texture_upload(GLF *gl, const PIXFMT *f, const DDPIXELFORMAT *pf,
                               (const GLvoid *)g->fpVidMem);
     }
     gl->PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    return 1;
 }
 
 /* Direct3D's minification and mipmap filters as one OpenGL filter. Without levels below the
@@ -3280,6 +3326,7 @@ static int texture_bind(RCTX *c, DWORD h, int stage)
     TEXTURE *t;
     DDPIXELFORMAT pf;
     PIXFMT f;
+    const PALETTE8 *palette = NULL;
     DWORD stamp, fmt, levels, l;
     int keyed;
     DWORD *st = c->tss[stage];
@@ -3316,6 +3363,16 @@ static int texture_bind(RCTX *c, DWORD h, int stage)
     }
     surface_format(s, &pf);
     f = gl_format(&pf);
+    if (pf.dwFlags & DDPF_PALETTEINDEXED8) {
+        DDLOCAL *d = ddlocal(c->ddl, 0);
+        palette = d && h < d->n ? d->surf[h].palette : NULL;
+        if (!palette || pf.dwRGBBitCount != 8)
+            return 0;
+        f.bytes = 1;                    /* indices in DirectDraw, expanded when uploaded */
+        f.format = GL_BGRA;
+        f.type = GL_UNSIGNED_BYTE;
+        f.internal = GL_RGBA8;
+    }
     if (!f.bytes && !f.block) {
         SKIPPED(SKIP_TEXTURE);
         return 0;
@@ -3345,7 +3402,8 @@ static int texture_bind(RCTX *c, DWORD h, int stage)
     if (t->mem != g->fpVidMem || t->w != g->wWidth || t->h != g->wHeight || t->fmt != fmt ||
         t->levels != levels) {
         /* new: storage and contents */
-        texture_upload(gl, &f, &pf, lv, levels, 1, keyed);
+        if (!texture_upload(gl, &f, &pf, lv, levels, 1, keyed, palette))
+            return 0;
         t->mem = g->fpVidMem;
         memset(t->fmem, 0, sizeof t->fmem);
         t->w = g->wWidth;
@@ -3368,7 +3426,8 @@ static int texture_bind(RCTX *c, DWORD h, int stage)
                "sum %08lx\r\n", h, t->dirty, stamp, t->stamp, c->scene, t->scene,
                trace_on && !f.block ? sum_rows((BYTE *)g->fpVidMem, g->lPitch, g->wWidth * f.bytes,
                                    g->wHeight) : 0);
-        texture_upload(gl, &f, &pf, lv, levels, 0, keyed);
+        if (!texture_upload(gl, &f, &pf, lv, levels, 0, keyed, palette))
+            return 0;
     }
     t->stamp = stamp;
     t->scene = c->scene;
@@ -6198,6 +6257,11 @@ static DWORD WINAPI DestroyDDLocal(LPDDHAL_DESTROYDDLOCALDATA d)
 {
     DDLOCAL *l = ddlocal(d->pDDLcl, 0);
     if (l) {
+        while (l->palettes) {
+            PALETTE8 *p = l->palettes;
+            l->palettes = p->next;
+            release(p);
+        }
         release(l->surf);
         release(l->buf);                /* buffer objects go with their contexts */
         release(l->trash);
@@ -6262,7 +6326,8 @@ static int tex_blt_direct(RCTX *c, const D3DHAL_DP2TEXBLT *b, LPDDRAWI_DDRAWSURF
     TEXTURE *t;
     int whole, same;
 
-    if (!c->dx8 || !(caps2 & RB_DDSCAPS2_NOTUSERLOCKABLE) || !(ds->ddsCaps.dwCaps & DDSCAPS_TEXTURE) ||
+    if ((pf->dwFlags & DDPF_PALETTEINDEXED8) || !c->dx8 || !(caps2 & RB_DDSCAPS2_NOTUSERLOCKABLE) ||
+        !(ds->ddsCaps.dwCaps & DDSCAPS_TEXTURE) ||
         (ds->ddsCaps.dwCaps & (DDSCAPS_3DDEVICE | DDSCAPS_ZBUFFER)) ||
         !(ss->ddsCaps.dwCaps & DDSCAPS_SYSTEMMEMORY) || is_cube(ds) || is_volume(ds) || is_cube(ss) ||
         is_volume(ss) || dg->wWidth != sg->wWidth || dg->wHeight != sg->wHeight ||
@@ -6296,7 +6361,8 @@ static int tex_blt_direct(RCTX *c, const D3DHAL_DP2TEXBLT *b, LPDDRAWI_DDRAWSURF
     }
     gl->BindTexture(GL_TEXTURE_2D, t->name);    /* on the unit in use: the stages are set again */
     if (whole) {
-        texture_upload(gl, f, pf, sl, levels, !same, 0);
+        if (!texture_upload(gl, f, pf, sl, levels, !same, 0, NULL))
+            return 0;
         if (!same)
             gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, levels - 1);
         t->mem = dg->fpVidMem;
@@ -7212,6 +7278,47 @@ static void d9_fill(RCTX *c, const RB_DP2_COLOR_FILL *f)
     c->stages_dirty = 1;
 }
 
+/* Palette changes arrive in command-stream order. Keep their entries with the DirectDraw
+   local that owns the surface handles, so every device sampling that surface sees the edit. */
+static PALETTE8 *palette_get(DDLOCAL *d, DWORD handle)
+{
+    PALETTE8 *p;
+
+    for (p = d->palettes; p; p = p->next)
+        if (p->handle == handle)
+            return p;
+    p = (PALETTE8 *)alloc(sizeof *p);
+    if (p) {
+        p->handle = handle;
+        p->opaque = 0xff000000UL;
+        p->next = d->palettes;
+        d->palettes = p;
+    }
+    return p;
+}
+
+static void palette_dirty(DDLOCAL *d, DWORD surface, const PALETTE8 *p)
+{
+    OWNER owner = me();
+    int i;
+    for (i = 0; i < MAX_CONTEXTS; i++) {
+        RCTX *c = mine(&contexts[i].o, &owner) ? contexts[i].c : NULL;
+        DWORD h;
+
+        if (!c || c->ddl != d->lcl)
+            continue;
+        c->stages_dirty = 1;
+        if (surface) {
+            if (surface < c->ntex)
+                c->tex[surface].dirty = 1;
+        } else {
+            for (h = 0; h < d->n && h < c->ntex; h++)
+                if (d->surf[h].palette == p)
+                    c->tex[h].dirty = 1;
+        }
+    }
+}
+
 static DWORD variable_records(const BYTE *p, const BYTE *end, DWORD n, DWORD size, DWORD w1, DWORD w2)
 {
     DWORD used = 0, k, left = (DWORD)(end - p);
@@ -7839,6 +7946,49 @@ static DWORD WINAPI DrawPrimitives2(LPD3DHAL_DRAWPRIMITIVES2DATA d)
             cmd = data + n * size;
             break;
         }
+        case D3DDP2OP_SETPALETTE: {
+            const D3DHAL_DP2SETPALETTE *set = (const D3DHAL_DP2SETPALETTE *)data;
+            DDLOCAL *local = ddlocal(c->ddl, 0);
+            if (n > (DWORD)(end - data) / sizeof *set)
+                goto bad;
+            for (i = 0; local && i < n; i++) {
+                DWORD h = set[i].dwSurfaceHandle;
+                PALETTE8 *p;
+
+                if (!h || h >= local->n)
+                    continue;
+                p = set[i].dwPaletteHandle ? palette_get(local, set[i].dwPaletteHandle) : NULL;
+                if (set[i].dwPaletteHandle && !p)
+                    goto no_palette_memory;
+                if (p)
+                    p->opaque = set[i].dwPaletteFlags & DDRAWIPAL_ALPHA ? 0 : 0xff000000UL;
+                local->surf[h].palette = p;
+                palette_dirty(local, h, p);
+            }
+            cmd = data + n * sizeof *set;
+            break;
+        }
+        case D3DDP2OP_UPDATEPALETTE: {
+            const D3DHAL_DP2UPDATEPALETTE *u = (const D3DHAL_DP2UPDATEPALETTE *)data;
+            const PALETTEENTRY *entry = (const PALETTEENTRY *)(u + 1);
+            DDLOCAL *local = ddlocal(c->ddl, 0);
+            PALETTE8 *p;
+
+            if ((DWORD)(end - data) < sizeof *u || u->wStartIndex + u->wNumEntries > 256 ||
+                u->wNumEntries > ((DWORD)(end - data) - sizeof *u) / sizeof *entry)
+                goto bad;
+            if (local && u->dwPaletteHandle) {
+                p = palette_get(local, u->dwPaletteHandle);
+                if (!p)
+                    goto no_palette_memory;
+                for (i = 0; i < u->wNumEntries; i++)
+                    p->colours[u->wStartIndex + i] = ((DWORD)entry[i].peFlags << 24) |
+                        ((DWORD)entry[i].peRed << 16) | ((DWORD)entry[i].peGreen << 8) | entry[i].peBlue;
+                palette_dirty(local, 0, p);
+            }
+            cmd = (BYTE *)(entry + u->wNumEntries);
+            break;
+        }
         case RbDp2AddDirtyRect:
             cmd = data + n * sizeof(RB_DP2_DIRTY_RECT);
             break;
@@ -7896,7 +8046,10 @@ static DWORD WINAPI DrawPrimitives2(LPD3DHAL_DRAWPRIMITIVES2DATA d)
         }
     }
     goto done;
-bad:                                    /* a Direct3D 8 command longer than the buffer */
+no_palette_memory:
+    d->ddrval = DDERR_OUTOFMEMORY;
+    goto done;
+bad:                                    /* an invalid record in the command buffer */
     SKIPPED(SKIP_COMMAND);
     dbg("rd3d: command runs past the buffer: "); dbg_hex(CMD(cmd)->bCommand); dbg("\r\n");
     d->dwErrorOffset = cmd - start;
@@ -7912,7 +8065,7 @@ done:
 /* ---- What the HAL tells Direct3D -------------------------------------------------------------- */
 static D3DHAL_GLOBALDRIVERDATA global_data;
 static D3DHAL_CALLBACKS callbacks;
-static DDSURFACEDESC texture_formats[6];
+static DDSURFACEDESC texture_formats[7];
 
 static void texture_format(DDSURFACEDESC *d, DWORD bits, DWORD r, DWORD g, DWORD b, DWORD a)
 {
@@ -8008,7 +8161,9 @@ void d3d_init(RDD_SHARED *s, DDCORECAPS *caps)
     texture_format(&texture_formats[3], 16, 0x7C00, 0x03E0, 0x001F, 0x8000);
     texture_format(&texture_formats[4], 16, 0x0F00, 0x00F0, 0x000F, 0xF000);
     texture_format(&texture_formats[5], 16, 0x7C00, 0x03E0, 0x001F, 0);
-    global_data.dwNumTextureFormats = 6;
+    texture_format(&texture_formats[6], 8, 0, 0, 0, 0);
+    texture_formats[6].ddpfPixelFormat.dwFlags = DDPF_RGB | DDPF_PALETTEINDEXED8;
+    global_data.dwNumTextureFormats = sizeof texture_formats / sizeof texture_formats[0];
     global_data.lpTextureFormats = texture_formats;
 
     memset(&callbacks, 0, sizeof callbacks);

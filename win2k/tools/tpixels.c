@@ -373,6 +373,60 @@ static void hardware_memory(BOOL hal)
     }
 }
 
+/* Draw the same index bytes through an initial palette, a one-entry edit and a replacement. */
+static void palette_cases(void)
+{
+    DDSURFACEDESC2 d = {0};
+    IDirectDrawSurface7 *tex = NULL;
+    IDirectDrawPalette *pal = NULL, *other = NULL;
+    PALETTEENTRY table[256] = {{0}};
+    DWORD expected[4], caps = DDPCAPS_8BIT | DDPCAPS_ALLOW256;
+    int i, x, y;
+
+    d.dwSize = sizeof(d);
+    d.dwFlags = DDSD_CAPS | DDSD_PIXELFORMAT | DDSD_WIDTH | DDSD_HEIGHT;
+    d.ddsCaps.dwCaps = DDSCAPS_TEXTURE | DDSCAPS_VIDEOMEMORY;
+    d.dwWidth = d.dwHeight = 8;
+    d.ddpfPixelFormat.dwSize = sizeof(d.ddpfPixelFormat);
+    d.ddpfPixelFormat.dwFlags = DDPF_RGB | DDPF_PALETTEINDEXED8;
+    d.ddpfPixelFormat.dwRGBBitCount = 8;
+    if (!call("P8 surface", IDirectDraw7_CreateSurface(dd, &d, &tex, NULL))) goto fail;
+    for (i = 0; i < 4; i++) {
+        expected[i] = primaries[i];
+        table[i + 1].peRed = (BYTE)(expected[i] >> 16);
+        table[i + 1].peGreen = (BYTE)(expected[i] >> 8);
+        table[i + 1].peBlue = (BYTE)expected[i];
+    }
+    if (!call("create palette", IDirectDraw7_CreatePalette(dd, caps, table, &pal, NULL)) ||
+        !call("attach palette", IDirectDrawSurface7_SetPalette(tex, pal))) goto fail;
+    memset(&d, 0, sizeof(d));
+    d.dwSize = sizeof(d);
+    if (!call("lock P8", IDirectDrawSurface7_Lock(tex, NULL, &d, DDLOCK_WAIT, NULL))) goto fail;
+    for (y = 0; y < 8; y++)
+        for (x = 0; x < 8; x++)
+            ((BYTE *)d.lpSurface)[y * d.lPitch + x] = (BYTE)(1 + 2 * (y >= 4) + (x >= 4));
+    if (!call("unlock P8", IDirectDrawSurface7_Unlock(tex, NULL))) goto fail;
+    textured("P8-primaries", tex, D3DTOP_SELECTARG1, 0xffffffff, expected, 0);
+    table[1].peBlue = 255;
+    expected[0] = 0xffff00ff;
+    if (!call("change palette", IDirectDrawPalette_SetEntries(pal, 0, 1, 1, table + 1))) goto fail;
+    textured("P8-entry", tex, D3DTOP_SELECTARG1, 0xffffffff, expected, 0);
+    table[3].peRed = 255;
+    table[3].peBlue = 0;
+    expected[2] = 0xffff0000;
+    if (!call("replace palette", IDirectDraw7_CreatePalette(dd, caps, table, &other, NULL)) ||
+        !call("reattach palette", IDirectDrawSurface7_SetPalette(tex, other))) goto fail;
+    textured("P8-rebind", tex, D3DTOP_SELECTARG1, 0xffffffff, expected, 0);
+    goto done;
+fail:
+    ++failed;
+done:
+    IDirect3DDevice7_SetTexture(device, 0, NULL);
+    if (tex) IDirectDrawSurface7_Release(tex);
+    if (pal) IDirectDrawPalette_Release(pal);
+    if (other) IDirectDrawPalette_Release(other);
+}
+
 typedef struct { const GUID *wanted; BOOL found; } ENUM_DEVICE;
 static HRESULT CALLBACK device_info(LPSTR description, LPSTR name, D3DDEVICEDESC7 *d, LPVOID user)
 {
@@ -391,16 +445,17 @@ int main(int argc, char **argv)
     D3DVIEWPORT7 vp = {0, 0, Side, Side, 0, 1};
     D3DDEVICEDESC7 caps;
     HWND window;
-    BOOL tnl;
+    BOOL tnl, palette;
     if (argc < 2 || argc > 3 || (strcmp(argv[1], "hal") && strcmp(argv[1], "rgb") && strcmp(argv[1], "tnl")) ||
-        (argc == 3 && strcmp(argv[2], "xyz") && strcmp(argv[2], "persp"))) {
-        puts("Usage: tpixels hal|rgb|tnl [xyz|persp]");
+        (argc == 3 && strcmp(argv[2], "xyz") && strcmp(argv[2], "persp") && strcmp(argv[2], "palette"))) {
+        puts("Usage: tpixels hal|rgb|tnl [xyz|persp|palette]");
         return 1;
     }
     setvbuf(stdout, NULL, _IONBF, 0);
     tnl = !strcmp(argv[1], "tnl");
     hal = tnl || !strcmp(argv[1], "hal");
-    xyz = argc == 3;
+    palette = argc == 3 && !strcmp(argv[2], "palette");
+    xyz = argc == 3 && !palette;
     perspective = xyz && !strcmp(argv[2], "persp");
     e.wanted = tnl ? &IID_IDirect3DTnLHalDevice : hal ? &IID_IDirect3DHALDevice : &IID_IDirect3DRGBDevice;
     e.found = FALSE;
@@ -450,6 +505,11 @@ int main(int argc, char **argv)
     }
     printf("TPIX device guid=%08lx caps=%08lx texture_caps=%08lx filter=%08lx\n", caps.deviceGUID.Data1,
            caps.dwDevCaps, caps.dpcTriCaps.dwTextureCaps, caps.dpcTriCaps.dwTextureFilterCaps);
+    if (palette) {
+        refMode = RefOff;
+        palette_cases();
+        goto done;
+    }
     formats();
     modulate();
     alpha_test();
