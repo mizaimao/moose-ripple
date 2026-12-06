@@ -207,6 +207,10 @@ typedef struct {
      * texture's handle, zero while there is none and for textures with level surfaces of their own). */
     BOOL lightweight;
     ULONG lower;
+    /* A lightweight mipmap filled from a system-memory texture of one level, its own size: the
+     * application's texture has that one level (a lightweight surface is made for it all the
+     * same), so a draw that samples it with a mip filter misses nothing. */
+    BOOL oneLevel;
 } D7_TEXTURE;
 
 typedef struct {
@@ -687,6 +691,7 @@ static void register_texture(DISPLAY *d, PDD_DIRECTDRAW_LOCAL local, PDD_SURFACE
     t->format = rb_d7_texture_format(&g->ddpfSurface, d->mode.BitsPerPlane);
     t->mipmaps = (l->ddsCaps.dwCaps & DDSCAPS_MIPMAP) != 0;
     t->lightweight = l->lpSurfMore && (l->lpSurfMore->ddsCapsEx.dwCaps3 & 0x400) != 0;   /* DDSCAPS3_LIGHTWEIGHTMIPMAP */
+    t->oneLevel = FALSE;
     t->blocks = (l->ddsCaps.dwCaps & DDSCAPS_SYSTEMMEMORY) && compressed(t->format) ? t->format : 0;
     RtlZeroMemory(t->faceHandles, sizeof(t->faceHandles));
     if (t->mipmaps) ++d->d7draw.regMipmaps;
@@ -3128,8 +3133,16 @@ static BOOL pixel_states(D7_CONTEXT *c, RB2K_D3D8_DRAW *draw, const D8_SHADER *s
             return FALSE;
         }
         /* A lightweight mipmap that never got its lower levels is drawn from its top level. */
-        if (tex->lightweight && tex->levels == 1 && st->mipFilter >= D3DTFP_POINT && st->mipFilter <= D3DTFP_LINEAR)
-            c->display->d7draw.ignored[RB2K_D7_IGNORED_MIPMAP] += primitives;
+        if (tex->lightweight && tex->levels == 1 && !tex->oneLevel && (tex->width > 1 || tex->height > 1) &&
+            st->mipFilter >= D3DTFP_POINT && st->mipFilter <= D3DTFP_LINEAR) {
+            RB2K_D7_DRAWSTATS *ds = &c->display->d7draw;
+            ds->ignored[RB2K_D7_IGNORED_MIPMAP] += primitives;
+            ++ds->lwDraws;
+            ds->lwSize = tex->width << 16 | (tex->height & 0xffff);
+            ds->lwFormat = tex->format;
+            ds->lwHandle = tex->handle;
+            ds->lwLower = tex->lower;
+        }
         draw->samplers[k] = stage_sampler(st, tex);
         draw->borders[k] = st->border;
     }
@@ -5439,6 +5452,15 @@ static void texture_blt(D7_CONTEXT *c, const D3DNTHAL_DP2TEXBLT *b)
     if (left < 0 || top < 0 || (ULONG)right > src->width || (ULONG)bottom > src->height ||
         b->pDest.x < 0 || b->pDest.y < 0 || (ULONG)(b->pDest.x + right - left) > dst->width ||
         (ULONG)(b->pDest.y + bottom - top) > dst->height) { ++d->d7draw.texBltFailures; return; }
+    if (srcFace == ~0UL && dst->lightweight && !src->lightweight && src->width == dst->width && src->height == dst->height)
+        dst->oneLevel = src->levels == 1;
+    if (dst->lightweight && dst->levels == 1 &&
+        !(srcFace == ~0UL && !src->lightweight && src->levels > 1 && src->width == dst->width && src->height == dst->height)) {
+        if (srcFace != ~0UL || src->lightweight) ++d->d7draw.lwBltOther;
+        else if (src->levels <= 1) ++d->d7draw.lwBltOneLevel;
+        else ++d->d7draw.lwBltSize;
+        d->d7draw.lwBltSrcSize = src->width << 16 | (src->height & 0xffff);
+    }
     if (srcFace == ~0UL && dst->lightweight && !src->lightweight && src->levels > 1 &&
         src->width == dst->width && src->height == dst->height &&
         (dst->levels == 1 || dst->lower != src->handle)) {
