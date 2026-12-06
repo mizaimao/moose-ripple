@@ -156,6 +156,7 @@ static VP_STATUS find_adapter(PVOID ext, PVOID context, PWSTR args,
     a->gpu.vertexShaders = TRUE;
     a->gpu.d3d9Ddi = TRUE;
     a->gpu.hostBuffers = TRUE;   /* and vertex and index buffers kept on the host */
+    a->gpu.ffHost = TRUE;        /* and the fixed-function draws read them there too (transform 4) */
     /* A frame's draws go to an idle host ahead of the frame's end from this many command words
      * on (rb_gpu_frame_reserve); RippleD3D7EarlyWords = 0 keeps them for the end. */
     a->gpu.d7EarlyWords = RB2K_D7_EARLY_WORDS;
@@ -168,6 +169,7 @@ static VP_STATUS find_adapter(PVOID ext, PVOID context, PWSTR args,
     VideoPortGetRegistryParameters(a, L"RippleStallWait", FALSE, registry_flag, &a->gpu.stallWait);
     VideoPortGetRegistryParameters(a, L"RippleDrawsByCopy", FALSE, registry_flag, &a->gpu.drawsByCopy);
     VideoPortGetRegistryParameters(a, L"RippleTlPacked", FALSE, registry_flag, &a->gpu.tlPacked);
+    VideoPortGetRegistryParameters(a, L"RippleD3D8FfHost", FALSE, registry_flag, &a->gpu.ffHost);
     VideoPortGetRegistryParameters(a, L"RippleDepthMoveWait", FALSE, registry_flag, &a->gpu.depthMoveWait);
     VideoPortGetRegistryParameters(a, L"RippleD3D7EarlyIdleOnly", FALSE, registry_flag, &a->gpu.earlyIdleOnly);
     {

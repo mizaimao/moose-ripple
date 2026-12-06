@@ -1990,6 +1990,12 @@ typedef struct {
     const BYTE *streamData;
     ULONG streamBytes, streamStride, fvf;
     LONG streamFirst;
+    /* host: a Direct3D 8 or 9 draw from stream zero and its index buffer as stream_draw got it
+     * (type, the signed byte offset of vertex zero, indexed and the index buffer's byte offset),
+     * which an object-space fixed-function draw may draw from host buffers (ff_host_draw). */
+    BOOL host, hostIndexed;
+    ULONG hostType, hostIndexByte;
+    LONGLONG hostFirst;
 } PRIMS;
 
 /* A point draw's size and flags. Direct3D 8 and 9 draw points at
@@ -2236,7 +2242,7 @@ static HRESULT queue_record(D7_CONTEXT *c, const void *record, ULONG bytes, ULON
     drawQueueBytes += sizeof(ULONG) + bytes;
 #if RB2K_DEVCHECKS
     if (!kind) ++batchStats.records7;
-    else if (((const RB2K_D3D8_DRAW *)record)->transform == 3) ++batchStats.buffered;
+    else if (((const RB2K_D3D8_DRAW *)record)->transform >= 3) ++batchStats.buffered;
     else ++batchStats.records8;
 #endif
     c->queued = TRUE;
@@ -3189,6 +3195,8 @@ typedef struct {
 static BOOL stream_tl(D7_CONTEXT *c, const PRIMS *p, const BYTE *base, const DD_SLOT *target,
                       const TL_SOURCE *src, ULONG low, ULONG high, BOOL limit, HRESULT *hr);
 
+static BOOL ff_host_draw(D7_CONTEXT *c, const PRIMS *p, RB2K_D3D8_DRAW *draw, const ULONG *fields, HRESULT *hr);
+
 static HRESULT shader_triangles(D7_CONTEXT *c, const PRIMS *p)
 {
     LONGLONG tlEntry = (tlLast = (LONGLONG)__builtin_ia32_rdtsc());
@@ -3319,6 +3327,25 @@ static HRESULT shader_triangles(D7_CONTEXT *c, const PRIMS *p)
             RtlCopyMemory(draw->material, lit->material, sizeof(draw->material));
             RtlCopyMemory(draw->lights, lit->lights, sizeof(draw->lights));
         }
+    }
+    /* With host buffers, an object-space draw of triangles reads its vertices where they are kept
+     * on the host (transform 4): the fields' elements instead of a copy of every triangle. A
+     * texture transform of a stage with fewer than four coordinates is left to the copy, which
+     * puts a one after the last coordinate as Direct3D does (the host's fetch puts 0, 1). */
+    if (objectSpace && p->host && d->ffHost && per == 3 && c->shade != D3DSHADE_FLAT && !sized && !p->gathered) {
+        ULONG fields[RB2K_D8_FF_FIELDS];
+        BOOL lit = draw->lighting != 0, take = TRUE;
+        for (k = 0; k < RB2K_D8_FF_FIELDS; ++k) fields[k] = RB2K_D8_FF_ABSENT;
+        fields[0] = 2;                                      /* FLOAT3 at byte 0 */
+        if (diffuse) fields[1] = 4 | diffuse << 16;         /* D3DCOLOR */
+        if (specular) fields[2] = 4 | specular << 16;
+        if (lit && normal) fields[4] = 2 | normal << 16;
+        for (k = 0; k < used; ++k) {
+            if (!(sh->coords & (1UL << k)) || !coordFloats[k]) continue;
+            if (fixed && (c->stages[k].transform & 0xff) && coordFloats[k] < 4) take = FALSE;
+            fields[lit ? (k ? 4 + k : 3) : 3 + k] = (coordFloats[k] - 1) | coordOffset[k] << 16;
+        }
+        if (take && ff_host_draw(c, p, draw, fields, &hr)) return hr;
     }
     (void)tlEntry;
     TL_MARK(0);
@@ -4925,6 +4952,117 @@ static BOOL buffer_draw(D7_CONTEXT *c, ULONG type, LONGLONG first, ULONG count, 
     return TRUE;
 }
 
+/* An object-space fixed-function draw of triangles from host buffers (transform 4): draw holds
+ * its states as shader_triangles built them for the copy, fields the elements of the vertex's
+ * fields (RB2K_D8_FF_FIELDS). Stream zero and the index buffer go to the host as buffer_draw
+ * sends a vertex shader's. TRUE when the draw was taken: drawn, or skipped and counted, with its
+ * result in hr. FALSE leaves it to the copy (reason counted in hostLeft). */
+static BOOL ff_host_draw(D7_CONTEXT *c, const PRIMS *p, RB2K_D3D8_DRAW *draw, const ULONG *fields, HRESULT *hr)
+{
+    static const UCHAR size[8] = { 4, 8, 12, 16, 4, 4, 4, 8 };
+    DISPLAY *d = c->display;
+    RB2K_D7_DRAWSTATS *st = &d->d7draw;
+    RB2K_D8_BUFFER_DRAW bd;
+    D8_BUFFER *vb, *ib = NULL;
+    ULONG type = p->hostType, count = p->primitives, stride = c->streamStride, width = c->indexStride;
+    ULONG vertices = type == RbTriangleList ? 3 * count : count + 2, extent = 0, k;
+    ULONG low = 0, high = vertices - 1, how, indexHow = SyncMirror, from, bytes, place = 0, indexPlace = 0;
+    ULONG needVertex = 0, needIndex = 0, indexByte = p->hostIndexByte;
+    BOOL indexed = p->hostIndexed, changed = FALSE, rebase = FALSE;
+    LONGLONG first = p->hostFirst, bias, rest, offset, drawBias, lowest, f, t;
+    *hr = DD_OK;
+    if (c->streamUser) { ++st->hostLeft[RB2K_HOST_LEFT_USER]; return FALSE; }
+    if ((type != RbTriangleList && type != RbTriangleStrip && type != RbTriangleFan) || vertices > 0xffffff ||
+        (indexed && width != 2 && width != 4)) { ++st->hostLeft[RB2K_HOST_LEFT_SHADE]; return FALSE; }
+    for (k = 0; k < RB2K_D8_FF_FIELDS; ++k)
+        if (fields[k] != RB2K_D8_FF_ABSENT)
+            extent = max(extent, RB2K_D8_ELEMENT_OFFSET(fields[k]) + size[RB2K_D8_ELEMENT_TYPE(fields[k])]);
+    vb = stream_buffer(c, 0);
+    if (!vb || !stride || stride > 255 || stride % 4 || extent > stride) { ++st->hostLeft[RB2K_HOST_LEFT_STREAM]; return FALSE; }
+    /* Vertex zero of the draw is bias whole vertices and rest bytes into the stream, as in buffer_draw. */
+    bias = first / (LONGLONG)stride;
+    rest = first - bias * stride;
+    if (rest < 0) { --bias; rest += stride; }
+    if (bias < 0 && !indexed) { ++st->hostLeft[RB2K_HOST_LEFT_RANGE]; return FALSE; }
+    drawBias = bias < 0 ? bias : 0;
+    offset = (LONGLONG)c->streamOffsets[0] + rest + (bias > 0 ? bias * stride : 0);
+    if (offset < 0 || offset > (LONGLONG)vb->global->dwLinearSize) { ++st->hostLeft[RB2K_HOST_LEFT_RANGE]; return FALSE; }
+    if (!host_buffer(c, vb, RB2K_D8_BUFFER_VERTEX)) { ++st->hostLeft[RB2K_HOST_LEFT_BUFFER]; return FALSE; }
+    if (indexed) {
+        ib = stream_buffer(c, RB_VS_STREAMS);
+        if (!ib || indexByte % width || indexByte > ib->global->dwLinearSize ||
+            vertices > (ib->global->dwLinearSize - indexByte) / width) { ++st->hostLeft[RB2K_HOST_LEFT_INDEX]; return FALSE; }
+        if (!host_buffer(c, ib, RB2K_D8_BUFFER_INDEX)) { ++st->hostLeft[RB2K_HOST_LEFT_BUFFER]; return FALSE; }
+        indexHow = sync_buffer(c, draw->target, ib, indexByte, indexByte + vertices * width, &changed);
+        if (indexHow == SyncFailed ||
+            !index_range(c, ib, indexByte, vertices, width, changed, indexHow == SyncMirror, &low, &high)) {
+            skip_vertex(c, count, 16);
+            return TRUE;
+        }
+        if (high > 0xffffff || (LONGLONG)low + drawBias < 0) { skip_vertex(c, count, 15); return TRUE; }
+        if (indexHow == SyncStream) needIndex = vertices * width + width;
+    }
+    lowest = (LONGLONG)low + drawBias;
+    f = offset + lowest * stride;
+    t = offset + ((LONGLONG)high + drawBias) * stride + extent;
+    if (f < 0 || t > (LONGLONG)vb->hostBytes) {
+        ++st->beyondCalls;
+        st->beyondVertices += count;
+        skip_vertex(c, count, 12);
+        return TRUE;
+    }
+    from = (ULONG)f;
+    bytes = (ULONG)(t - f);
+    how = sync_buffer(c, draw->target, vb, from, (ULONG)t, &changed);
+    if (how == SyncFailed) { skip_vertex(c, count, 13); return TRUE; }
+    if (how == SyncStream) needVertex = (bytes + 3) & ~3UL;
+    if ((needVertex && !arena_room(c, RB2K_D8_BUFFER_VERTEX, needVertex)) ||
+        (needIndex && !arena_room(c, RB2K_D8_BUFFER_INDEX, needIndex))) { ++st->hostLeft[RB2K_HOST_LEFT_BUFFER]; return FALSE; }
+    if (indexHow == SyncStream) {
+        indexPlace = stream_put(c, draw->target, RB2K_D8_BUFFER_INDEX, ib, indexByte, vertices * width, width);
+        if (indexPlace == ~0UL) { skip_vertex(c, count, 13); return TRUE; }
+    }
+    if (how == SyncStream) {
+        place = stream_put(c, draw->target, RB2K_D8_BUFFER_VERTEX, vb, from, bytes, 4);
+        if (place == ~0UL) { skip_vertex(c, count, 13); return TRUE; }
+        if ((LONGLONG)place < lowest * stride) rebase = TRUE;
+        ++st->hostStreamed;
+    }
+    RtlZeroMemory(&bd, sizeof(bd));
+    bd.mode = type;     /* triangles, strips and fans have Gallium's numbers */
+    bd.count = vertices;
+    bd.streams = 1;
+    bd.stream[0].stride = stride;
+    if (how == SyncStream) {
+        bd.stream[0].buffer = c->arenas[RB2K_D8_BUFFER_VERTEX].host;
+        bd.stream[0].offset = rebase ? place : place - (ULONG)(lowest * stride);
+    } else {
+        bd.stream[0].buffer = vb->host;
+        bd.stream[0].offset = (ULONG)(offset + (rebase ? lowest * stride : 0));
+    }
+    if (!bd.stream[0].buffer) { skip_vertex(c, count, 13); return TRUE; }
+    if (indexed) {
+        bd.indexBuffer = indexHow == SyncStream ? c->arenas[RB2K_D8_BUFFER_INDEX].host : ib->host;
+        bd.indexOffset = indexHow == SyncStream ? indexPlace : indexByte;
+        bd.indexSize = width;
+        bd.bias = rebase ? -(LONG)low : (LONG)drawBias;
+        bd.minIndex = low;
+        bd.maxIndex = high;
+        if (!bd.indexBuffer) { skip_vertex(c, count, 13); return TRUE; }
+    }
+    draw->transform = 4;
+    draw->vertexConstants = 0;
+    draw->count = vertices;
+    RtlCopyMemory(draw->vertices, &bd, sizeof(bd));
+    RtlCopyMemory(draw->vertices + RB2K_D8_BUFFER_DRAW_WORDS, fields, RB2K_D8_FF_FIELDS * sizeof(ULONG));
+    ++st->hostDraws;
+    ++st->psDraws;
+    host_log(d, RB2K_HOST_LOG_DRAW, bd.stream[0].buffer, bd.stream[0].offset, bd.indexBuffer, bd.indexOffset, vertices,
+             low | high << 16, (ULONG)bd.bias);
+    *hr = queue_record(c, draw, FIELD_OFFSET(RB2K_D3D8_DRAW, vertices) + sizeof(ULONG) * RB2K_D8_FF_WORDS, RB2K_D8_RECORD, count);
+    return TRUE;
+}
+
 /* One DirectX 8 draw. first is the signed byte offset of vertex zero in
  * stream zero; an indexed draw reads 16-bit indices from indexByte on. */
 /* ---- fixed-function vertices through a declaration ----
@@ -5123,6 +5261,11 @@ static HRESULT stream_draw(D7_CONTEXT *c, LPD3DNTHAL_DRAWPRIMITIVES2DATA a, ULON
         prims.streamFirst = (LONG)first;
         prims.streamStride = c->streamStride;
         prims.fvf = c->fvf;
+        prims.host = TRUE;
+        prims.hostType = type;
+        prims.hostFirst = first;
+        prims.hostIndexed = indexed;
+        prims.hostIndexByte = indexByte;
     }
     indices = type == RbTriangleList ? 3 * count : type == RbLineList ? 2 * count :
               type == RbPointList ? count : type == RbLineStrip ? count + 1 : count + 2;

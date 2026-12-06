@@ -27,7 +27,11 @@ enum {
     /* Vertex and pixel programs: a host shader for each program slot, and boundVertex's value
      * for one (above the fixed vertex shaders' bits). */
     ProgramBase = 0x10000, ProgramBound = 0x10000,
-    ElementsBase = 0x20000      /* the vertex elements of a vertex program for host buffers, by its slot */
+    ElementsBase = 0x20000,     /* the vertex elements of a vertex program for host buffers, by its slot */
+    /* Object-space draws on host buffers (transform 4): the vertex shader and elements of each
+     * ffKeys entry; boundVertex holds FfShaderBase plus the entry, boundElements FfElementsBound
+     * plus it. */
+    FfShaderBase = 0x30000, FfElementsBase = 0x30100, FfElementsBound = 0x2000
 };
 enum { PointBound = 0x10000 };   /* boundRaster while the point rasterizer is bound */
 /* SizedText: room for a vertex shader text with point_lines after it. */
@@ -1348,9 +1352,12 @@ BOOLEAN rb_gpu_d8_valid(const RB2K_D3D8_DRAW *d)
         ((d->blend & RB2K_D7_ON) && (!blend_valid((d->blend >> 8) & 255) || !blend_valid(d->blend & 255)))) return FALSE;
     if (d->cull < CullNone || d->cull > CullCcw || (d->constantCount != 8 && d->constantCount != 16 && d->constantCount != 32)) return FALSE;
     if (d->transform == 3 && (d->lighting || !d->vertexProgram || d->vertexConstants > RB2K_D8_VS_CONSTANTS)) return FALSE;
+    /* Object space on host buffers: triangles, the point sizes of the fixed-function shaders not among them. */
+    if (d->transform == 4 && (d->vertexConstants || d->primitive != RB2K_PRIM_TRIANGLES || (d->pointFlags & RB2K_POINT_SIZED)))
+        return FALSE;
     if (d->transform == 2 && (d->lighting || !d->vertexProgram || d->vertexConstants > RB2K_D8_VS_CONSTANTS ||
         !d->vertexWords || d->vertexWords % 4 || d->vertexWords > RB2K_D8_VS_VERTEX_WORDS)) return FALSE;
-    if (d->primitive > RB2K_PRIM_POINTS || (d->transform != 3 && d->count % PRIM_VERTICES(d->primitive)) ||
+    if (d->primitive > RB2K_PRIM_POINTS || (d->transform < 3 && d->count % PRIM_VERTICES(d->primitive)) ||
         d->pointFlags > (RB2K_POINT_SPRITE | RB2K_POINT_PER_VERTEX | RB2K_POINT_SIZED | RB2K_POINT_SCALED) ||
         d->pointSize > RB2K_POINT_SIZE_MAX ||
         /* Sizes worked out by the fixed-function vertex shaders: points, with the size in the last of at
@@ -1360,7 +1367,7 @@ BOOLEAN rb_gpu_d8_valid(const RB2K_D3D8_DRAW *d)
         ((d->pointFlags & RB2K_POINT_SCALED) && (!(d->pointFlags & RB2K_POINT_SIZED) || d->transform != 1)) ||
         d->clipMask > 63 || d->scissorOn > 1 || (d->scissorOn && (d->scissor[0] > 8192 || d->scissor[1] > 8192 || d->scissor[2] > 8192 ||
         d->scissor[3] > 8192)) ||
-        d->transform > 3 || (d->transform && (!d->viewport[2] || !d->viewport[3] ||
+        d->transform > 4 || (d->transform && (!d->viewport[2] || !d->viewport[3] ||
         d->viewport[0] > 8192 || d->viewport[1] > 8192 || d->viewport[2] > 8192 || d->viewport[3] > 8192)))
         return FALSE;
     for (k = 0; k < RB2K_D8_STAGES; ++k)
@@ -1418,17 +1425,18 @@ static BOOLEAN program_shader(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *ima
     return TRUE;
 }
 
+/* FLOAT1..FLOAT4, then D3DCOLOR as its four bytes (the program orders them), UBYTE4 and the
+ * SHORTs as numbers. */
+static const UCHAR elementFormats[8] = {
+    VIRGL_FORMAT_R32_FLOAT, VIRGL_FORMAT_R32G32_FLOAT, VIRGL_FORMAT_R32G32B32_FLOAT, VIRGL_FORMAT_R32G32B32A32_FLOAT,
+    VIRGL_FORMAT_R8G8B8A8_UNORM, VIRGL_FORMAT_R8G8B8A8_USCALED, VIRGL_FORMAT_R16G16_SSCALED,
+    VIRGL_FORMAT_R16G16B16A16_SSCALED
+};
+
 /* The vertex elements of a draw from host buffers: an object for each vertex program, made from
  * the program's element list at ElementsBase plus its slot, and bound when another is. */
 static BOOLEAN program_elements(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image, ULONG slot)
 {
-    /* FLOAT1..FLOAT4, then D3DCOLOR as its four bytes (the program orders them), UBYTE4 and the
-     * SHORTs as numbers. */
-    static const UCHAR formats[8] = {
-        VIRGL_FORMAT_R32_FLOAT, VIRGL_FORMAT_R32G32_FLOAT, VIRGL_FORMAT_R32G32B32_FLOAT, VIRGL_FORMAT_R32G32B32A32_FLOAT,
-        VIRGL_FORMAT_R8G8B8A8_UNORM, VIRGL_FORMAT_R8G8B8A8_USCALED, VIRGL_FORMAT_R16G16_SSCALED,
-        VIRGL_FORMAT_R16G16B16A16_SSCALED
-    };
     RB2K_D7_STATE *s = &image->d7;
     ULONG words[4 + 4 * RB2K_D8_ELEMENTS], n = 0, k, count = gpu->programs[slot].elementCount;
     if (!(s->elementsMade[slot / 32] & (1UL << (slot & 31)))) {
@@ -1439,7 +1447,7 @@ static BOOLEAN program_elements(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *i
             words[n++] = RB2K_D8_ELEMENT_OFFSET(e);
             words[n++] = 0;                             /* per vertex */
             words[n++] = RB2K_D8_ELEMENT_STREAM(e);
-            words[n++] = formats[RB2K_D8_ELEMENT_TYPE(e)];
+            words[n++] = elementFormats[RB2K_D8_ELEMENT_TYPE(e)];
         }
         s->elementsMade[slot / 32] |= 1UL << (slot & 31);
     }
@@ -1478,6 +1486,132 @@ static BOOLEAN same_ps_constants(const RB2K_D7_STATE *s, const RB2K_D3D8_DRAW *d
 
 /* program: the TGSI text of the pixel shader; textures: the texture of each
  * stage it samples, NULL for the others. */
+/* ---- object-space fixed-function draws on host buffers (transform 4) ---- */
+
+static void put_span(TEXT *t, const char *a, const char *end)
+{
+    while (a < end) {
+        if (t->n + 1 >= t->size) { t->overflow = TRUE; return; }
+        t->p[t->n++] = *a++;
+    }
+    t->p[t->n] = 0;
+}
+
+static BOOLEAN text_is_prefix(const char *a, const char *prefix)
+{
+    while (*prefix && *a == *prefix) ++a, ++prefix;
+    return !*prefix;
+}
+
+static const char *find_span(const char *a, const char *end, const char *what)
+{
+    for (; a < end; ++a) {
+        const char *x = a, *w = what;
+        while (*w && x < end && *x == *w) ++x, ++w;
+        if (!*w) return a;
+    }
+    return NULL;
+}
+
+/* The object-space shader text base (ps_vertex_text or ps_lit_text, which fetch each vertex field
+ * from the constants with a MOV from CONST[ADDR[0].x+field]) with those fetches reading the
+ * vertex attributes instead: IN[n] for the n-th field present (colours as D3DCOLOR's bytes, put
+ * in order), or Direct3D's default for a field the vertex lacks. Both bases have IMM[0].x one and
+ * IMM[0].z zero. 0 when the base has a fetch of another shape. */
+static ULONG ff_text(char *out, ULONG size, const char *base, BOOLEAN lit, const ULONG *fields)
+{
+    static const char addr[] = "CONST[ADDR[0].x";
+    TEXT t;
+    ULONG in[RB2K_D8_FF_FIELDS], inputs = 0, k;
+    const char *p = base;
+    t.p = out; t.n = 0; t.line = 0; t.size = size; t.overflow = FALSE;
+    for (k = 0; k < RB2K_D8_FF_FIELDS; ++k) in[k] = fields[k] == RB2K_D8_FF_ABSENT ? ~0UL : inputs++;
+    if (!text_is_prefix(base, "VERT\n")) return 0;
+    put(&t, "VERT\n");
+    for (k = 0; k < inputs; ++k) { put(&t, "DCL IN["); number(&t, k); put(&t, "]\n"); }
+    p += 5;
+    while (*p) {
+        const char *e = p, *m, *mov;
+        while (*e && *e != '\n') ++e;
+        m = find_span(p, e, addr);
+        mov = find_span(p, e, ": MOV ");
+        if (m && mov && mov < m) {
+            const char *q = m + sizeof(addr) - 1;
+            ULONG f = 0;
+            if (*q == '+') for (++q; *q >= '0' && *q <= '9'; ++q) f = 10 * f + (ULONG)(*q - '0');
+            if (*q != ']' || q[1] == '.' || f >= RB2K_D8_FF_FIELDS) return 0;
+            put_span(&t, p, m);
+            if (in[f] != ~0UL) {
+                put(&t, "IN["); number(&t, in[f]); put(&t, f == 1 || f == 2 ? "].zyxw" : "]");
+            } else if (!f) return 0;
+            else put(&t, f == 1 ? "IMM[0].xxxx" : f == 2 || (lit && f == 4) ? "IMM[0].zzzz" : "IMM[0].zzzx");
+            put_span(&t, q + 1, e);
+        } else put_span(&t, p, e);
+        put(&t, "\n");
+        p = *e ? e + 1 : e;
+    }
+    return t.overflow ? 0 : t.n + 1;
+}
+
+/* The vertex shader and elements of a transform 4 draw, made at the first draw of their key in
+ * this colour context (or in place of the oldest), and bound. */
+static BOOLEAN ff_shader(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image, const RB2K_D3D8_DRAW *d)
+{
+    static char base[LitText], text[SizedText];
+    RB2K_D7_STATE *s = &image->d7;
+    const ULONG *fields = d->vertices + RB2K_D8_BUFFER_DRAW_WORDS;
+    ULONG key[1 + RB2K_D8_FF_FIELDS], words[4 + 4 * RB2K_D8_FF_FIELDS], n = 0, i, k;
+    BOOLEAN clip = d->clipMask != 0, lit = d->lighting != 0;
+    key[0] = (lit ? 1 : 0) | (clip ? 2 : 0);
+    for (k = 0; k < RB2K_D8_FF_FIELDS; ++k) key[1 + k] = fields[k];
+    for (i = 0; i < s->ffUsed; ++i) {
+        for (k = 0; k <= RB2K_D8_FF_FIELDS && s->ffKeys[i][k] == key[k]; ++k) {}
+        if (k > RB2K_D8_FF_FIELDS) break;
+    }
+    if (i == s->ffUsed) {
+        ULONG size, count = 0;
+        if (s->ffUsed < RB2K_D7_FF_KEYS) i = s->ffUsed++;
+        else {
+            i = s->ffNext;
+            s->ffNext = (s->ffNext + 1) % RB2K_D7_FF_KEYS;
+            words[n++] = DESTROY(VIRGL_OBJECT_SHADER); words[n++] = FfShaderBase + i;
+            words[n++] = DESTROY(VIRGL_OBJECT_VERTEX_ELEMENTS); words[n++] = FfElementsBase + i;
+            if (s->boundVertex == FfShaderBase + i) s->boundVertex = 0;
+            if (s->boundElements == FfElementsBound + i) s->boundElements = ~0UL;
+            s->ffKeys[i][0] = ~0UL;     /* no key until it is made again */
+            if (!rb_gpu_frame_words(gpu, r, image, words, n)) return FALSE;
+            n = 0;
+        }
+        size = lit ? ps_lit_text(base, clip, FALSE) : ps_vertex_text(base, TRUE, clip, FALSE);
+        size = size ? ff_text(text, sizeof(text), base, lit, fields) : 0;
+        if (!size) { r->status = ERROR_INVALID_DATA; r->stage = RB2K_STAGE_TRANSFER; return FALSE; }
+        if (!shader(gpu, r, image, FfShaderBase + i, VertexStage, text, size)) return FALSE;
+        for (k = 0; k < RB2K_D8_FF_FIELDS; ++k) count += fields[k] != RB2K_D8_FF_ABSENT;
+        words[n++] = CREATE(VIRGL_OBJECT_VERTEX_ELEMENTS, VIRGL_OBJ_VERTEX_ELEMENTS_SIZE(count));
+        words[n++] = FfElementsBase + i;
+        for (k = 0; k < RB2K_D8_FF_FIELDS; ++k) {
+            ULONG e = fields[k];
+            if (e == RB2K_D8_FF_ABSENT) continue;
+            words[n++] = RB2K_D8_ELEMENT_OFFSET(e);
+            words[n++] = 0;                             /* per vertex */
+            words[n++] = RB2K_D8_ELEMENT_STREAM(e);
+            words[n++] = elementFormats[RB2K_D8_ELEMENT_TYPE(e)];
+        }
+        for (k = 0; k <= RB2K_D8_FF_FIELDS; ++k) s->ffKeys[i][k] = key[k];
+        ++gpu->d7Profile.caches[RB2K_CACHE_VS_PROGRAM][Fresh];
+    } else ++gpu->d7Profile.caches[RB2K_CACHE_VS_PROGRAM][Hit];
+    if (s->boundVertex != FfShaderBase + i) {
+        words[n++] = VIRGL_CMD0(VIRGL_CCMD_BIND_SHADER,0,VIRGL_BIND_SHADER_SIZE); words[n++] = FfShaderBase + i;
+        words[n++] = VertexStage;
+        s->boundVertex = FfShaderBase + i;
+    }
+    if (s->boundElements != FfElementsBound + i) {
+        words[n++] = BIND(VIRGL_OBJECT_VERTEX_ELEMENTS); words[n++] = FfElementsBase + i;
+        s->boundElements = FfElementsBound + i;
+    }
+    return !n || rb_gpu_frame_words(gpu, r, image, words, n);
+}
+
 BOOLEAN rb_gpu_d8_draw(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image, const RB2K_D3D8_DRAW *d,
                        const char *program, ULONG programBytes, const char *vertexProgram, ULONG vertexBytes,
                        RB2K_TEXTURE *const *textures)
@@ -1485,7 +1619,7 @@ BOOLEAN rb_gpu_d8_draw(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image, con
     RB2K_D7_STATE *s = &image->d7;
     ULONG words[192], n = 0, slot, key[6], state, i, k, h[RB2K_D8_SAMPLERS], views[RB2K_D8_SAMPLERS], busy = 0;
     /* buffered: the vertices are in host buffers named by the RB2K_D8_BUFFER_DRAW after the constants. */
-    BOOLEAN shaded = d->transform >= 2, buffered = d->transform == 3, sameConstants;
+    BOOLEAN shaded = d->transform == 2 || d->transform == 3, buffered = d->transform >= 3, sameConstants;
     /* sized: the fixed-function vertex shader works out each point's size (point_lines). */
     BOOLEAN sized = d->transform < 2 && (d->pointFlags & RB2K_POINT_SIZED) != 0;
     const RB2K_D8_BUFFER_DRAW *bd = (const RB2K_D8_BUFFER_DRAW *)(d->vertices + 4 * d->vertexConstants);
@@ -1532,7 +1666,9 @@ BOOLEAN rb_gpu_d8_draw(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image, con
         if (buffered && !program_elements(gpu, r, image, slot)) return FALSE;
     }
     if (!buffered && !plain_elements(gpu, r, image)) return FALSE;
-    if (!shaded) {
+    if (d->transform == 4) {
+        if (!ff_shader(gpu, r, image, d)) return FALSE;
+    } else if (!shaded) {
         /* Index 1: the clip variants of the object-space shaders (user clip planes). */
         static char transformedText[LitText], objectText[2][LitText], litText[2][LitText], sizedText[SizedText];
         static ULONG transformedSize, objectSize[2], litSize[2];

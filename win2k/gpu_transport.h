@@ -10,7 +10,7 @@
 /* Host state objects one colour context has created for Direct3D draws.
  * Each table maps a validated key to a fixed object handle range. */
 enum { RB2K_D7_DSA_KEYS = 16, RB2K_D7_BLEND_KEYS = 8, RB2K_D7_SAMPLER_KEYS = 8,
-       RB2K_D7_SHADER_KEYS = 16, RB2K_D8_SAMPLER_KEYS = 16 };
+       RB2K_D7_SHADER_KEYS = 16, RB2K_D8_SAMPLER_KEYS = 16, RB2K_D7_FF_KEYS = 8 };
 typedef struct {
     ULONG keys[RB2K_D7_SHADER_KEYS > RB2K_D7_DSA_KEYS ? RB2K_D7_SHADER_KEYS : RB2K_D7_DSA_KEYS][6];
     ULONG used, next, bound;
@@ -40,6 +40,10 @@ typedef struct {
      * ElementsBase plus its slot (elementsMade, a bit a slot); boundElements is the slot plus
      * one of the object bound, 0 for the empty one of the draws that carry their vertices. */
     ULONG elementsMade[RB2K_D8_PROGRAMS / 32], boundElements;
+    /* Object-space draws on host buffers (transform 4): a vertex shader and its elements for each
+     * key (lighting and clip bits, then the fields' element words), FfBase plus the entry; ffUsed
+     * entries, the next one replaced at ffNext. */
+    ULONG ffKeys[RB2K_D7_FF_KEYS][1 + RB2K_D8_FF_FIELDS], ffUsed, ffNext;
     ULONG stencilRef;                   /* the reference value sent, plus 0x100 once sent */
 } RB2K_D7_STATE;
 
@@ -218,6 +222,7 @@ typedef struct {
     void (*selectPage)(PVOID adapter, ULONG page);
     PVOID adapter;
     BOOLEAN tlPacked;        /* RippleTlPacked: passed on to the display driver (RB2K_DD_TL_PACKED) */
+    BOOLEAN ffHost;          /* RippleD3D8FfHost (on unless 0): passed on as RB2K_DD_FF_HOST */
     BOOLEAN noDirectUploads; /* RippleD3D7DirectUploads=0: IOCTL_RB2K_D8_BUFFER_DIRECT is refused */
     BOOLEAN earlyIdleOnly;   /* RippleD3D7EarlyIdleOnly: no early packet while a frame's end is in flight */
     BOOLEAN depthMoveWait;   /* RippleDepthMoveWait: a depth buffer leaving a target waits for that target's frame */
