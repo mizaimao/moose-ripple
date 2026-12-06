@@ -221,8 +221,13 @@ Windows starts. Change the desktop resolution in Display Properties, keeping the
 colour depth, then switch back if desired. On the Iris Xe test host with the published
 0.6.2 files and DirectX 8.0a, changing from 640×480 to 800×600 and back at 32 bits
 made 640×480 at 16 bits available to DirectDraw. `ddtest restore` then entered that mode,
-lost and restored its surfaces, and flipped successfully. Restarting Windows can bring
-the problem back.
+lost and restored its surfaces, and flipped successfully. If you have built the test
+utilities with `tools/win9x/build-tools.sh`, run `modeset reset` before starting the game.
+It reapplies the current resolution and colour depth for this Windows session. On an
+800×600×32 desktop, DirectDraw then enumerated 640×480 at 8, 16 and 32 bits and the
+16-bit restore test passed. The same command at 640×480×32 let the first DirectDraw
+program after startup enter 16-bit mode and restore its surfaces. Repeat the reset
+after restarting Windows if needed.
 
 On 2026-11-28, the 0.6.1 release files matched the disc on both a fresh Windows 98 SE
 installation and an upgraded guest. With DirectX 9.0c, both passed all 125 Direct3D 9
