@@ -298,6 +298,9 @@ typedef struct {
      * 6 gathered layout, 7 switched off, 8 went on (host route tried), 9 texture transform
      * with fewer than four coordinates. Draws, not primitives. */
     ULONG ffWhy[2][10];
+    /* Transformed-vertex draws by their vertex buffer (ff_why): static since its last such draw,
+     * rewritten, writes not tracked; draws and vertex bytes. */
+    ULONG xfCount[3], xfBytes[3];
 } RB2K_D7_DRAWSTATS;
 enum { RB2K_D7_FAIL_RANGE, RB2K_D7_FAIL_VBCAPS, RB2K_D7_FAIL_LINEAR, RB2K_D7_FAIL_ADDRESS,
        RB2K_D7_FAIL_PROBE, RB2K_D7_FAIL_IMMEDIATE, RB2K_D7_FAIL_LENGTH, RB2K_D7_FAIL_OTHER };

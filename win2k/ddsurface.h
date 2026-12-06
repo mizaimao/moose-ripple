@@ -50,6 +50,7 @@
 #define RB2K_DD_DRAWS_AT 2048           /* accepts IOCTL_RB2K_D3D7_DRAWS_AT */
 #define RB2K_DD_TL_PACKED 4096          /* RippleTlPacked: transformed vertices are repacked field by field as before (measuring) */
 #define RB2K_DD_FF_HOST 8192            /* object-space fixed-function draws on host buffers (transform 4); RippleD3D8FfHost=0 turns it off */
+#define RB2K_DD_XF_HOST 16384           /* and transformed-vertex draws too (field 0 FLOAT4); RippleD3D8XfHost=0 turns it off */
 #define RB2K_DD_IOCTL(n) CTL_CODE(FILE_DEVICE_VIDEO,n,METHOD_BUFFERED,FILE_ANY_ACCESS)
 #define IOCTL_RB2K_DD_QUERY   RB2K_DD_IOCTL(0x901)
 #define IOCTL_RB2K_DD_CREATE  RB2K_DD_IOCTL(0x902)

@@ -48,7 +48,8 @@ static VP_STATUS query(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
                                  RB2K_DD_Z24S8 | RB2K_DD_LARGE_DRAW_QUEUE |
                                  (gpu->drawsByCopy ? 0 : RB2K_DD_DRAWS_AT) |
                                  (gpu->tlPacked ? RB2K_DD_TL_PACKED : 0) |
-                                 (gpu->d3d8 && gpu->vertexShaders && gpu->hostBuffers && gpu->ffHost ? RB2K_DD_FF_HOST : 0);
+                                 (gpu->d3d8 && gpu->vertexShaders && gpu->hostBuffers && gpu->ffHost ? RB2K_DD_FF_HOST : 0) |
+                                 (gpu->d3d8 && gpu->vertexShaders && gpu->hostBuffers && gpu->ffHost && gpu->xfHost ? RB2K_DD_XF_HOST : 0);
     }
     packet->StatusBlock->Information = sizeof(*caps);
     return NO_ERROR;
@@ -580,8 +581,10 @@ static BOOLEAN draw_one8(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_IMAGE *ima
         !buffer_draw_valid(gpu, (const RB2K_D8_BUFFER_DRAW *)(d->vertices + 4 * d->vertexConstants), d->count,
                            gpu->programs[vertex].elements, gpu->programs[vertex].elementCount) :
         d->transform == 4 ?
-        /* The position is FLOAT3, from a stream that is given; every field present is checked. */
-        (RB2K_D8_ELEMENT_TYPE(d->vertices[RB2K_D8_BUFFER_DRAW_WORDS]) != 2 ||
+        /* The position is FLOAT3 (object space), or FLOAT4 (transformed, unlit), from a stream that
+         * is given; every field present is checked. */
+        ((RB2K_D8_ELEMENT_TYPE(d->vertices[RB2K_D8_BUFFER_DRAW_WORDS]) != 2 &&
+          (RB2K_D8_ELEMENT_TYPE(d->vertices[RB2K_D8_BUFFER_DRAW_WORDS]) != 3 || d->lighting)) ||
          !buffer_draw_valid(gpu, (const RB2K_D8_BUFFER_DRAW *)d->vertices, d->count,
                             d->vertices + RB2K_D8_BUFFER_DRAW_WORDS, RB2K_D8_FF_FIELDS)) :
         d->transform == 2 && gpu->programs[vertex].elementCount)

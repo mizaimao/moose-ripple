@@ -174,6 +174,8 @@ static int report(void)
                 for (k2 = 0; k2 < 10; ++k2) printf(" %lu", s.ffWhy[site][k2]);
                 printf("\n");
             }
+            printf("D7XFBUF static=%lu/%lu rewritten=%lu/%lu untracked=%lu/%lu\n", s.xfCount[0], s.xfBytes[0],
+                   s.xfCount[1], s.xfBytes[1], s.xfCount[2], s.xfBytes[2]);
         }
         printf("D7RTT target_textures=%lu texture_skips=%lu,%lu,%lu,%lu\n", s.targetTextures, s.texSkips[0],
                s.texSkips[1], s.texSkips[2], s.texSkips[3]);

@@ -3382,7 +3382,12 @@ missing coordinate set 0, 0, 0, 1), with the same constants, lights and outputs,
 side does not change. Eight shaders and their vertex layouts are kept per colour context. The
 older two-stage path (`triangles`) hands such draws to `shader_triangles` too.
 
-Point lists go the same way (the point rasterizer and sprite coordinates are the host's, as
+Transformed vertices (`D3DFVF_XYZRHW`, Direct3D 8 and 9 programs, no vertex fog) go the same way
+since wq99: the position element is FLOAT4 and the miniport binds its transformed-vertex shader;
+they are not clipped to the viewport or by user planes, as on the copy path. `RippleD3D8XfHost=0`
+turns this alone off (`RB2K_DD_XF_HOST`). Most such vertices sit in the runtime's own buffer,
+refilled every frame (d7draw `D7XFBUF`), so their bytes still cross; what goes is the packing.
+2001 SE on nano, untimed: Car Chase low 329 -> 354 fps, Lobby low 314 -> 329. Point lists go the same way (the point rasterizer and sprite coordinates are the host's, as
 for every point draw); 2001 SE's Point Sprites test went from 20 to 263 M sprites a second on
 nano (about 1,000 copied records per draw before). Still copied: flat shading (the first
 vertex's colours), lines, points whose size the vertex shader works out (`RB2K_POINT_SIZED`), draws from the
