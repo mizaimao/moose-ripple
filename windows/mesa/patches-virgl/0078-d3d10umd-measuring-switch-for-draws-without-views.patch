@@ -1,0 +1,190 @@
+d3d10umd: measuring switch RIPPLE_NOVIEW for draws with no pixel shader and no views
+
+Not for merging as it is: a measuring switch, off unless RIPPLE_NOVIEW is set in the process
+environment. Draws with no pixel shader, no render target and no depth view (stream output
+passes) while no occlusion query counts samples: 1 binds the rasterizer state with
+rasterizer_discard (Direct3D 10 does no pixel work there; the host rasterized them over the
+8192x8192 framebuffer of patch 0072), 2 drops them (a ceiling only).
+
+---
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -118,6 +118,8 @@
+    unsigned shader_serial;
+    struct RasterizerState *rasterizer;   /* the one set now */
+    unsigned rasterizer_clip;             /* clip distances switched on in what is bound */
++   unsigned occlusion_queries;           /* occlusion queries begun and not yet ended */
++   bool noview_skip;                     /* RIPPLE_NOVIEW=2: the draw being set up is dropped */
+    void *so_vs_bound;   /* the vertex shader variant bound now, if one is */
+    Shader *bound_empty_gs;
+    Shader *bound_vs;
+@@ -386,6 +388,8 @@
+     * when a shader that writes that many is drawn with */
+    struct pipe_rasterizer_state state;
+    void *clip_handle[8];
++   /* moose-ripple: the same state with rasterizer_discard, for RIPPLE_NOVIEW=1 (Draw.cpp) */
++   void *discard_handle;
+ };
+ 
+ 
+@@ -485,6 +489,7 @@
+    UINT GetDataCount;
+ 
+    D3D10_DDI_QUERY_DATA_PIPELINE_STATISTICS Statistics;
++   bool counting;   /* moose-ripple: an occlusion query between its begin and end */
+ };
+ 
+ 
+--- a/src/gallium/frontends/d3d10umd/Rasterizer.cpp
++++ b/src/gallium/frontends/d3d10umd/Rasterizer.cpp
+@@ -240,6 +240,7 @@
+ 
+    pRasterizerState->state = state;
+    memset(pRasterizerState->clip_handle, 0, sizeof pRasterizerState->clip_handle);
++   pRasterizerState->discard_handle = NULL;
+    pRasterizerState->handle = pipe->create_rasterizer_state(pipe, &state);
+ }
+ 
+@@ -274,6 +275,9 @@
+       if (pRasterizerState->clip_handle[i]) {
+          pipe->delete_rasterizer_state(pipe, pRasterizerState->clip_handle[i]);
+       }
++   }
++   if (pRasterizerState->discard_handle) {
++      pipe->delete_rasterizer_state(pipe, pRasterizerState->discard_handle);
+    }
+    pipe->delete_rasterizer_state(pipe, pRasterizerState->handle);
+ }
+--- a/src/gallium/frontends/d3d10umd/Query.cpp
++++ b/src/gallium/frontends/d3d10umd/Query.cpp
+@@ -140,6 +140,9 @@
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    Query *pQuery = CastQuery(hQuery);
+ 
++   if (pQuery->counting) {
++      CastDevice(hDevice)->occlusion_queries--;
++   }
+    if (pQuery->handle) {
+       pipe->destroy_query(pipe, pQuery->handle);
+    }
+@@ -172,6 +175,14 @@
+    if (state) {
+       assert(CastQuery(hQuery)->pipe_type < PIPE_QUERY_TYPES);
+       pipe->begin_query(pipe, state);
++   }
++
++   /* moose-ripple: draws with no views count samples while one runs (RIPPLE_NOVIEW, Draw.cpp) */
++   Query *pQuery = CastQuery(hQuery);
++   if (!pQuery->counting && (pQuery->pipe_type == PIPE_QUERY_OCCLUSION_COUNTER ||
++                             pQuery->pipe_type == PIPE_QUERY_OCCLUSION_PREDICATE)) {
++      pQuery->counting = true;
++      pDevice->occlusion_queries++;
+    }
+ }
+ 
+@@ -199,6 +210,11 @@
+    Query *pQuery = CastQuery(hQuery);
+    struct pipe_query *state = pQuery->handle;
+ 
++   if (pQuery->counting) {
++      pQuery->counting = false;
++      pDevice->occlusion_queries--;
++   }
++
+    pQuery->SeqNo = ++pDevice->LastEmittedQuerySeqNo;
+    pQuery->GetDataCount = 0;
+ 
+--- a/src/gallium/frontends/d3d10umd/Draw.cpp
++++ b/src/gallium/frontends/d3d10umd/Draw.cpp
+@@ -485,6 +485,41 @@
+          }
+          pipe->bind_rasterizer_state(pipe, handle);
+          pDevice->rasterizer_clip = planes;
++      }
++   }
++
++   /*
++    * moose-ripple measuring switch RIPPLE_NOVIEW, off unless set: draws with no pixel
++    * shader, no render target and no depth view (stream output passes; 4,238 of 4,506 draws
++    * in a frame of 3DMark Vantage graphics test 2) while no occlusion query counts samples.
++    * Direct3D 10 does no pixel work for them; here the host still rasterizes them over the
++    * framebuffer such draws get (8192x8192). 1: the host does not rasterize them
++    * (rasterizer_discard; stream output still written). 2: they are dropped (a ceiling only:
++    * what they feed goes wrong).
++    */
++   static int noview = -1;
++   if (noview < 0) {
++      const char *v = getenv("RIPPLE_NOVIEW");
++      noview = v ? atoi(v) : 0;
++   }
++   pDevice->noview_skip = false;
++   if (noview > 0 && rs && !pDevice->fb.zsbuf && !pDevice->bound_shaders[PIPE_SHADER_FRAGMENT] &&
++       !pDevice->occlusion_queries) {
++      bool views = false;
++      for (unsigned i = 0; i < pDevice->fb.nr_cbufs; ++i) {
++         views = views || pDevice->fb.cbufs[i] != NULL;
++      }
++      if (!views && noview >= 2) {
++         pDevice->noview_skip = true;
++      } else if (!views) {
++         struct pipe_context *pipe = pDevice->pipe;
++         if (!rs->discard_handle) {
++            struct pipe_rasterizer_state state = rs->state;
++            state.rasterizer_discard = 1;
++            rs->discard_handle = pipe->create_rasterizer_state(pipe, &state);
++         }
++         pipe->bind_rasterizer_state(pipe, rs->discard_handle);
++         pDevice->rasterizer_clip = ~0u;   /* the next draw binds its own state again */
+       }
+    }
+ }
+@@ -534,6 +569,9 @@
+    Device *pDevice = CastDevice(hDevice);
+ 
+    ResolveState(pDevice);
++   if (pDevice->noview_skip) {
++      return;
++   }
+    SoCount so_count(pDevice);
+    DrawTrace trace(pDevice, "Draw", VertexCount, 1);
+ 
+@@ -582,6 +620,9 @@
+    }
+ 
+    ResolveState(pDevice);
++   if (pDevice->noview_skip) {
++      return;
++   }
+    SoCount so_count(pDevice);
+    DrawTrace trace(pDevice, "DrawIndexed", IndexCount, 1);
+ 
+@@ -630,6 +671,9 @@
+    }
+ 
+    ResolveState(pDevice);
++   if (pDevice->noview_skip) {
++      return;
++   }
+    SoCount so_count(pDevice);
+    DrawTrace trace(pDevice, "DrawInstanced", VertexCountPerInstance, InstanceCount);
+ 
+@@ -687,6 +731,9 @@
+    }
+ 
+    ResolveState(pDevice);
++   if (pDevice->noview_skip) {
++      return;
++   }
+    SoCount so_count(pDevice);
+    DrawTrace trace(pDevice, "DrawIndexedInstanced", IndexCountPerInstance, InstanceCount);
+ 
+@@ -746,6 +793,9 @@
+    }
+ 
+    ResolveState(pDevice);
++   if (pDevice->noview_skip) {
++      return;
++   }
+    SoCount so_count(pDevice);
+    DrawTrace trace(pDevice, "DrawAuto", 0, 1);
+ 
