@@ -1,0 +1,164 @@
+virgl gdi: one kernel context for all command buffers, so the host runs them in order
+
+--- a/src/gallium/winsys/virgl/gdi/virgl_gdi_winsys.c	2026-12-05 01:24:35
++++ b/src/gallium/winsys/virgl/gdi/virgl_gdi_winsys.c	2026-12-05 01:25:02
+@@ -779,6 +779,18 @@
+       return FALSE;
+ 
+    return TRUE;
++}
++
++/* One command buffer fewer on the shared kernel context; the last one destroys it */
++static void
++virgl_gdi_kmt_release(struct virgl_gdi_winsys *qdws)
++{
++   mtx_lock(&qdws->submitMtx);
++   if (qdws->kmtUsers && !--qdws->kmtUsers) {
++      qdws->kmtCtx->destroy(qdws->kmtCtx);
++      qdws->kmtCtx = NULL;
++   }
++   mtx_unlock(&qdws->submitMtx);
+ }
+ 
+ static struct virgl_cmd_buf *
+@@ -792,7 +804,22 @@
+       return NULL;
+ 
+    cbuf->ws = qws;
+-   NTSTATUS Status = qdws->device->createContext(qdws->device, &cbuf->ctx);
++   /* moose-ripple: every command buffer is sent on one kernel context. virgl expects the host
++    * to run command buffers in the order they are submitted, as Linux gives them (one virgl
++    * context for the process); Windows keeps that order only within a context. With a context
++    * for each buffer, the uploads that the transfer queue sends in a buffer of its own when
++    * there are many (3DMark03's CPU test 2) could reach the host after the draws that use
++    * them, which then drew from the old contents: triangles from other meshes, wrong colours.
++    * The texture uploads of the core buffer (virgl_bo_transfer_put) had the same risk. */
++   mtx_lock(&qdws->submitMtx);
++   NTSTATUS Status = 0;
++   if (!qdws->kmtCtx)
++      Status = qdws->device->createContext(qdws->device, &qdws->kmtCtx);
++   if (NT_SUCCESS(Status)) {
++      qdws->kmtUsers++;
++      cbuf->ctx = qdws->kmtCtx;
++   }
++   mtx_unlock(&qdws->submitMtx);
+ 
+    if (!NT_SUCCESS(Status)) {
+       _debug_printf(
+@@ -804,7 +831,7 @@
+ 
+    if (size > (UINT_MAX - 0x100) / sizeof(uint32_t) ||
+        !(cbuf->commands = MALLOC(size * sizeof(uint32_t) + 0x100))) {
+-      cbuf->ctx->destroy(cbuf->ctx);
++      virgl_gdi_kmt_release(qdws);
+       FREE(cbuf);
+       return NULL;
+    }
+@@ -836,7 +863,7 @@
+    virgl_gdi_finish_batch(cbuf, false);
+    util_dynarray_fini(&cbuf->resources);
+    FREE(cbuf->commands);
+-   cbuf->ctx->destroy(cbuf->ctx);
++   virgl_gdi_kmt_release(virgl_gdi_winsys(cbuf->ws));
+    FREE(cbuf);
+ }
+ 
+@@ -928,9 +955,10 @@
+    resize.ResizePatchLocationList = count && (!ctx->pPatchLocationList || count > ctx->PatchLocationListSize);
+    if (resize.ResizeCommandBuffer || resize.ResizeAllocationList || resize.ResizePatchLocationList) {
+       resize.CommandLength = sizeof(VIOGPU_COMMAND_HDR);
+-      resize.NewCommandBufferSize = cbuf->command_capacity;
+-      resize.NewAllocationListSize = count;
+-      resize.NewPatchLocationListSize = count;
++      /* the context is shared by buffers of different sizes: it only grows */
++      resize.NewCommandBufferSize = MAX2(cbuf->command_capacity, ctx->CommandBufferSize);
++      resize.NewAllocationListSize = MAX2(count, ctx->pAllocationList ? ctx->AllocationListSize : 0);
++      resize.NewPatchLocationListSize = MAX2(count, ctx->pPatchLocationList ? ctx->PatchLocationListSize : 0);
+       memset(ctx->pCommandBuffer, 0, resize.CommandLength);
+       if (!NT_SUCCESS(ctx->render(ctx, &resize)))
+          return false;
+@@ -946,6 +974,8 @@
+                             struct pipe_fence_handle **fence)
+ {
+    struct virgl_gdi_cmd_buf *cbuf = virgl_gdi_cmd_buf(_cbuf);
++   struct virgl_gdi_winsys *qdws = virgl_gdi_winsys(qws);
++   bool locked = false;
+ 
+    struct gdikmt_render render;
+    memset(&render, 0, sizeof(render));
+@@ -966,9 +996,13 @@
+ 
+    render.AllocationCount = util_dynarray_num_elements(&cbuf->resources, struct virgl_gdi_batch_resource);
+    render.PatchLocationCount = render.AllocationCount;
+-   if (render.CommandLength > cbuf->command_capacity ||
+-       !virgl_gdi_prepare_render(cbuf, render.CommandLength, render.AllocationCount))
++   if (render.CommandLength > cbuf->command_capacity)
+       goto failed;
++   /* from here to the render: the shared kernel context (virgl_gdi_cmd_buf_create) */
++   mtx_lock(&qdws->submitMtx);
++   locked = true;
++   if (!virgl_gdi_prepare_render(cbuf, render.CommandLength, render.AllocationCount))
++      goto failed;
+    memcpy(cbuf->ctx->pCommandBuffer, cbuf->commands, render.CommandLength);
+    D3DDDI_ALLOCATIONLIST *allocation = cbuf->ctx->pAllocationList;
+    D3DDDI_PATCHLOCATIONLIST *patch = cbuf->ctx->pPatchLocationList;
+@@ -1010,6 +1044,8 @@
+    }
+ 
+    NTSTATUS Status = cbuf->ctx->render(cbuf->ctx, &render);
++   mtx_unlock(&qdws->submitMtx);
++   locked = false;
+    if (!NT_SUCCESS(Status)) {
+       _debug_printf(
+          "Failed to submit cmdbuf(D3DKMTRender) with status code: %lx\n",
+@@ -1020,6 +1056,8 @@
+    return 0;
+ 
+ failed:
++   if (locked)
++      mtx_unlock(&qdws->submitMtx);
+    if (fence && *fence)
+       virgl_gdi_fence_reference(qws, fence, NULL);
+    virgl_gdi_finish_batch(cbuf, false);
+@@ -1223,8 +1261,10 @@
+    struct virgl_gdi_winsys *qdws = virgl_gdi_winsys(qws);
+    struct virgl_gdi_cmd_buf *cmdbuf = virgl_gdi_cmd_buf(_cmdbuf);
+ 
++   mtx_lock(&qdws->submitMtx);
+    qdws->device->present(cmdbuf->ctx, res->hAllocation, winsys_drawable_handle,
+                          sub_box);
++   mtx_unlock(&qdws->submitMtx);
+ }
+ 
+ static void
+@@ -1238,6 +1278,7 @@
+    qdws->device->destroy(qdws->device);
+ 
+    mtx_destroy(&qdws->coreMtx);
++   mtx_destroy(&qdws->submitMtx);
+    FREE(qdws);
+ }
+ 
+@@ -1303,6 +1344,7 @@
+                     Status);
+    }
+ 
++   mtx_init(&qdws->submitMtx, mtx_plain);
+    // Create "core ctx" used for transfers/set_type
+    qdws->coreCtx = virgl_gdi_cmd_buf_create(&qdws->base, 1024);
+    if (!qdws->coreCtx) {
+--- a/src/gallium/winsys/virgl/gdi/virgl_gdi_winsys.h	2026-12-05 01:24:35
++++ b/src/gallium/winsys/virgl/gdi/virgl_gdi_winsys.h	2026-12-05 01:24:36
+@@ -80,6 +80,12 @@
+    mtx_t coreMtx;
+    struct virgl_cmd_buf *coreCtx;
+ 
++   /* moose-ripple: the one kernel context all command buffers are sent on, in the order they
++    * are sent (virgl_gdi_cmd_buf_create); submitMtx guards it, kmtUsers counts its buffers */
++   mtx_t submitMtx;
++   struct gdikmt_context *kmtCtx;
++   unsigned kmtUsers;
++
+    struct virgl_resource_cache cache;
+    mtx_t cacheMtx;
+    /* moose-ripple: bytes of the resources waiting in the cache (under cacheMtx) */

@@ -207,6 +207,11 @@ struct D3D9Device
       bool fog;
    } position_t_vs_key;
    void *position_t_vs;
+   /* The point-widening geometry shader of the last point draw and what its code depends on
+    * (D3D9CreatePointPositionGs): the next point draw with the same takes it without
+    * writing its code again. */
+   unsigned point_gs_key;
+   void *point_gs;
    HANDLE render_targets[4];
    UINT render_target_subresources[4];
    HANDLE depth_stencil;

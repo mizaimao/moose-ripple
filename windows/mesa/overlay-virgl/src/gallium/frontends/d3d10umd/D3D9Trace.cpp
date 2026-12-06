@@ -65,6 +65,16 @@ static LARGE_INTEGER d3d9_time_window_counter;
 static DWORD d3d9_time_window_tick;
 static DWORD d3d9_time_thread;
 static unsigned d3d9_time_frames;
+/* Each frame's time, from the end of one Present to the end of the next, and the time inside
+ * that Present (where the wait for the frames in flight is), for the spread in the report. */
+static uint64_t d3d9_frame_ticks[256], d3d9_frame_present_ticks[256], d3d9_frame_last_end;
+
+static int
+D3D9TimesCompare(const void *a, const void *b)
+{
+   const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+   return x < y ? -1 : x > y;
+}
 
 bool
 D3D9TimesOn(void)
@@ -150,6 +160,20 @@ D3D9TimesReport(uint64_t now)
                         s->calls / frames, s->ticks * per_tick / frames, s->longest * per_tick);
       }
    }
+   if (d3d9_time_frames == 256) {
+      uint64_t t[256], p[256];
+      memcpy(t, d3d9_frame_ticks, sizeof(t));
+      memcpy(p, d3d9_frame_present_ticks, sizeof(p));
+      qsort(t, 256, sizeof(t[0]), D3D9TimesCompare);
+      qsort(p, 256, sizeof(p[0]), D3D9TimesCompare);
+      unsigned slow = 0;
+      for (unsigned i = 0; i < 256; ++i)
+         slow += d3d9_frame_ticks[i] > 2 * t[128];
+      ripple_logf("  frame times: shortest %.3f, tenth %.3f, median %.3f, ninetieth %.3f, longest %.3f ms; "
+                  "%u frames over twice the median; inside Present: median %.3f, ninetieth %.3f, longest %.3f ms",
+                  t[0] * per_tick, t[25] * per_tick, t[128] * per_tick, t[230] * per_tick, t[255] * per_tick,
+                  slow, p[128] * per_tick, p[230] * per_tick, p[255] * per_tick);
+   }
    for (unsigned i = 0; i < D3D9_TIMED_CALLBACKS; ++i) {
       D3D9TimeStat *s = &d3d9_time_callbacks[i];
       if (s->calls)
@@ -192,6 +216,11 @@ D3D9TimesLeave(D3D9TimeStat *stat, const char *name, uint64_t start, uint64_t no
       stat->longest = now - start;
    d3d9_time_last = stat;
    d3d9_time_last_exit = now;
+   if (!strcmp(name, "Present") && d3d9_time_frames < 256) {
+      d3d9_frame_ticks[d3d9_time_frames] = d3d9_frame_last_end ? now - d3d9_frame_last_end : 0;
+      d3d9_frame_present_ticks[d3d9_time_frames] = now - start;
+      d3d9_frame_last_end = now;
+   }
    if (!strcmp(name, "Present") && ++d3d9_time_frames == 256) {
       D3D9TimesReport(now);
       /* writing the report is not time after Present */
