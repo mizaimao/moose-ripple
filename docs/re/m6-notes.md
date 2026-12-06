@@ -415,6 +415,10 @@ the driver has, as PPM files in `/Library/Logs/RippleGL/` (`scripts/sheet.sh` co
 while an app's window is shown by the kernel WindowServer does not redraw, and `touch swapdump`
 gives each app's frame at its next swap instead (`swap-PID-CONTEXT.ppm`). The log lines alone
 were not enough here: they showed presents at a good rate while the picture was wrong.
+For a flicker, `touch displayburst` logs one line per frame sent to the display for the next
+240 (buffer, a checksum of 64x48 sample points, how many of them are dark) in the program's log;
+two buffers alternating with different sums is a frame-by-frame flicker that single dumps miss
+(Call of Duty 2, 6 Dec: every second frame black).
 
 ## Video: a texture made from an IOSurface has to follow the surface (2026-11-13)
 
