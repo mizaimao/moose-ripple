@@ -1,0 +1,374 @@
+d3d10umd: RIPPLE_TRACE_FRAME logs chosen frames' draws with a read-back of each result
+
+A test that draws black without any error from the host or the driver (3DMark Vantage graphics
+test 2) gives no line to start from. With RIPPLE_TRACE_FRAME=n (or a list n,n,..., up to 8) the
+driver logs every draw of the frame each device draws after its n-th full frame (one of at
+least 100 draws; loading screens, which present hundreds of frames of a few draws, do not
+count), in the RIPPLE_UMD_LOG file:
+- its kind and counts, the vertex shader's number, the geometry and pixel shaders;
+- the size and formats of the render targets and the depth buffer;
+- the textures the pixel shader has, the units its texture and sampler pairs took, and the
+  first eight values of its constant buffers 0 and 1;
+- the middle pixel of the first render target, read back after the draw (the swap chain's and
+  shared buffers through a copy of that pixel: the host refuses a transfer from them).
+Each pixel shader met is logged once, as sent to the host. The first draw whose pixel is not
+what it should be names the pass to look at. Each read back waits for the host, so only those
+frames are slowed; without the variable nothing changes.
+
+---
+--- a/src/gallium/frontends/d3d10umd/Draw.cpp
++++ b/src/gallium/frontends/d3d10umd/Draw.cpp
+@@ -41,6 +41,14 @@
+ #include "util/u_memory.h"
+ #include "tgsi/tgsi_scan.h"
+ #include "util/u_prim.h"
++#include "util/box.h"
++#include "util/format/u_format.h"
++#include "util/u_inlines.h"
++#include "tgsi/tgsi_dump.h"
++#include "RippleLog.h"
++
++#include <stdio.h>
++#include <stdlib.h>
+ 
+ 
+ /* moose-ripple: counts the vertices a draw streams out, while stream output targets are set.
+@@ -106,6 +114,258 @@
+    }
+ };
+ 
++
++/* moose-ripple: RIPPLE_TRACE_FRAME=n[,n...] (up to 8) logs every draw of the frame each device
++ * draws after its n-th full frame (one of at least TRACE_FULL draws: loading screens and the
++ * like, a few draws a frame, do not count) with the RIPPLE_UMD_LOG file: kind and
++ * counts, the shaders, the render target and depth formats and size, the pixel shader's
++ * views, and the middle pixel of the first render target read back after the draw. A
++ * picture that comes out black without an error from the host then shows the first pass
++ * whose output is not what it should be. Each read back waits for the host: one frame only. */
++#define TRACE_DEVICES 64
++#define TRACE_FULL 100
++static struct {
++   Device *device;
++   unsigned frame, serial, draws;
++   unsigned full;   /* full frames presented */
++   bool tracing;    /* this frame is traced */
++} trace_tab[TRACE_DEVICES];
++static unsigned trace_serial;
++static int trace_want = -1;   /* how many frame numbers; -1: not read yet */
++static unsigned trace_frames[8];
++
++static bool
++trace_wanted(unsigned frame)
++{
++   for (int i = 0; i < trace_want; ++i) {
++      if (trace_frames[i] == frame) {
++         return true;
++      }
++   }
++   return false;
++}
++
++static int
++trace_slot(Device *pDevice)
++{
++   if (trace_want < 0) {
++      const char *e = getenv("RIPPLE_TRACE_FRAME");
++      trace_want = 0;
++      while (e && *e && trace_want < 8) {
++         const unsigned f = (unsigned)strtoul(e, (char **)&e, 10);
++         if (f) {
++            trace_frames[trace_want++] = f;
++         }
++         if (*e != ',') {
++            break;
++         }
++         ++e;
++      }
++   }
++   if (!trace_want) {
++      return -1;
++   }
++   int empty = -1;
++   for (int i = 0; i < TRACE_DEVICES; ++i) {
++      if (trace_tab[i].device == pDevice) {
++         return i;
++      }
++      if (!trace_tab[i].device && empty < 0) {
++         empty = i;
++      }
++   }
++   if (empty >= 0) {
++      trace_tab[empty].device = pDevice;
++      trace_tab[empty].frame = 1;
++      trace_tab[empty].serial = ++trace_serial;
++      trace_tab[empty].draws = 0;
++      trace_tab[empty].full = 0;
++      trace_tab[empty].tracing = false;
++   }
++   return empty;
++}
++
++/* After a present: the device's next frame */
++void
++RippleTracePresent(Device *pDevice)
++{
++   const int i = trace_slot(pDevice);
++   if (i < 0) {
++      return;
++   }
++   if (trace_tab[i].tracing) {
++      ripple_logf("trace: device %u frame %u presented after %u draws", trace_tab[i].serial,
++                  trace_tab[i].frame, trace_tab[i].draws);
++   }
++   if (trace_tab[i].draws >= TRACE_FULL) {
++      trace_tab[i].full++;
++   }
++   trace_tab[i].tracing = trace_tab[i].draws >= TRACE_FULL && trace_wanted(trace_tab[i].full);
++   trace_tab[i].frame++;
++   trace_tab[i].draws = 0;
++}
++
++/* The device is gone: its slot is free for another */
++void
++RippleTraceForget(Device *pDevice)
++{
++   for (int i = 0; i < TRACE_DEVICES; ++i) {
++      if (trace_tab[i].device == pDevice) {
++         trace_tab[i].device = NULL;
++      }
++   }
++}
++
++static void
++trace_pixel(struct pipe_context *pipe, struct pipe_surface *s, char *out, size_t n)
++{
++   if (!s || !s->texture || s->texture->target == PIPE_BUFFER) {
++      snprintf(out, n, "-");
++      return;
++   }
++   struct pipe_box box;
++   u_box_3d(s->width / 2, s->height / 2, s->u.tex.first_layer, 1, 1, 1, &box);
++   struct pipe_resource *src = s->texture;
++   unsigned level = s->u.tex.level;
++   struct pipe_resource *copy = NULL;
++   /* The swap chain's and shared buffers are not read back directly: the host refused that
++    * transfer ("Illegal resource") and dropped the context. Their pixel is copied into a
++    * texture of our own first. */
++   if (src->bind & (PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SCANOUT | PIPE_BIND_SHARED)) {
++      struct pipe_resource templ;
++      memset(&templ, 0, sizeof templ);
++      templ.target = PIPE_TEXTURE_2D;
++      templ.format = s->format;
++      templ.width0 = templ.height0 = templ.depth0 = templ.array_size = 1;
++      templ.usage = PIPE_USAGE_STAGING;
++      copy = pipe->screen->resource_create(pipe->screen, &templ);
++      if (!copy) {
++         snprintf(out, n, "(swap chain, no copy)");
++         return;
++      }
++      pipe->resource_copy_region(pipe, copy, 0, 0, 0, 0, src, level, &box);
++      src = copy;
++      level = 0;
++      u_box_3d(0, 0, 0, 1, 1, 1, &box);
++   }
++   struct pipe_transfer *transfer = NULL;
++   void *map = pipe->texture_map(pipe, src, level, PIPE_MAP_READ, &box, &transfer);
++   if (!map) {
++      snprintf(out, n, "(not mapped)");
++      pipe_resource_reference(&copy, NULL);
++      return;
++   }
++   if (util_format_is_pure_integer(s->format)) {
++      int v[4] = { 0, 0, 0, 0 };
++      util_format_unpack_rgba(s->format, v, map, 1);
++      snprintf(out, n, "%d %d %d %d", v[0], v[1], v[2], v[3]);
++   } else {
++      float v[4] = { 0, 0, 0, 0 };
++      util_format_unpack_rgba(s->format, v, map, 1);
++      snprintf(out, n, "%g %g %g %g", v[0], v[1], v[2], v[3]);
++   }
++   pipe->texture_unmap(pipe, transfer);
++   pipe_resource_reference(&copy, NULL);
++}
++
++/* Each pixel shader met in a traced frame is logged once, as sent to the host */
++static const void *trace_dumped[512];
++static unsigned trace_ndumped;
++
++static void
++trace_dump_shader(const Shader *sh)
++{
++   if (!sh || !sh->state.tokens) {
++      return;
++   }
++   for (unsigned i = 0; i < trace_ndumped; ++i) {
++      if (trace_dumped[i] == sh) {
++         return;
++      }
++   }
++   if (trace_ndumped < sizeof trace_dumped / sizeof trace_dumped[0]) {
++      trace_dumped[trace_ndumped++] = sh;
++   }
++   const size_t size = 256 * 1024;
++   char *text = (char *)malloc(size);
++   if (text && tgsi_dump_str(sh->state.tokens, 0, text, size)) {
++      ripple_logf("trace: shader %p:", (const void *)sh);
++      for (char *line = strtok(text, "\n"); line; line = strtok(NULL, "\n")) {
++         ripple_logf("  %s", line);
++      }
++   }
++   free(text);
++}
++
++class DrawTrace
++{
++   Device *device;
++   const char *kind;
++   unsigned count, instances;
++   int slot;
++
++public:
++   DrawTrace(Device *pDevice, const char *k, unsigned c, unsigned inst)
++      : device(pDevice), kind(k), count(c), instances(inst)
++   {
++      slot = trace_slot(pDevice);
++      if (slot >= 0) {
++         trace_tab[slot].draws++;
++         if (!trace_tab[slot].tracing) {
++            slot = -1;
++         }
++      }
++   }
++
++   ~DrawTrace()
++   {
++      if (slot < 0) {
++         return;
++      }
++      const struct pipe_framebuffer_state *fb = &device->fb;
++      char rts[256] = "", views[512] = "", pixel[96];
++      size_t n = 0;
++      for (unsigned i = 0; i < fb->nr_cbufs && n < sizeof rts; ++i) {
++         const struct pipe_surface *s = fb->cbufs[i];
++         n += snprintf(rts + n, sizeof rts - n, " rt%u=%s", i,
++                       s ? util_format_short_name(s->format) : "-");
++      }
++      n = 0;
++      for (unsigned i = 0; i < PIPE_MAX_SHADER_SAMPLER_VIEWS && n < sizeof views; ++i) {
++         const struct pipe_sampler_view *v = device->sampler_views[PIPE_SHADER_FRAGMENT][i];
++         if (v && v->texture) {
++            n += snprintf(views + n, sizeof views - n, " t%u=%s/%ux%u", i,
++                          util_format_short_name(v->format), v->texture->width0,
++                          v->texture->height0);
++         }
++      }
++      trace_pixel(device->pipe, fb->nr_cbufs ? fb->cbufs[0] : NULL, pixel, sizeof pixel);
++      char cbs[200] = "";
++      n = 0;
++      for (unsigned slot = 0; slot < 2; ++slot) {
++         struct pipe_resource *cb = device->cbs[PIPE_SHADER_FRAGMENT][slot];
++         float f[8];
++         if (!cb || cb->width0 < sizeof f) {
++            continue;
++         }
++         pipe_buffer_read(device->pipe, cb, 0, sizeof f, f);
++         n += snprintf(cbs + n, sizeof cbs - n, " cb%u=%g %g %g %g %g %g %g %g", slot, f[0], f[1],
++                       f[2], f[3], f[4], f[5], f[6], f[7]);
++      }
++      const Shader *vs = device->bound_shaders[PIPE_SHADER_VERTEX];
++      const Shader *gs = device->bound_shaders[PIPE_SHADER_GEOMETRY];
++      const Shader *ps = device->bound_shaders[PIPE_SHADER_FRAGMENT];
++      trace_dump_shader(ps);
++      ripple_logf("trace: device %u frame %u draw %u %s %u x%u vs %u gs %p ps %p %ux%u%s zs=%s |%s"
++                  " |%s pairs %x | rt0 middle %s",
++                  trace_tab[slot].serial, trace_tab[slot].frame, trace_tab[slot].draws, kind,
++                  count, instances, vs ? vs->serial : 0,
++                  gs && gs != device->bound_empty_gs ? (void *)gs : NULL, (void *)ps,
++                  fb->width, fb->height, rts,
++                  fb->zsbuf ? util_format_short_name(fb->zsbuf->format) : "-", views, cbs, device->pair_view_mask[PIPE_SHADER_FRAGMENT], pixel);
++   }
++};
++
+ static unsigned
+ ClampedUAdd(unsigned a,
+             unsigned b)
+@@ -275,6 +535,7 @@
+ 
+    ResolveState(pDevice);
+    SoCount so_count(pDevice);
++   DrawTrace trace(pDevice, "Draw", VertexCount, 1);
+ 
+    assert(pDevice->primitive < MESA_PRIM_COUNT);
+    util_draw_arrays(pDevice->pipe,
+@@ -322,6 +583,7 @@
+ 
+    ResolveState(pDevice);
+    SoCount so_count(pDevice);
++   DrawTrace trace(pDevice, "DrawIndexed", IndexCount, 1);
+ 
+    util_draw_init_info(&info);
+    info.index_size = index_size;
+@@ -369,6 +631,7 @@
+ 
+    ResolveState(pDevice);
+    SoCount so_count(pDevice);
++   DrawTrace trace(pDevice, "DrawInstanced", VertexCountPerInstance, InstanceCount);
+ 
+    assert(pDevice->primitive < MESA_PRIM_COUNT);
+    util_draw_arrays_instanced(pDevice->pipe,
+@@ -425,6 +688,7 @@
+ 
+    ResolveState(pDevice);
+    SoCount so_count(pDevice);
++   DrawTrace trace(pDevice, "DrawIndexedInstanced", IndexCountPerInstance, InstanceCount);
+ 
+    util_draw_init_info(&info);
+    info.index_size = index_size;
+@@ -483,6 +747,7 @@
+ 
+    ResolveState(pDevice);
+    SoCount so_count(pDevice);
++   DrawTrace trace(pDevice, "DrawAuto", 0, 1);
+ 
+    util_draw_arrays(pDevice->pipe, pDevice->primitive, 0, vertices);
+ }
+--- a/src/gallium/frontends/d3d10umd/Draw.h
++++ b/src/gallium/frontends/d3d10umd/Draw.h
+@@ -49,4 +49,9 @@
+ 
+ void APIENTRY DrawAuto(D3D10DDI_HDEVICE hDevice);
+ 
++/* moose-ripple: RIPPLE_TRACE_FRAME (Draw.cpp) */
++struct Device;
++void RippleTracePresent(struct Device *pDevice);
++void RippleTraceForget(struct Device *pDevice);
++
+ #endif
+--- a/src/gallium/frontends/d3d10umd/DxgiFns.cpp
++++ b/src/gallium/frontends/d3d10umd/DxgiFns.cpp
+@@ -37,6 +37,7 @@
+ #include <winnt.h>
+ 
+ #include "DxgiFns.h"
++#include "Draw.h"
+ #include "Format.h"
+ #include "State.h"
+ 
+@@ -72,6 +73,7 @@
+ 
+    device->pipe->screen->flush_frontbuffer(device->pipe->screen, device->pipe, 
+       pSrcResource->resource, 0, 0, pPresentData->pDXGIContext, 0, NULL);
++   RippleTracePresent(device);
+ 
+    return S_OK;
+ }
+--- a/src/gallium/frontends/d3d10umd/Device.cpp
++++ b/src/gallium/frontends/d3d10umd/Device.cpp
+@@ -365,6 +365,7 @@
+     * crashed in DXGI's deallocate callback when its device went at the end of a test. The
+     * Direct3D 9 side has done the same since its teardown fix (D3D9DestroyDevice). */
+    pDevice->device.base.runtime_destroying = true;
++   RippleTraceForget(pDevice);
+ 
+    pipe->flush(pipe, NULL, 0);
+ 
