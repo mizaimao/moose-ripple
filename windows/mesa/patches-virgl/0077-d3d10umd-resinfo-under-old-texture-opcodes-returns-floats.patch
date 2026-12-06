@@ -1,0 +1,86 @@
+d3d10umd: resinfo under the old texture opcodes gives floats when the shader asks for them
+
+On virgl the driver translates texture instructions to the old TGSI opcodes. Its resinfo
+(GetDimensions) became a bare TXQ, which gives integers, with the comment "don't bother with
+swizzle, ret type etc.": a shader asking for the size as float got the integers' bits, and the
+return swizzle and the reciprocal form were lost too. 3DMark Vantage graphics test 2 divides its
+fog's texture coordinates by such a size: it sampled far outside the texture, its fog covered
+the scene in one flat colour and the picture came out almost black. TXQ now writes a temporary
+and the swizzle and return type are applied as on the SVIEWINFO path. d3d10resinfo asks for a
+320x256 texture's size as float and as uint.
+
+---
+--- a/src/gallium/frontends/d3d10umd/ShaderTGSI.c
++++ b/src/gallium/frontends/d3d10umd/ShaderTGSI.c
+@@ -2213,38 +2213,44 @@
+          break;
+ 
+       case D3D10_SB_OPCODE_RESINFO:
+-         if (use_old_tex_ops || (st_debug & ST_DEBUG_OLD_TEX_OPS)) {
+-            unsigned resource = opcode.src[1].base.index[0].imm;
+-            assert(opcode.src[1].base.index_dim == 1);
+-            assert(opcode.src[1].base.index[0].imm < SHADER_MAX_RESOURCES);
+-
+-            if (ureg_src_is_undef(sx.samplers[resource])) {
+-               sx.samplers[resource] =
+-                  ureg_DECL_sampler(ureg, resource);
+-            }
+-            /* don't bother with swizzle, ret type etc. */
+-            ureg_TXQ(ureg,
+-                     translate_dst_operand(&sx, &opcode.dst[0],
+-                                           opcode.saturate),
+-                     sx.resources[resource].target,
+-                     translate_src_operand(&sx, &opcode.src[0], OF_UINT),
+-                     sx.samplers[resource]);
+-         }
+-         else {
++         {
+             struct ureg_dst r0 = ureg_DECL_temporary(ureg);
+-            struct ureg_src tsrc = translate_src_operand(&sx, &opcode.src[1], OF_UINT);
++            struct ureg_src tsrc;
+             struct ureg_dst dstreg = translate_dst_operand(&sx, &opcode.dst[0],
+                                                            opcode.saturate);
+ 
+-            /* while specs say swizzle is ignored better safe than sorry */
+-            tsrc.SwizzleX = TGSI_SWIZZLE_X;
+-            tsrc.SwizzleY = TGSI_SWIZZLE_Y;
+-            tsrc.SwizzleZ = TGSI_SWIZZLE_Z;
+-            tsrc.SwizzleW = TGSI_SWIZZLE_W;
++            if (use_old_tex_ops || (st_debug & ST_DEBUG_OLD_TEX_OPS)) {
++               /*
++                * moose-ripple: TXQ, like SVIEWINFO, gives integers; the swizzle and the
++                * return type (float or reciprocal float) are applied below as for SVIEWINFO.
++                * (They were dropped here: a shader dividing by the size it asked for as float
++                * divided by the integer's bits, sampled far outside the texture and drew a
++                * flat colour: 3DMark Vantage graphics test 2's fog, a black picture.)
++                */
++               unsigned resource = opcode.src[1].base.index[0].imm;
++               assert(opcode.src[1].base.index_dim == 1);
++               assert(opcode.src[1].base.index[0].imm < SHADER_MAX_RESOURCES);
+ 
+-            ureg_SVIEWINFO(ureg, r0,
+-                           translate_src_operand(&sx, &opcode.src[0], OF_UINT),
+-                           tsrc);
++               if (ureg_src_is_undef(sx.samplers[resource])) {
++                  sx.samplers[resource] =
++                     ureg_DECL_sampler(ureg, resource);
++               }
++               ureg_TXQ(ureg, r0, sx.resources[resource].target,
++                        translate_src_operand(&sx, &opcode.src[0], OF_UINT),
++                        sx.samplers[resource]);
++            }
++            else {
++               tsrc = translate_src_operand(&sx, &opcode.src[1], OF_UINT);
++               /* while specs say swizzle is ignored better safe than sorry */
++               tsrc.SwizzleX = TGSI_SWIZZLE_X;
++               tsrc.SwizzleY = TGSI_SWIZZLE_Y;
++               tsrc.SwizzleZ = TGSI_SWIZZLE_Z;
++               tsrc.SwizzleW = TGSI_SWIZZLE_W;
++
++               ureg_SVIEWINFO(ureg, r0,
++                              translate_src_operand(&sx, &opcode.src[0], OF_UINT),
++                              tsrc);
++            }
+ 
+             tsrc = ureg_src(r0);
+             tsrc.SwizzleX = opcode.src[1].swizzle[0];
