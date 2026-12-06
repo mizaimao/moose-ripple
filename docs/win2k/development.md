@@ -3901,6 +3901,14 @@ the check off. The driver answers the query only when built with `RB2K_DEVCHECKS
 `build.py`; `DEVCHECKS=0` leaves it out, and `package.sh` builds releases that way). The same
 tests read the Windows 9x driver's counts through `RippleSkips()` of its `rippledd.dll`.
 
+The mipmap count of a Direct3D 9 texture's lightweight video copy (one surface, its lower levels
+left to the driver) counts a draw only when lower levels are due and missing. A copy filled from a
+system-memory texture of one level, its own size, has nothing below it, and Direct3D samples its
+one level whatever the mip filter says; 3DMark05 draws its 1x1 and 4x4 helper textures that way,
+which counted about 1.4 billion primitives a run before. `d7draw` prints `D7LWMIP`: draws that
+did count, the last such texture, and blits to a lightweight copy that brought no lower levels
+(the source had one level, the sizes differed, or the source was a face or lightweight).
+
 ### The picture of a reference rasterizer
 
 `d9pixels ref` and `d8pixels ref` draw every case on `D3DDEVTYPE_REF`, Microsoft's reference

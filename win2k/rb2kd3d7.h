@@ -287,6 +287,11 @@ typedef struct {
      * they use neither the depth test nor the stencil (then the record above is theirs too, and
      * a refusal with why 5 is a draw or the depth part of a clear that was left out). */
     ULONG smallDepthDraws;
+    /* Lightweight mipmaps drawn from their top level (RB2K_D7_IGNORED_MIPMAP at a shader stage):
+     * draws, the last one's texture (width << 16 | height, format, handle, lower), then blits to
+     * a lightweight mipmap that brought no lower levels: the source had one level, the sizes
+     * differed, the source was a face or lightweight itself, and the last such source's size. */
+    ULONG lwDraws, lwSize, lwFormat, lwHandle, lwLower, lwBltOneLevel, lwBltSize, lwBltOther, lwBltSrcSize;
 } RB2K_D7_DRAWSTATS;
 enum { RB2K_D7_FAIL_RANGE, RB2K_D7_FAIL_VBCAPS, RB2K_D7_FAIL_LINEAR, RB2K_D7_FAIL_ADDRESS,
        RB2K_D7_FAIL_PROBE, RB2K_D7_FAIL_IMMEDIATE, RB2K_D7_FAIL_LENGTH, RB2K_D7_FAIL_OTHER };
