@@ -612,6 +612,12 @@ ripple_cgl_context_swap(struct ripple_cgl_context *ctx)
       d->msaa[ST_ATTACHMENT_BACK_LEFT] = d->msaa[ST_ATTACHMENT_FRONT_LEFT];
       d->msaa[ST_ATTACHMENT_FRONT_LEFT] = t;
       p_atomic_inc(&d->base.stamp);
+      /* The stamp alone is read only when Mesa looks at the framebuffer again, which it does
+       * when the program changes framebuffer state. A program that draws frame after frame
+       * without such a change (Call of Duty 2's menu: a clear and six draws) went on drawing
+       * into the texture now on screen, and every second frame shown was the other one, black:
+       * a heavy flicker. Mesa's own frontends say so after each swap, as here. */
+      st_context_invalidate_state(ctx->st, ST_INVALIDATE_FB_STATE);
    } else if (d->textures[ST_ATTACHMENT_BACK_LEFT] && d->textures[ST_ATTACHMENT_FRONT_LEFT]) {
       copy_whole(ctx->st->pipe, d->textures[ST_ATTACHMENT_FRONT_LEFT],
                  d->textures[ST_ATTACHMENT_BACK_LEFT]);

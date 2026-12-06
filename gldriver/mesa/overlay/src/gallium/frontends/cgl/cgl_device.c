@@ -408,6 +408,9 @@ static simple_mtx_t screen_tex_lock = SIMPLE_MTX_INITIALIZER;
  * before the buffer is shown. */
 #include <sys/stat.h>
 #include <time.h>
+#include "util/os_time.h"
+
+extern FILE *ripple_gld_dbg_file(void);
 
 void
 ripple_cgl_device_display_dump(struct pipe_context *pipe, struct pipe_resource *res,
@@ -416,6 +419,42 @@ ripple_cgl_device_display_dump(struct pipe_context *pipe, struct pipe_resource *
    static time_t done, checked;
    struct stat st;
    time_t now = time(NULL);
+
+   /* /Library/Logs/RippleGL/displayburst (debug switch, issue: Call of Duty 2 flicker): the next
+    * 240 frames shown after each new modification time of that file, one line each in the
+    * program's log: which buffer, a checksum of 64x48 samples and how many of them are dark.
+    * A frame that goes black or stale between good ones shows up as a run of other numbers. */
+   static time_t burst_done, burst_checked;
+   static unsigned burst_left, burst_n;
+   if (now != burst_checked) {
+      burst_checked = now;
+      if (stat("/Library/Logs/RippleGL/displayburst", &st) == 0 && st.st_mtime != burst_done) {
+         burst_done = st.st_mtime;
+         burst_left = 240;
+         burst_n = 0;
+      }
+   }
+   if (burst_left && ripple_gld_dbg_file()) {
+      struct pipe_transfer *bx = NULL;
+      unsigned bw = res->width0, bh = res->height0;
+      const uint8_t *bm = pipe_texture_map(pipe, res, 0, 0, PIPE_MAP_READ, 0, 0, bw, bh, &bx);
+      if (bm) {
+         uint32_t sum = 0;
+         unsigned dark = 0;
+         for (unsigned sy = 0; sy < 48; sy++)
+            for (unsigned sx = 0; sx < 64; sx++) {
+               const uint8_t *px = bm + (size_t)(sy * bh / 48) * bx->stride + (size_t)(sx * bw / 64) * 4;
+               sum = sum * 31 + (px[0] | px[1] << 8 | px[2] << 16);
+               if (px[0] + px[1] + px[2] < 48)
+                  dark++;
+            }
+         pipe_texture_unmap(pipe, bx);
+         fprintf(ripple_gld_dbg_file(), "burst %u: res %p %ux%u sum %08x dark %u/3072 t %.3f\n",
+                 burst_n, (void *)res, bw, bh, sum, dark, os_time_get_nano() / 1e9);
+      }
+      burst_n++;
+      burst_left--;
+   }
 
    if (now == checked)                        /* at most once a second */
       return;

@@ -422,8 +422,24 @@ Apple-silicon Mac in UTM; Intel hosts with KVM don't have it.
 `GL_DEPTH_COMPONENT`, or `glGetTexImage` of a depth texture) gets 0 everywhere. Drawing is not
 affected: the depth test works. `gl-feature-check depth` shows it.
 
-**Cause.** UTM draws through OpenGL ES on Metal, and OpenGL ES can't read depth with
-`glReadPixels`; UTM's log has `glReadPixels failed: GL error 1282` for each read.
+**Cause: UTM's host can't read depth at all.** UTM draws through ANGLE (OpenGL ES 3.0). To
+read depth back, the host's virglrenderer binds the depth buffer alone to a framebuffer and calls
+`glReadPixels` with the depth format's own type. OpenGL ES allows that only with the extension
+`GL_NV_read_depth`. Measured on 2026-12-05 against UTM's own ANGLE libraries (ANGLE 2.1.22612,
+macOS 26.7.3, M1 Max), with a small host program that reads 16-bit, 24-bit and 32-bit float depth
+the way virglrenderer does, and with a colour attachment added:
+- ANGLE on Metal (UTM's renderer): no `GL_NV_read_depth`; every depth read fails with
+  `GL_INVALID_OPERATION` (1282), the error UTM's log shows.
+- ANGLE on OpenGL: the extension is there, but reads work only with a colour attachment present
+  and the depth format's own type; a depth-only framebuffer, as virglrenderer binds it, fails the
+  same way.
+
+So the fault isn't in our drivers, and nothing in the guest's request can make the host read it.
+
+**What a fix would take.** Only the guest can get around it: on a host that reports OpenGL ES
+(`VIRGL_CAP_HOST_IS_GLES`), draw the depth buffer into a colour texture with a shader and read that.
+That is a change in the virgl driver's read path, a day or two of work. It waits until a program
+needs it.
 
 **Workaround.** None. No program is known yet that needs it.
 
