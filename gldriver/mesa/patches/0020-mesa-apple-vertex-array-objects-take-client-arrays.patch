@@ -1,0 +1,18 @@
+--- a/src/mesa/main/varray.c
++++ b/src/mesa/main/varray.c
+@@ -1055,9 +1055,14 @@
+     *       organization of vertex array data are called while zero is bound
+     *       to the ARRAY_BUFFER buffer object binding point (see section
+     *       2.9.6), and the pointer argument is not NULL."
++    *
++    * moose-ripple: not in a compatibility context. Snow Leopard's GL is 2.1, and its vertex
++    * array objects are GL_APPLE_vertex_array_object's (routed to these entry points; the ARB
++    * extension isn't offered to programs), which keep arrays in client memory as the default
++    * object does. Call of Duty 2 drew nothing in a level: each of its pointers was refused.
+     */
+    if (ptr != NULL && vao != ctx->Array.DefaultVAO &&
+-       !obj) {
++       !obj && ctx->API != API_OPENGL_COMPAT) {
+       _mesa_error(ctx, GL_INVALID_OPERATION, "%s(non-VBO array)", func);
+       return;
+    }
