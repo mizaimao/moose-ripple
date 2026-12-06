@@ -6,9 +6,11 @@
  * texture created, every texture or cube texture that could not be, and the
  * first few device caps the program reads (the ones programs test for shader
  * model 2), and every pixel shader the program creates, as its tokens in
- * hexadecimal without the comments ("PS n: ...", 16 tokens to a line). */
+ * hexadecimal without the comments ("PS n: ...", 16 tokens to a line).
+ * Frame times at each Present go to presents.log (presenttime.h). */
 #include <windows.h>
 #include <d3d9.h>
+#include "presenttime.h"
 
 static HMODULE self;
 static HANDLE logFile = INVALID_HANDLE_VALUE;
@@ -49,7 +51,8 @@ static void format_name(char *out, D3DFORMAT f)
 BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved)
 {
     (void)reserved;
-    if (reason == DLL_PROCESS_ATTACH) self = module;
+    if (reason == DLL_PROCESS_ATTACH) { self = module; pt_attach(); }
+    if (reason == DLL_PROCESS_DETACH) pt_detach();
     return TRUE;
 }
 
@@ -247,6 +250,59 @@ static void say_present(const char *when, const D3DPRESENT_PARAMETERS *p)
     say(line);
 }
 
+/* Frame times: each Present, and the draw calls of a frame (to tell scene frames from light ones). */
+static HRESULT (WINAPI *realPresent)(IDirect3DDevice9 *, const RECT *, const RECT *, HWND, const RGNDATA *);
+static HRESULT (WINAPI *realDraw)(IDirect3DDevice9 *, D3DPRIMITIVETYPE, UINT, UINT);
+static HRESULT (WINAPI *realDrawIndexed)(IDirect3DDevice9 *, D3DPRIMITIVETYPE, INT, UINT, UINT, UINT, UINT);
+static HRESULT (WINAPI *realDrawUP)(IDirect3DDevice9 *, D3DPRIMITIVETYPE, UINT, const void *, UINT);
+static HRESULT (WINAPI *realDrawIndexedUP)(IDirect3DDevice9 *, D3DPRIMITIVETYPE, UINT, UINT, UINT, const void *, D3DFORMAT,
+                                           const void *, UINT);
+
+static HRESULT WINAPI present(IDirect3DDevice9 *device, const RECT *from, const RECT *to, HWND window, const RGNDATA *dirty)
+{
+    HRESULT hr = realPresent(device, from, to, window, dirty);
+    pt_present();
+    return hr;
+}
+
+static HRESULT WINAPI draw(IDirect3DDevice9 *device, D3DPRIMITIVETYPE type, UINT start, UINT count)
+{
+    ++pt.frameDraws;
+    return realDraw(device, type, start, count);
+}
+
+static HRESULT WINAPI draw_indexed(IDirect3DDevice9 *device, D3DPRIMITIVETYPE type, INT base, UINT least, UINT vertices,
+                                   UINT start, UINT count)
+{
+    ++pt.frameDraws;
+    return realDrawIndexed(device, type, base, least, vertices, start, count);
+}
+
+static HRESULT WINAPI draw_up(IDirect3DDevice9 *device, D3DPRIMITIVETYPE type, UINT count, const void *data, UINT stride)
+{
+    ++pt.frameDraws;
+    return realDrawUP(device, type, count, data, stride);
+}
+
+static HRESULT WINAPI draw_indexed_up(IDirect3DDevice9 *device, D3DPRIMITIVETYPE type, UINT least, UINT vertices,
+                                      UINT count, const void *indices, D3DFORMAT format, const void *data, UINT stride)
+{
+    ++pt.frameDraws;
+    return realDrawIndexedUP(device, type, least, vertices, count, indices, format, data, stride);
+}
+
+/* D9TRACE_HOOKS=none: forward only (no hooks); =presents: only the frame-time hooks; unset: all. */
+static int hooks(void)
+{
+    static int mode = -1;
+    if (mode < 0) {
+        char value[16];
+        DWORD n = GetEnvironmentVariableA("D9TRACE_HOOKS", value, sizeof(value));
+        mode = n && n < sizeof(value) ? (!lstrcmpiA(value, "none") ? 0 : !lstrcmpiA(value, "presents") ? 1 : 2) : 2;
+    }
+    return mode;
+}
+
 static HRESULT WINAPI create_device(IDirect3D9 *d3d, UINT adapter, D3DDEVTYPE type, HWND window, DWORD flags,
                                     D3DPRESENT_PARAMETERS *params, IDirect3DDevice9 **device)
 {
@@ -258,6 +314,17 @@ static HRESULT WINAPI create_device(IDirect3D9 *d3d, UINT adapter, D3DDEVTYPE ty
     say(line);
     say_present("given", params);
     statesSeenCount = 0;
+    if (SUCCEEDED(hr) && *device && hooks() == 0) return hr;
+    if (SUCCEEDED(hr) && *device && hooks() == 1) {
+        IDirect3DDevice9Vtbl *v = (*device)->lpVtbl;
+        patch((void **)&v->Present, (void *)present, (void **)&realPresent);
+        patch((void **)&v->DrawPrimitive, (void *)draw, (void **)&realDraw);
+        patch((void **)&v->DrawIndexedPrimitive, (void *)draw_indexed, (void **)&realDrawIndexed);
+        patch((void **)&v->DrawPrimitiveUP, (void *)draw_up, (void **)&realDrawUP);
+        patch((void **)&v->DrawIndexedPrimitiveUP, (void *)draw_indexed_up, (void **)&realDrawIndexedUP);
+        pt_device();
+        return hr;
+    }
     if (SUCCEEDED(hr) && *device) {
         IDirect3DDevice9Vtbl *v = (*device)->lpVtbl;
         patch((void **)&v->CreateTexture, (void *)create_texture, (void **)&realCreateTexture);
@@ -265,6 +332,12 @@ static HRESULT WINAPI create_device(IDirect3D9 *d3d, UINT adapter, D3DDEVTYPE ty
         patch((void **)&v->CreateCubeTexture, (void *)create_cube, (void **)&realCreateCube);
         patch((void **)&v->CreatePixelShader, (void *)create_pixel_shader, (void **)&realCreatePixelShader);
         patch((void **)&v->SetRenderState, (void *)set_render_state, (void **)&realSetRenderState);
+        patch((void **)&v->Present, (void *)present, (void **)&realPresent);
+        patch((void **)&v->DrawPrimitive, (void *)draw, (void **)&realDraw);
+        patch((void **)&v->DrawIndexedPrimitive, (void *)draw_indexed, (void **)&realDrawIndexed);
+        patch((void **)&v->DrawPrimitiveUP, (void *)draw_up, (void **)&realDrawUP);
+        patch((void **)&v->DrawIndexedPrimitiveUP, (void *)draw_indexed_up, (void **)&realDrawIndexedUP);
+        pt_device();
     }
     return hr;
 }
@@ -283,6 +356,11 @@ IDirect3D9 *WINAPI Direct3DCreate9(UINT version)
     d3d = real(version);
     wsprintfA(line, "Direct3DCreate9 %u -> %p\r\n", version, (void *)d3d);
     say(line);
+    if (d3d && hooks() == 0) return d3d;
+    if (d3d && hooks() == 1) {
+        patch((void **)&d3d->lpVtbl->CreateDevice, (void *)create_device, (void **)&realCreateDevice);
+        return d3d;
+    }
     if (d3d) {
         IDirect3D9Vtbl *v = d3d->lpVtbl;
         patch((void **)&v->CheckDeviceFormat, (void *)check_format, (void **)&realCheckFormat);

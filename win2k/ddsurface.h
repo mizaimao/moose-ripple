@@ -49,6 +49,7 @@
 #define RB2K_DD_LARGE_DRAW_QUEUE 1024   /* accepts a 256 KiB payload in D3D7_DRAWS */
 #define RB2K_DD_DRAWS_AT 2048           /* accepts IOCTL_RB2K_D3D7_DRAWS_AT */
 #define RB2K_DD_TL_PACKED 4096          /* RippleTlPacked: transformed vertices are repacked field by field as before (measuring) */
+#define RB2K_DD_FF_HOST 8192            /* object-space fixed-function draws on host buffers (transform 4); RippleD3D8FfHost=0 turns it off */
 #define RB2K_DD_IOCTL(n) CTL_CODE(FILE_DEVICE_VIDEO,n,METHOD_BUFFERED,FILE_ANY_ACCESS)
 #define IOCTL_RB2K_DD_QUERY   RB2K_DD_IOCTL(0x901)
 #define IOCTL_RB2K_DD_CREATE  RB2K_DD_IOCTL(0x902)
@@ -136,7 +137,8 @@ typedef struct {
     ULONG constantCount;            /* 8 for version 1 programs (16 with texbem), 32 for shader model 2 */
     ULONG constants[32][4];
     ULONG fog, fogColor, fogStart, fogEnd, fogDensity;   /* as in RB2K_D3D7_DRAW */
-    ULONG transform;                /* 0 transformed, 1 object space, 2 vertex program, 3 vertex program on host buffers */
+    ULONG transform;                /* 0 transformed, 1 object space, 2 vertex program, 3 vertex program on host buffers,
+                                     * 4 object space on host buffers (RB2K_D8_FF_FIELDS) */
     ULONG matrices[3][16];
     ULONG viewport[6];
     /* The Direct3D 9 scissor test: when scissorOn, only pixels inside the rectangle (left, top,
@@ -228,6 +230,17 @@ typedef struct {
     struct { ULONG buffer, stride, offset; } stream[RB2K_D8_STREAMS];
 } RB2K_D8_BUFFER_DRAW;
 #define RB2K_D8_BUFFER_DRAW_WORDS (sizeof(RB2K_D8_BUFFER_DRAW) / sizeof(ULONG))
+/* A draw with transform 4 is an object-space fixed-function draw (as transform 1, lit or not)
+ * whose vertices stay in host buffers: its record holds, in place of vertices, an
+ * RB2K_D8_BUFFER_DRAW and then RB2K_D8_FF_FIELDS element words (RB2K_D8_ELEMENT_*), one for each
+ * field of the vertex the fixed-function vertex shaders read, or RB2K_D8_FF_ABSENT for a field the
+ * vertex lacks (the shader then uses Direct3D's default). Fields without lighting: position,
+ * diffuse, specular, then coordinate sets 0..7 for the stages; with lighting: position, diffuse,
+ * specular, set 0, the normal, sets 1..7. The position is FLOAT3, colours D3DCOLOR, the normal
+ * FLOAT3. vertexConstants is 0 and count is the draw's count, as for transform 3. */
+#define RB2K_D8_FF_FIELDS 12
+#define RB2K_D8_FF_ABSENT 0xffffffffUL
+#define RB2K_D8_FF_WORDS (RB2K_D8_BUFFER_DRAW_WORDS + RB2K_D8_FF_FIELDS)
 typedef struct { ULONG clears, triangles; } RB2K_D3D7_COMPLETED;
 #define RB2K_D3D7_VERTICES 96
 /* IEEE transformed position, packed Direct3D diffuse and specular colours,

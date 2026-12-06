@@ -3,9 +3,11 @@
  * d3d8real.dll; every other export is forwarded there. It writes d8trace.log
  * in the current folder: format checks for volume and cube textures and all
  * failed ones, every volume texture created, and every texture or cube
- * texture that could not be. */
+ * texture that could not be. Frame times at each Present go to presents.log
+ * (presenttime.h). */
 #include <windows.h>
 #include <d3d8.h>
+#include "presenttime.h"
 
 static HMODULE self;
 static HANDLE logFile = INVALID_HANDLE_VALUE;
@@ -43,7 +45,8 @@ static void format_name(char *out, D3DFORMAT f)
 BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved)
 {
     (void)reserved;
-    if (reason == DLL_PROCESS_ATTACH) self = module;
+    if (reason == DLL_PROCESS_ATTACH) { self = module; pt_attach(); }
+    if (reason == DLL_PROCESS_DETACH) pt_detach();
     return TRUE;
 }
 
@@ -121,6 +124,47 @@ static HRESULT WINAPI create_cube(IDirect3DDevice8 *device, UINT edge, UINT leve
     return hr;
 }
 
+/* Frame times: each Present, and the draw calls of a frame (to tell scene frames from light ones). */
+static HRESULT (WINAPI *realPresent)(IDirect3DDevice8 *, const RECT *, const RECT *, HWND, const RGNDATA *);
+static HRESULT (WINAPI *realDraw)(IDirect3DDevice8 *, D3DPRIMITIVETYPE, UINT, UINT);
+static HRESULT (WINAPI *realDrawIndexed)(IDirect3DDevice8 *, D3DPRIMITIVETYPE, UINT, UINT, UINT, UINT);
+static HRESULT (WINAPI *realDrawUP)(IDirect3DDevice8 *, D3DPRIMITIVETYPE, UINT, const void *, UINT);
+static HRESULT (WINAPI *realDrawIndexedUP)(IDirect3DDevice8 *, D3DPRIMITIVETYPE, UINT, UINT, UINT, const void *, D3DFORMAT,
+                                           const void *, UINT);
+
+static HRESULT WINAPI present(IDirect3DDevice8 *device, const RECT *from, const RECT *to, HWND window, const RGNDATA *dirty)
+{
+    HRESULT hr = realPresent(device, from, to, window, dirty);
+    pt_present();
+    return hr;
+}
+
+static HRESULT WINAPI draw(IDirect3DDevice8 *device, D3DPRIMITIVETYPE type, UINT start, UINT count)
+{
+    ++pt.frameDraws;
+    return realDraw(device, type, start, count);
+}
+
+static HRESULT WINAPI draw_indexed(IDirect3DDevice8 *device, D3DPRIMITIVETYPE type, UINT least, UINT vertices, UINT start,
+                                   UINT count)
+{
+    ++pt.frameDraws;
+    return realDrawIndexed(device, type, least, vertices, start, count);
+}
+
+static HRESULT WINAPI draw_up(IDirect3DDevice8 *device, D3DPRIMITIVETYPE type, UINT count, const void *data, UINT stride)
+{
+    ++pt.frameDraws;
+    return realDrawUP(device, type, count, data, stride);
+}
+
+static HRESULT WINAPI draw_indexed_up(IDirect3DDevice8 *device, D3DPRIMITIVETYPE type, UINT least, UINT vertices,
+                                      UINT count, const void *indices, D3DFORMAT format, const void *data, UINT stride)
+{
+    ++pt.frameDraws;
+    return realDrawIndexedUP(device, type, least, vertices, count, indices, format, data, stride);
+}
+
 static HRESULT WINAPI create_device(IDirect3D8 *d3d, UINT adapter, D3DDEVTYPE type, HWND window, DWORD flags,
                                     D3DPRESENT_PARAMETERS *params, IDirect3DDevice8 **device)
 {
@@ -133,6 +177,12 @@ static HRESULT WINAPI create_device(IDirect3D8 *d3d, UINT adapter, D3DDEVTYPE ty
         patch((void **)&v->CreateTexture, (void *)create_texture, (void **)&realCreateTexture);
         patch((void **)&v->CreateVolumeTexture, (void *)create_volume, (void **)&realCreateVolume);
         patch((void **)&v->CreateCubeTexture, (void *)create_cube, (void **)&realCreateCube);
+        patch((void **)&v->Present, (void *)present, (void **)&realPresent);
+        patch((void **)&v->DrawPrimitive, (void *)draw, (void **)&realDraw);
+        patch((void **)&v->DrawIndexedPrimitive, (void *)draw_indexed, (void **)&realDrawIndexed);
+        patch((void **)&v->DrawPrimitiveUP, (void *)draw_up, (void **)&realDrawUP);
+        patch((void **)&v->DrawIndexedPrimitiveUP, (void *)draw_indexed_up, (void **)&realDrawIndexedUP);
+        pt_device();
     }
     return hr;
 }

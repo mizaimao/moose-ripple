@@ -47,7 +47,8 @@ static VP_STATUS query(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
                                  (gpu->d3d8 && gpu->vertexShaders && gpu->hostBuffers ? RB2K_DD_HOST_BUFFERS : 0) |
                                  RB2K_DD_Z24S8 | RB2K_DD_LARGE_DRAW_QUEUE |
                                  (gpu->drawsByCopy ? 0 : RB2K_DD_DRAWS_AT) |
-                                 (gpu->tlPacked ? RB2K_DD_TL_PACKED : 0);
+                                 (gpu->tlPacked ? RB2K_DD_TL_PACKED : 0) |
+                                 (gpu->d3d8 && gpu->vertexShaders && gpu->hostBuffers && gpu->ffHost ? RB2K_DD_FF_HOST : 0);
     }
     packet->StatusBlock->Information = sizeof(*caps);
     return NO_ERROR;
@@ -137,6 +138,39 @@ static void pace(RB2K_GPU *gpu)
     shaders = p->shaders - p->paceShaders;
     p->paceUploads = p->op[RB2K_D7_UPLOAD].calls;
     p->paceShaders = p->shaders;
+    {
+        LONGLONG ops[RB2K_D7_OPS], fence = 0, queue = 0, throttle = gpu->d7Flight.throttleTicks + gpu->d7Flight.accessTicks;
+        ULONG k, uploadBytes = p->op[RB2K_D7_UPLOAD].bytes;
+        for (k = 0; k < RB2K_D7_OPS; ++k) {
+            ops[k] = p->op[k].ticks;
+            fence += p->op[k].fenceTicks;
+            queue += p->op[k].queueTicks;
+        }
+        if (p->paceLast && dt > 0 && !(dt >> RB2K_PACE_GAP_SHIFT) && !light && !p->paceLight &&
+            dt * 1000 >= second * RB2K_SLOW_MS && p->slowCount++ < RB2K_SLOW_FRAMES) {
+            ULONG n = p->slowCount - 1;
+            p->slow[n].segment = p->paceSegment;
+            p->slow[n].atMs = (ULONG)((now - s->start) * 1000 / second);
+            p->slow[n].ms10 = (ULONG)(dt * 10000 / second);
+            p->slow[n].uploads = uploads;
+            p->slow[n].uploadKB = (uploadBytes - p->slowUploadBytes) >> 10;
+            p->slow[n].shaders = shaders;
+            p->slow[n].shaderBytes = p->shaderBytes - p->slowShaderBytes;
+            p->slow[n].bufferUploads = p->bufferUploads - p->slowBufferUploads;
+            p->slow[n].draws = draws;
+            for (k = 0; k < RB2K_D7_OPS; ++k) p->slow[n].opMs10[k] = (ULONG)((ops[k] - p->slowOps[k]) * 10000 / second);
+            p->slow[n].fenceMs10 = (ULONG)((fence - p->slowFence) * 10000 / second);
+            p->slow[n].queueMs10 = (ULONG)((queue - p->slowQueue) * 10000 / second);
+            p->slow[n].throttleMs10 = (ULONG)((throttle - p->slowThrottle) * 10000 / second);
+        }
+        for (k = 0; k < RB2K_D7_OPS; ++k) p->slowOps[k] = ops[k];
+        p->slowFence = fence;
+        p->slowQueue = queue;
+        p->slowThrottle = throttle;
+        p->slowUploadBytes = uploadBytes;
+        p->slowShaderBytes = p->shaderBytes;
+        p->slowBufferUploads = p->bufferUploads;
+    }
     if (!p->paceLast || dt < 0 || (dt >> RB2K_PACE_GAP_SHIFT)) {
         /* The first present of a stretch. */
         if (s->frames && p->paceSegment + 1 < RB2K_PACE_SEGMENTS) s = &p->pace[++p->paceSegment];
@@ -468,11 +502,12 @@ static BOOLEAN draw_one(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_IMAGE *imag
  * from a vertex buffer that holds the vertices the draw names; the indices are in an index
  * buffer. (What the indices hold is the display driver's to check; the host's vertex fetch is
  * bounded by the buffers.) */
-static BOOLEAN buffer_draw_valid(RB2K_GPU *gpu, const RB2K_D8_BUFFER_DRAW *b, ULONG count, ULONG vertex)
+static BOOLEAN buffer_draw_valid(RB2K_GPU *gpu, const RB2K_D8_BUFFER_DRAW *b, ULONG count, const ULONG *elements,
+                                 ULONG elementCount)
 {
     static const UCHAR size[8] = { 4, 8, 12, 16, 4, 4, 4, 8 };
     ULONG k, last;
-    if (!gpu->programs[vertex].elementCount || b->count != count || b->mode > 6 || b->mode == 2 ||
+    if (!elementCount || b->count != count || b->mode > 6 || b->mode == 2 ||
         b->streams >> RB2K_D8_STREAMS || b->start > 0x7fffffff || count > 0x7fffffff - b->start ||
         (b->indexSize && b->start)) return FALSE;
     if (b->indexSize) {
@@ -489,10 +524,11 @@ static BOOLEAN buffer_draw_valid(RB2K_GPU *gpu, const RB2K_D8_BUFFER_DRAW *b, UL
         vb = rb_gpu_buffer(gpu, b->stream[k].buffer);
         if (!vb || vb->kind != RB2K_D8_BUFFER_VERTEX || b->stream[k].stride > 255 || b->stream[k].offset > vb->bytes) return FALSE;
     }
-    for (k = 0; k < gpu->programs[vertex].elementCount; ++k) {
-        ULONG e = gpu->programs[vertex].elements[k], s = RB2K_D8_ELEMENT_STREAM(e), end, room;
+    for (k = 0; k < elementCount; ++k) {
+        ULONG e = elements[k], s = RB2K_D8_ELEMENT_STREAM(e), end, room;
         RB2K_BUFFER *vb;
-        if (!(b->streams & (1UL << s))) return FALSE;
+        if (e == RB2K_D8_FF_ABSENT) continue;
+        if (RB2K_D8_ELEMENT_TYPE(e) > 7 || !(b->streams & (1UL << s))) return FALSE;
         vb = rb_gpu_buffer(gpu, b->stream[s].buffer);
         /* The last vertex's element ends inside the buffer. */
         end = RB2K_D8_ELEMENT_OFFSET(e) + size[RB2K_D8_ELEMENT_TYPE(e)];
@@ -516,13 +552,15 @@ static BOOLEAN draw_one8(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_IMAGE *ima
          * constants, or the fixed layout of RB2K_D3D8_VERTEX. */
         if (d->transform == 3)   /* an RB2K_D8_BUFFER_DRAW after the constants */
             words = d->vertexConstants <= RB2K_D8_VS_CONSTANTS ? 4 * d->vertexConstants + RB2K_D8_BUFFER_DRAW_WORDS : 0;
+        else if (d->transform == 4)   /* an RB2K_D8_BUFFER_DRAW and the fields' elements */
+            words = d->vertexConstants ? 0 : RB2K_D8_FF_WORDS;
         else if (d->transform == 2)
             words = d->vertexConstants <= RB2K_D8_VS_CONSTANTS && d->vertexWords <= RB2K_D8_VS_VERTEX_WORDS &&
                     d->count <= RB2K_D8_VERTICES ? 4 * d->vertexConstants + d->count * d->vertexWords : 0;
         else words = d->coordSets <= RB2K_D8_STAGES && d->count <= RB2K_D8_VERTICES ?
                      d->count * RB2K_D8_VERTEX_WORDS(d->coordSets) : 0;
     }
-    if (!gpu->d3d8 || length < header || !d->count || (d->transform != 3 && d->count > RB2K_D8_VERTICES) || !words ||
+    if (!gpu->d3d8 || length < header || !d->count || (d->transform < 3 && d->count > RB2K_D8_VERTICES) || !words ||
         length != header + words * sizeof(ULONG) || d->target != image->id ||
         !rb_gpu_d8_valid(d) || image->depth16 || ((d->depthState || d->stencil) && !d->depth))
         return refuse(gpu, RB2K_D7_SITE_RECORD, *status, 0);
@@ -531,7 +569,7 @@ static BOOLEAN draw_one8(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_IMAGE *ima
     if (!d->program || program >= RB2K_D8_PROGRAMS || gpu->programs[program].id != d->program ||
         gpu->programs[program].text[0] != 'F')
         return refuse(gpu, RB2K_D7_SITE_PROGRAM, *status, d->program);
-    if (d->transform >= 2) {
+    if (d->transform == 2 || d->transform == 3) {
         vertex = RB2K_D8_PROGRAM_SLOT(d->vertexProgram);
         if (!d->vertexProgram || vertex >= RB2K_D8_PROGRAMS || gpu->programs[vertex].id != d->vertexProgram ||
             gpu->programs[vertex].text[0] != 'V')
@@ -539,7 +577,13 @@ static BOOLEAN draw_one8(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_IMAGE *ima
     }
     /* A program that reads attributes draws only from host buffers, and the other kind never. */
     if (d->transform == 3 ?
-        !buffer_draw_valid(gpu, (const RB2K_D8_BUFFER_DRAW *)(d->vertices + 4 * d->vertexConstants), d->count, vertex) :
+        !buffer_draw_valid(gpu, (const RB2K_D8_BUFFER_DRAW *)(d->vertices + 4 * d->vertexConstants), d->count,
+                           gpu->programs[vertex].elements, gpu->programs[vertex].elementCount) :
+        d->transform == 4 ?
+        /* The position is FLOAT3, from a stream that is given; every field present is checked. */
+        (RB2K_D8_ELEMENT_TYPE(d->vertices[RB2K_D8_BUFFER_DRAW_WORDS]) != 2 ||
+         !buffer_draw_valid(gpu, (const RB2K_D8_BUFFER_DRAW *)d->vertices, d->count,
+                            d->vertices + RB2K_D8_BUFFER_DRAW_WORDS, RB2K_D8_FF_FIELDS)) :
         d->transform == 2 && gpu->programs[vertex].elementCount)
         return refuse(gpu, RB2K_D7_SITE_PROGRAM, *status, 0x80000000UL | d->vertexProgram);
     if (d->depth) {
@@ -577,8 +621,8 @@ static BOOLEAN draw_one8(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_IMAGE *ima
     gpu->d8Step = 0;
     if ((depth && !rb_gpu_depth_target(gpu, result, image, depth)) ||
         !rb_gpu_d8_draw(gpu, result, image, d, gpu->programs[program].text, gpu->programs[program].bytes,
-                        d->transform >= 2 ? gpu->programs[vertex].text : NULL,
-                        d->transform >= 2 ? gpu->programs[vertex].bytes : 0, textures)) {
+                        d->transform == 2 || d->transform == 3 ? gpu->programs[vertex].text : NULL,
+                        d->transform == 2 || d->transform == 3 ? gpu->programs[vertex].bytes : 0, textures)) {
         refuse(gpu, RB2K_D7_SITE_STEP + gpu->d8Step, result->status, result->stage);
         *status = command_error(gpu, result);
         return FALSE;

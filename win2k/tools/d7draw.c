@@ -36,6 +36,9 @@ static int watch(const char *file, int seconds)
                    "flip_copies=%lu targets=%lu target_failed=%lu", s.dp2Calls, s.dp2Failures, s.lastFailure,
                    s.lastFailureOp, s.skippedCalls, s.drawFailures, s.flips, s.flipPresents, s.targets, s.targetFailures);
             if (s.flips) printf(" flip=%lx,%lx,%lx,%lx,%08lx", l[0], l[1], l[2], l[3], l[4]);
+            printf(" ps_created=%lu vs_created=%lu vs_translated=%lu", s.psCreated, s.vsCreated, s.vsTranslated);
+            /* the time inside the draw callback (DrawPrimitives2), against the second it is printed in */
+            if (s.frequency > 0) printf(" dp2_us=%I64d", s.dp2Ticks * 1000000 / s.frequency);
         } else printf(" display=none");
         if (dc && ExtEscape(dc, RB2K_D3D7_PROFILE_ESCAPE, 0, NULL, sizeof(p), (LPSTR)&p) > 0)
             printf(" mp_draws=%lu mp_draw_submits=%lu mp_clears=%lu mp_presents=%lu mp_present_failed=%lu "
@@ -44,6 +47,11 @@ static int watch(const char *file, int seconds)
                    p.op[RB2K_D7_DRAW].submits, p.op[RB2K_D7_CLEAR].calls, p.op[RB2K_D7_PRESENT].calls,
                    p.op[RB2K_D7_PRESENT].failed, p.op[RB2K_D7_UPLOAD].calls, p.failCount, p.requestFailures,
                    p.commandFailures, p.memoryPresents, p.memoryFailures, p.memoryStale, p.memoryChain);
+        if (dc && ExtEscape(dc, RB2K_D3D7_PROFILE_ESCAPE, 0, NULL, sizeof(p), (LPSTR)&p) > 0)
+            printf(" host_shaders=%lu host_shader_bytes=%lu vs_made=%lu,%lu,%lu ps_made=%lu,%lu,%lu",
+                   p.shaders, p.shaderBytes,
+                   p.caches[RB2K_CACHE_VS_PROGRAM][0], p.caches[RB2K_CACHE_VS_PROGRAM][1], p.caches[RB2K_CACHE_VS_PROGRAM][2],
+                   p.caches[RB2K_CACHE_PS_SHADER][0], p.caches[RB2K_CACHE_PS_SHADER][1], p.caches[RB2K_CACHE_PS_SHADER][2]);
         printf("\n");
         if (dc) DeleteDC(dc);
         if (n % 60 == 59) report();
@@ -338,6 +346,17 @@ static int report(void)
                            s->lightFrames,
                            s->lightTotal / p.frequency, s->lightTotal * 10 / p.frequency % 10);
                 }
+                /* Slow scene frames: times in 0.1 ms; ops clear draw read upload flush present other
+                 * (a present's own time falls in the frame after it). */
+                for (k = 0; k < p.slowCount && k < RB2K_SLOW_FRAMES; ++k)
+                    printf("D7SLOW stretch=%lu at_ms=%lu ms10=%lu uploads=%lu upload_kb=%lu shaders=%lu shader_bytes=%lu "
+                           "buffer_uploads=%lu draws=%lu ops10=%lu,%lu,%lu,%lu,%lu,%lu,%lu fence10=%lu queue10=%lu throttle10=%lu\n",
+                           p.slow[k].segment, p.slow[k].atMs, p.slow[k].ms10, p.slow[k].uploads, p.slow[k].uploadKB,
+                           p.slow[k].shaders, p.slow[k].shaderBytes, p.slow[k].bufferUploads, p.slow[k].draws,
+                           p.slow[k].opMs10[0], p.slow[k].opMs10[1], p.slow[k].opMs10[2], p.slow[k].opMs10[3],
+                           p.slow[k].opMs10[4], p.slow[k].opMs10[5], p.slow[k].opMs10[6],
+                           p.slow[k].fenceMs10, p.slow[k].queueMs10, p.slow[k].throttleMs10);
+                if (p.slowCount > RB2K_SLOW_FRAMES) printf("D7SLOW more=%lu\n", p.slowCount - RB2K_SLOW_FRAMES);
             }
         }
         if (ExtEscape(dc, RB2K_D3D7_PROFILE_ESCAPE, 0, NULL, sizeof(p), (LPSTR)&p) > 0)
