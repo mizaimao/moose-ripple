@@ -3387,7 +3387,11 @@ since wq99: the position element is FLOAT4 and the miniport binds its transforme
 they are not clipped to the viewport or by user planes, as on the copy path. `RippleD3D8XfHost=0`
 turns this alone off (`RB2K_DD_XF_HOST`). Most such vertices sit in the runtime's own buffer,
 refilled every frame (d7draw `D7XFBUF`), so their bytes still cross; what goes is the packing.
-2001 SE on nano, untimed: Car Chase low 329 -> 354 fps, Lobby low 314 -> 329. Point lists go the same way (the point rasterizer and sprite coordinates are the host's, as
+2001 SE on nano, untimed: Car Chase low 329 -> 354 fps, Lobby low 314 -> 329. A set a stage's texture matrix transforms goes too: a set of one or two floats carries
+`RB2K_D8_FF_PADDED`, and the shader swizzles the fetch to Direct3D's (u, 1, 0, 0) or (u, v, 1, 0).
+Each render target keeps 32 such vertex shaders (`RB2K_D7_FF_KEYS`); with 8, 2001 SE's game tests
+remade one per few draws (37,760 against 369) and fell by up to two thirds. 2001 SE on nano:
+Environment Bump Mapping 154 -> 680 fps, Car Chase low 354 -> 398, Lobby low 329 -> 347. Point lists go the same way (the point rasterizer and sprite coordinates are the host's, as
 for every point draw); 2001 SE's Point Sprites test went from 20 to 263 M sprites a second on
 nano (about 1,000 copied records per draw before). Still copied: flat shading (the first
 vertex's colours), lines, points whose size the vertex shader works out (`RB2K_POINT_SIZED`), draws from the

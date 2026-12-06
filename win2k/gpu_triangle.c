@@ -1543,7 +1543,11 @@ static ULONG ff_text(char *out, ULONG size, const char *base, BOOLEAN lit, BOOLE
             if (*q != ']' || q[1] == '.' || f >= RB2K_D8_FF_FIELDS) return 0;
             put_span(&t, p, m);
             if (in[f] != ~0UL) {
-                put(&t, "IN["); number(&t, in[f]); put(&t, f == 1 || f == 2 ? "].zyxw" : "]");
+                ULONG type = RB2K_D8_FF_TYPE(fields[f]);
+                BOOLEAN padded = f > 2 && (fields[f] & RB2K_D8_FF_PADDED) != 0;
+                put(&t, "IN["); number(&t, in[f]);
+                /* A fetch gives (u, 0, 0, 1) or (u, v, 0, 1); a transformed set wants a one after its last float. */
+                put(&t, f == 1 || f == 2 ? "].zyxw" : padded && type == 0 ? "].xwyy" : padded && type == 1 ? "].xywz" : "]");
             } else if (!f) return 0;
             /* Absent: diffuse white, specular and normal zero, a set (0, 0, 0, 1); the transformed
              * shader's IMM[0] is {0.5, 1, 2, 0}, the object-space one's {1, 2, 0, 0}. */
@@ -1601,7 +1605,7 @@ static BOOLEAN ff_shader(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image, c
             words[n++] = RB2K_D8_ELEMENT_OFFSET(e);
             words[n++] = 0;                             /* per vertex */
             words[n++] = RB2K_D8_ELEMENT_STREAM(e);
-            words[n++] = elementFormats[RB2K_D8_ELEMENT_TYPE(e)];
+            words[n++] = elementFormats[RB2K_D8_FF_TYPE(e)];
         }
         for (k = 0; k <= RB2K_D8_FF_FIELDS; ++k) s->ffKeys[i][k] = key[k];
         ++gpu->d7Profile.caches[RB2K_CACHE_VS_PROGRAM][Fresh];

@@ -10,7 +10,7 @@
 /* Host state objects one colour context has created for Direct3D draws.
  * Each table maps a validated key to a fixed object handle range. */
 enum { RB2K_D7_DSA_KEYS = 16, RB2K_D7_BLEND_KEYS = 8, RB2K_D7_SAMPLER_KEYS = 8,
-       RB2K_D7_SHADER_KEYS = 16, RB2K_D8_SAMPLER_KEYS = 16, RB2K_D7_FF_KEYS = 8 };
+       RB2K_D7_SHADER_KEYS = 16, RB2K_D8_SAMPLER_KEYS = 16, RB2K_D7_FF_KEYS = 32 };
 typedef struct {
     ULONG keys[RB2K_D7_SHADER_KEYS > RB2K_D7_DSA_KEYS ? RB2K_D7_SHADER_KEYS : RB2K_D7_DSA_KEYS][6];
     ULONG used, next, bound;

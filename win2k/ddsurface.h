@@ -241,6 +241,10 @@ typedef struct {
  * FLOAT3. vertexConstants is 0 and count is the draw's count, as for transform 3. */
 #define RB2K_D8_FF_FIELDS 12
 #define RB2K_D8_FF_ABSENT 0xffffffffUL
+/* In a set's field: the stage transforms it, so a set of one or two floats is padded as Direct3D
+ * pads it, (u, 1, 0, 0) or (u, v, 1, 0), not as a vertex fetch does. The type is the rest. */
+#define RB2K_D8_FF_PADDED 0x80UL
+#define RB2K_D8_FF_TYPE(e) ((e) & 0x7f)
 #define RB2K_D8_FF_WORDS (RB2K_D8_BUFFER_DRAW_WORDS + RB2K_D8_FF_FIELDS)
 typedef struct { ULONG clears, triangles; } RB2K_D3D7_COMPLETED;
 #define RB2K_D3D7_VERTICES 96

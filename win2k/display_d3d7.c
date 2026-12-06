@@ -3397,8 +3397,9 @@ static HRESULT shader_triangles(D7_CONTEXT *c, const PRIMS *p)
         if (lit && normal) fields[4] = 2 | normal << 16;
         for (k = 0; k < used; ++k) {
             if (!(sh->coords & (1UL << k)) || !coordFloats[k]) continue;
-            if (fixed && (c->stages[k].transform & 0xff) && coordFloats[k] < 4) take = FALSE;
-            fields[lit ? (k ? 4 + k : 3) : 3 + k] = (coordFloats[k] - 1) | coordOffset[k] << 16;
+            /* Direct3D transforms a set of one or two floats as (u, 1, 0, 0) or (u, v, 1, 0) (see the copy below). */
+            fields[lit ? (k ? 4 + k : 3) : 3 + k] = (coordFloats[k] - 1) | coordOffset[k] << 16 |
+                (fixed && (c->stages[k].transform & 0xff) && coordFloats[k] < 3 ? RB2K_D8_FF_PADDED : 0);
         }
         if (!take) ++d->d7draw.ffWhy[0][9];
         if (take && !objectSpace) {
@@ -5040,7 +5041,7 @@ static BOOL ff_host_draw(D7_CONTEXT *c, const PRIMS *p, RB2K_D3D8_DRAW *draw, co
         (indexed && width != 2 && width != 4)) { ++st->hostLeft[RB2K_HOST_LEFT_SHADE]; return FALSE; }
     for (k = 0; k < RB2K_D8_FF_FIELDS; ++k)
         if (fields[k] != RB2K_D8_FF_ABSENT)
-            extent = max(extent, RB2K_D8_ELEMENT_OFFSET(fields[k]) + size[RB2K_D8_ELEMENT_TYPE(fields[k])]);
+            extent = max(extent, RB2K_D8_ELEMENT_OFFSET(fields[k]) + size[RB2K_D8_FF_TYPE(fields[k])]);
     vb = stream_buffer(c, 0);
     if (!vb || !stride || stride > 255 || stride % 4 || extent > stride) { ++st->hostLeft[RB2K_HOST_LEFT_STREAM]; return FALSE; }
     /* Vertex zero of the draw is bias whole vertices and rest bytes into the stream, as in buffer_draw. */
