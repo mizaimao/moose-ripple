@@ -3382,7 +3382,10 @@ missing coordinate set 0, 0, 0, 1), with the same constants, lights and outputs,
 side does not change. Eight shaders and their vertex layouts are kept per colour context. The
 older two-stage path (`triangles`) hands such draws to `shader_triangles` too.
 
-Still copied: flat shading (the first vertex's colours), points and lines, draws from the
+Point lists go the same way (the point rasterizer and sprite coordinates are the host's, as
+for every point draw); 2001 SE's Point Sprites test went from 20 to 263 M sprites a second on
+nano (about 1,000 copied records per draw before). Still copied: flat shading (the first
+vertex's colours), lines, points whose size the vertex shader works out (`RB2K_POINT_SIZED`), draws from the
 application's memory, layouts that `ff_gather` reads from more than one stream, and a texture
 transform of a set with fewer than four coordinates (Direct3D puts a one after the last
 coordinate, the host's fetch 0, 0, 1). `RippleD3D8FfHost = 0` switches the path off. On

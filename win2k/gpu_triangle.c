@@ -1353,7 +1353,8 @@ BOOLEAN rb_gpu_d8_valid(const RB2K_D3D8_DRAW *d)
     if (d->cull < CullNone || d->cull > CullCcw || (d->constantCount != 8 && d->constantCount != 16 && d->constantCount != 32)) return FALSE;
     if (d->transform == 3 && (d->lighting || !d->vertexProgram || d->vertexConstants > RB2K_D8_VS_CONSTANTS)) return FALSE;
     /* Object space on host buffers: triangles, the point sizes of the fixed-function shaders not among them. */
-    if (d->transform == 4 && (d->vertexConstants || d->primitive != RB2K_PRIM_TRIANGLES || (d->pointFlags & RB2K_POINT_SIZED)))
+    if (d->transform == 4 && (d->vertexConstants || (d->primitive != RB2K_PRIM_TRIANGLES && d->primitive != RB2K_PRIM_POINTS) ||
+                              (d->pointFlags & RB2K_POINT_SIZED)))
         return FALSE;
     if (d->transform == 2 && (d->lighting || !d->vertexProgram || d->vertexConstants > RB2K_D8_VS_CONSTANTS ||
         !d->vertexWords || d->vertexWords % 4 || d->vertexWords > RB2K_D8_VS_VERTEX_WORDS)) return FALSE;
