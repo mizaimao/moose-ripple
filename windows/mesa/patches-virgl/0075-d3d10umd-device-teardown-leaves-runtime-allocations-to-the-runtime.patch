@@ -1,0 +1,27 @@
+d3d10umd: device teardown leaves the runtime's allocations to the runtime
+
+When the runtime destroys a Direct3D 10 device it has destroyed the device's resources first
+and takes their allocations with it. Swap chain buffers that the framebuffer or a view still
+held were then freed in DestroyDevice through the runtime's handle of their resource, which
+was gone: DXGI's deallocate callback read the freed resource, and 3DMark Vantage crashed in
+dxgi.dll (access violation) when its device went at the end of CPU test 1. DestroyDevice now
+marks the device as being destroyed by the runtime before it lets go of anything, as the
+Direct3D 9 side does (D3D9DestroyDevice), so no deallocation goes to the runtime from there.
+
+---
+--- a/src/gallium/frontends/d3d10umd/Device.cpp
++++ b/src/gallium/frontends/d3d10umd/Device.cpp
+@@ -359,6 +359,13 @@
+    Device *pDevice = CastDevice(hDevice);
+    struct pipe_context *pipe = pDevice->pipe;
+ 
++   /* moose-ripple: the runtime has destroyed the device's resources already and takes their
++    * allocations with it. Swap chain buffers the framebuffer or a view still held were freed
++    * below through the runtime's handle of their resource, which was gone: 3DMark Vantage
++    * crashed in DXGI's deallocate callback when its device went at the end of a test. The
++    * Direct3D 9 side has done the same since its teardown fix (D3D9DestroyDevice). */
++   pDevice->device.base.runtime_destroying = true;
++
+    pipe->flush(pipe, NULL, 0);
+ 
+    for (unsigned type = 0; type < PIPE_SHADER_TYPES; type++) {
