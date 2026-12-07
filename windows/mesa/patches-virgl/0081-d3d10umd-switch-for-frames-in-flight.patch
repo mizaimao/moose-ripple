@@ -1,0 +1,115 @@
+d3d10umd: a switch for the frames in flight (RIPPLE_FRAME_LATENCY)
+
+RIPPLE_FRAME_LATENCY=k (1 to 4) makes Present wait for the frame k
+Presents ago before it returns; unset or 0 leaves frames unlimited, as
+before. The Direct3D 9 side has the same switch.
+
+Without a limit a program can queue many frames of host GPU work. The
+host then waits for that work inside a GL call on QEMU's main loop,
+holding QEMU's lock, and the guest's clock interrupt waits with it:
+Windows 7's tick clock fell to a tenth of real time while 3DMark
+Vantage kept the host GPU busy. The switch measures whether a short
+queue keeps those waits short.
+
+--- a/src/gallium/frontends/d3d10umd/DxgiFns.cpp
++++ b/src/gallium/frontends/d3d10umd/DxgiFns.cpp
+@@ -33,6 +33,7 @@
+ #include <stdint.h>
+ #include <windows.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <winerror.h>
+ #include <winnt.h>
+ 
+@@ -62,6 +63,41 @@
+  *
+  * ----------------------------------------------------------------------
+  */
++/* moose-ripple: at most frame_latency frames on their way to the host. Before Present returns,
++ * the frame that many Presents ago is waited for. Without a limit a program can queue many frames
++ * of host GPU work; the host then waits for that work inside a GL call on QEMU's main loop,
++ * holding QEMU's lock, and the guest's clock interrupt (QEMU's RTC) waits with it: Windows 7's tick
++ * clock fell to a tenth of real time in 3DMark Vantage. RIPPLE_FRAME_LATENCY: unset or 0 is no
++ * limit (as before), 1 to 4 frames. The Direct3D 9 side has the same switch. */
++static void
++LimitFramesInFlight(Device *device)
++{
++   if (!device->frame_latency_read) {
++      const char *value = getenv("RIPPLE_FRAME_LATENCY");
++      device->frame_latency = value ? MIN2((unsigned)atoi(value), ARRAY_SIZE(device->frame_fences)) : 0;
++      device->frame_latency_read = TRUE;
++   }
++   if (!device->frame_latency)
++      return;
++   struct pipe_screen *screen = device->pipe->screen;
++   struct pipe_fence_handle **slot = &device->frame_fences[device->frame_fence_next];
++   if (*slot) {
++      screen->fence_finish(screen, NULL, *slot, OS_TIMEOUT_INFINITE);
++      screen->fence_reference(screen, slot, NULL);
++   }
++   device->pipe->flush(device->pipe, slot, 0);
++   device->frame_fence_next = (device->frame_fence_next + 1) % device->frame_latency;
++}
++
++void
++ReleaseFramesInFlight(Device *device)
++{
++   struct pipe_screen *screen = device->pipe->screen;
++   for (unsigned i = 0; i < ARRAY_SIZE(device->frame_fences); ++i)
++      if (device->frame_fences[i])
++         screen->fence_reference(screen, &device->frame_fences[i], NULL);
++}
++
+ HRESULT APIENTRY
+ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
+ {
+@@ -74,6 +110,7 @@
+    device->pipe->screen->flush_frontbuffer(device->pipe->screen, device->pipe, 
+       pSrcResource->resource, 0, 0, pPresentData->pDXGIContext, 0, NULL);
+    RippleTracePresent(device);
++   LimitFramesInFlight(device);
+ 
+    return S_OK;
+ }
+--- a/src/gallium/frontends/d3d10umd/DxgiFns.h
++++ b/src/gallium/frontends/d3d10umd/DxgiFns.h
+@@ -36,6 +36,10 @@
+ #include "DriverIncludes.h"
+ 
+ HRESULT APIENTRY _Present( DXGI_DDI_ARG_PRESENT * );
++
++struct Device;
++/* moose-ripple: drops the fences of the frames in flight (RIPPLE_FRAME_LATENCY) at DestroyDevice. */
++void ReleaseFramesInFlight(struct Device *device);
+ HRESULT APIENTRY _GetGammaCaps( DXGI_DDI_ARG_GET_GAMMA_CONTROL_CAPS * );
+ HRESULT APIENTRY _SetDisplayMode( DXGI_DDI_ARG_SETDISPLAYMODE * );
+ HRESULT APIENTRY _SetResourcePriority( DXGI_DDI_ARG_SETRESOURCEPRIORITY * );
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -154,8 +154,15 @@
+    BOOL velems_changed;
+    BOOL velems_bound;   /* moose-ripple: a set of vertex elements has been set once */
+    BOOL vbuffers_changed;
+-   
++
+    mtx_t CreateResourceMtx;
++
++   /* moose-ripple: frames in flight (LimitFramesInFlight in DxgiFns.cpp): RIPPLE_FRAME_LATENCY,
++    * read at the first Present; the fences of the last frames, the oldest waited for first. */
++   BOOL frame_latency_read;
++   unsigned frame_latency;
++   unsigned frame_fence_next;
++   struct pipe_fence_handle *frame_fences[4];
+ };
+ 
+ /* The host requires a complete framebuffer even for pure stream output. */
+--- a/src/gallium/frontends/d3d10umd/Device.cpp
++++ b/src/gallium/frontends/d3d10umd/Device.cpp
+@@ -367,6 +367,7 @@
+    pDevice->device.base.runtime_destroying = true;
+    EndSoCount(pDevice);
+    RippleTraceForget(pDevice);
++   ReleaseFramesInFlight(pDevice);
+ 
+    pipe->flush(pipe, NULL, 0);
+ 
