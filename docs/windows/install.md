@@ -190,11 +190,11 @@ The user-mode driver reads environment variables, for finding faults:
 | `RIPPLE_NO_D3D10` | 1: no Direct3D 10 device (Windows 7) |
 | `RIPPLE_NO_MSAA` | 1: no multisampling |
 
-The kernel driver can write its warnings to the guest's first serial port
-(COM1), which is what a bug report needs. That log is off unless it is asked
-for, because the driver writes to the port directly, beside Windows' own
-serial driver: switch it on only in a guest that uses COM1 for nothing else.
-As administrator, then restart:
+New release builds leave the guest's first serial port (COM1) available to
+Windows, even if a previous installation set `SerialLog`. For a kernel log,
+use a diagnostic kernel driver built with `DEBUG=1` in `windows/kmd/build.sh`.
+It writes directly to COM1. In a test guest with COM1 reserved for this log,
+run the command below as administrator and restart the guest.
 
 ```
 reg add HKLM\SYSTEM\CurrentControlSet\Services\viogpu3d\Parameters /v SerialLog /t REG_DWORD /d 1 /f
