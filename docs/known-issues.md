@@ -546,4 +546,6 @@ end in a panic.
 
 **What remains.** The stalls themselves: frames take longer while the host compiles shaders,
 and the guest's clock and sound can stall with them. The rig and gl39 hosts did not show the
-panic (rig VM 210 has had `slto_us=4000000` since 2026-11-10 for KI-5).
+panic, although rig VM 210 runs without `slto_us` (its flags on 2026-12-07: `-v npci=0x2000
+ripple_gl=1 ripple_qe=1 ripple_hwcursor=1`; KI-5's 4000000 is no longer set there): their
+host GPUs keep the stalls short enough.
