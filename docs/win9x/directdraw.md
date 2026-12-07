@@ -1531,6 +1531,14 @@ timed runs. One capture of the second timed run fell into the pixel shader test 
 correction, which only changes how a part of a DXT texture counts its blocks when its
 rectangle is not on a block border.
 
+*Direct3D 8 managed textures (2026-12-06, #337).* The Direct3D 8 runtime supplied with
+DirectX 9.0c on Windows 98 SE and Me honors `D3DCAPS2_CANMANAGERESOURCE`. The driver now
+offers it in the Direct3D 8 caps. Each managed texture face and mip level has one pageable
+allocation in the guest. The application locks that allocation and the driver uploads from it
+when drawing. A GPU copy can be evicted and rebuilt from those pixels. On Windows 95,
+DirectX 8.0a keeps its own texture manager and still makes the working copy described above.
+Run `d8pixels managed -noref` to check the top level, select a lower level, then restore the top.
+
 *Memory the OpenGL library locks.* The memory behind Mesa's buffers is locked, because the
 host reads and writes it; what is locked cannot be paged out. A development build now writes
 the amount once a second, and the library logs each new peak with what it is made of (`RVD_LOG`).

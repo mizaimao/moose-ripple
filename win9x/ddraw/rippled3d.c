@@ -968,7 +968,7 @@ static void handle_set(DDLOCAL *d, DWORD h, LPDDRAWI_DDRAWSURFACE_LCL s)
    address). locks: the locks outstanding; a buffer that is drawn from while it is locked is
    being appended to, and its copy on the GPU can't be trusted (vb7_object). */
 struct bufhead { DWORD magic, size, writes, locks; };
-static HANDLE buf_heap;
+static HANDLE resource_heap;
 static LONG buf_stamps;
 
 static DWORD buffer_stamp(void)
@@ -989,20 +989,121 @@ int d3d_buffers_on(void)
     return buf_on;
 }
 
+/* DirectDraw may release one of these allocations from another process. */
+static void *resource_alloc(DWORD bytes)
+{
+    if (!resource_heap)
+        resource_heap = HeapCreate(HEAP_SHARED_9X, 0x10000, 0);
+    return resource_heap ? HeapAlloc(resource_heap, HEAP_ZERO_MEMORY, bytes) : NULL;
+}
+
 void *d3d_buffer_new(DWORD size)
 {
     struct bufhead *h;
-    if (!buf_heap)
-        buf_heap = HeapCreate(HEAP_SHARED_9X, 0x10000, 0);
-    if (!buf_heap || size > 0x4000000UL)
+    if (size > 0x4000000UL)
         return NULL;
-    h = (struct bufhead *)HeapAlloc(buf_heap, HEAP_ZERO_MEMORY, sizeof *h + size);
+    h = (struct bufhead *)resource_alloc(sizeof *h + size);
     if (!h)
         return NULL;
     h->magic = BUF_MAGIC;
     h->size = size;
     h->writes = buffer_stamp();
     return h + 1;
+}
+
+/* The newer D3D8 runtime passes TEXTUREMANAGE in CreateSurface when the Caps8
+   reply offers CANMANAGERESOURCE. It locks the very surface that it later binds.
+   Keep that backing outside the fixed DirectDraw heap. The OpenGL texture cache
+   can then evict and rebuild the device copy without another copy in the guest. */
+#define MANAGED_TEXTURE_MARK 0x5854454dUL
+typedef struct {
+    FLATPTR top;                        /* the top face/level to invalidate on a write */
+    DWORD lod, priority;                /* resource state survives device Reset */
+} MANAGED_TEXTURE;
+
+static MANAGED_TEXTURE *managed_data(const DDRAWI_DDRAWSURFACE_GBL *g)
+{
+    return g->dwReserved1 == MANAGED_TEXTURE_MARK && g->fpVidMem ?
+           (MANAGED_TEXTURE *)g->fpVidMem - 1 : NULL;
+}
+
+static void managed_free(LPDDRAWI_DDRAWSURFACE_GBL g)
+{
+    HeapFree(resource_heap, 0, managed_data(g));
+    g->dwReserved1 = 0;
+    g->fpVidMem = 0;
+}
+
+static int managed_level(LPDDRAWI_DDRAWSURFACE_LCL s, DWORD depth)
+{
+    LPDDRAWI_DDRAWSURFACE_GBL g = s->lpGbl;
+    const DDPIXELFORMAT *pf = &g->ddpfSurface;
+    DWORD block = d3d_dxt_block(pf), texel = d3d_fourcc_bytes(pf);
+    DWORD bits = texel ? 8 * texel : pf->dwRGBBitCount;
+    DWORD pitch = block ? ((g->wWidth + 3) / 4) * block : ((g->wWidth * bits + 31) / 32) * 4;
+    DWORD rows = block ? (g->wHeight + 3) / 4 : g->wHeight;
+    MANAGED_TEXTURE *data;
+    DWORD slice;
+
+    if (!rows || !pitch || pitch > (0xffffffffUL - sizeof *data) / rows / depth)
+        return 0;
+    slice = pitch * rows;
+    data = (MANAGED_TEXTURE *)resource_alloc(sizeof *data + slice * depth);
+    if (!data)
+        return 0;
+    data->top = g->fpVidMem = (FLATPTR)(data + 1);
+    g->lPitch = pitch;
+    g->dwReserved1 = MANAGED_TEXTURE_MARK;
+    if (s->lpSurfMore->ddsCapsEx.dwCaps2 & DDSCAPS2_VOLUME)
+        g->dwBlockSizeY = slice;        /* lSlicePitch in DirectX 8 */
+    return 1;
+}
+
+int d3d_create_managed(LPDDHAL_CREATESURFACEDATA d)
+{
+    DWORD i, depth;
+    LPDDRAWI_DDRAWSURFACE_MORE first;
+    DDLOCAL *local;
+
+    if (!d->dwSCnt)
+        return 0;
+    first = d->lplpSList[0]->lpSurfMore;
+    if (!first || !(first->ddsCapsEx.dwCaps2 & DDSCAPS2_TEXTUREMANAGE))
+        return 0;
+    local = ddlocal(first->lpDD_lcl, 0);
+    if (!local || !local->dx8)
+        return 0;
+    for (i = 0; i < d->dwSCnt; i++) {
+        LPDDRAWI_DDRAWSURFACE_LCL s = d->lplpSList[i];
+        DWORD caps = s->ddsCaps.dwCaps;
+        if (!s->lpSurfMore || !(s->lpSurfMore->ddsCapsEx.dwCaps2 & DDSCAPS2_TEXTUREMANAGE) ||
+            (caps & (DDSCAPS_TEXTURE | DDSCAPS_VIDEOMEMORY | DDSCAPS_SYSTEMMEMORY)) !=
+            (DDSCAPS_TEXTURE | DDSCAPS_VIDEOMEMORY) || !(s->dwFlags & DDRAWISURF_HASPIXELFORMAT))
+            return 0;
+    }
+    depth = first->ddsCapsEx.dwCaps2 & DDSCAPS2_VOLUME ? first->ddsCapsEx.dwCaps4 : 1;
+    for (i = 0; i < d->dwSCnt; i++) {
+        if (!managed_level(d->lplpSList[i], depth ? depth : 1)) {
+            while (i)
+                managed_free(d->lplpSList[--i]->lpGbl);
+            d->ddRVal = DDERR_OUTOFMEMORY;
+            return 1;
+        }
+        if (depth > 1)
+            depth >>= 1;
+    }
+    d->ddRVal = DD_OK;
+    return 1;
+}
+
+DWORD WINAPI d3d_destroy_surface(LPDDHAL_DESTROYSURFACEDATA d)
+{
+    LPDDRAWI_DDRAWSURFACE_GBL g = d->lpDDSurface->lpGbl;
+    if (!managed_data(g))
+        return DDHAL_DRIVER_NOTHANDLED;
+    managed_free(g);
+    d->ddRVal = DD_OK;
+    return DDHAL_DRIVER_HANDLED;
 }
 
 static struct bufhead *buffer_head(FLATPTR mem)
@@ -1016,7 +1117,7 @@ void d3d_buffer_free(FLATPTR mem)
     struct bufhead *h = buffer_head(mem);
     if (h) {
         h->magic = 0;
-        HeapFree(buf_heap, 0, h);
+        HeapFree(resource_heap, 0, h);
     }
 }
 
@@ -1198,6 +1299,11 @@ static struct shadow *shadow_make(LPDDRAWI_DDRAWSURFACE_LCL s)
                 o->l.lpAttachList = &o->a;
             }
         }
+    for (i = 0; i < levels * faces; i++) {
+        MANAGED_TEXTURE *data = managed_data(&sh[i].g);
+        if (data)
+            data->top = sh[0].g.fpVidMem;
+    }
     sh[0].faces = faces;
     sh[0].levels = levels;
     sh[0].depth = 1;
@@ -1562,6 +1668,7 @@ typedef struct {
     FLATPTR lmem[MAX_LEVELS];           /* each level's memory (lmem[0] is mem) */
     FLATPTR fmem[6];                    /* a cube map: each face's top level (fmem[0] is mem), else 0 */
     DWORD stamp;                        /* DirectDraw's contents stamps then (0: none kept) */
+    DWORD priority;                     /* residency hint for a managed texture */
     DWORD gpu_gen;                      /* the render-target picture copied in (texture_from_gpu) */
     DWORD scene;                        /* the scene it was uploaded in */
     int dirty;                          /* written since (Lock, texture blit) */
@@ -2806,17 +2913,21 @@ static int texture_changed(RCTX *c, TEXTURE *t, LPDDRAWI_DDRAWSURFACE_LCL s, DWO
 
 static void texture_evict(RCTX *c, DWORD keep)
 {
-    DWORD i, oldest = 0, when = 0xFFFFFFFF;
+    DWORD i, oldest = 0, when = 0xFFFFFFFF, priority = 0xffffffff;
     int s;
 
     for (i = 1; i < c->ntex; i++) {
-        if (!c->tex[i].name || i == keep || c->tex[i].gpu_only || c->tex[i].scene >= when)
+        DWORD rank = c->tex[i].priority;
+        if (!c->tex[i].name || i == keep || c->tex[i].gpu_only)
             continue;                   /* (gpu_only: it could not be made again) */
         for (s = 0; s < SAMPLERS && c->bound[s] != i; s++)
             ;
         if (s < SAMPLERS)
             continue;                   /* in use right now */
+        if (rank > priority || (rank == priority && c->tex[i].scene >= when))
+            continue;
         oldest = i;
+        priority = rank;
         when = c->tex[i].scene;
     }
     if (!oldest)
@@ -3019,6 +3130,12 @@ static GLint min_filter(const DWORD *st, DWORD levels)
     return linear ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_LINEAR;
 }
 
+static DWORD base_level(const DWORD *st, DWORD levels, DWORD lod)
+{
+    DWORD level = st[D3DTSS_MAXMIPLEVEL] > lod ? st[D3DTSS_MAXMIPLEVEL] : lod;
+    return level < levels ? level : levels - 1;
+}
+
 /* A Direct3D 8/9 cube map (the HAL's copy of its records, shadow_make) on the stage's unit:
    six faces, each with its levels, on OpenGL's cube map target. Sampled by pixel shaders; the
    fixed-function stages don't (as on Windows 2000). */
@@ -3079,6 +3196,11 @@ static int cube_bind(RCTX *c, DWORD h, int stage, const struct shadow *sh)
     }
     t->dirty = 0;
     t->scene = c->scene;
+    {
+        MANAGED_TEXTURE *managed = managed_data(&sh[0].g);
+        t->priority = managed ? managed->priority : 0;
+        gl->TexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_BASE_LEVEL, base_level(st, levels, managed ? managed->lod : 0));
+    }
     gl->TexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER,
                       st[D3DTSS_MAGFILTER] == D3DTFG_POINT ? GL_NEAREST : GL_LINEAR);
     gl->TexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, min_filter(st, levels));
@@ -3233,6 +3355,11 @@ static int volume_bind(RCTX *c, DWORD h, int stage, const struct shadow *sh)
     }
     t->dirty = 0;
     t->scene = c->scene;
+    {
+        MANAGED_TEXTURE *managed = managed_data(&sh[0].g);
+        t->priority = managed ? managed->priority : 0;
+        gl->TexParameteri(GL_TEXTURE_3D, GL_TEXTURE_BASE_LEVEL, base_level(st, levels, managed ? managed->lod : 0));
+    }
     gl->TexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER,
                       st[D3DTSS_MAGFILTER] == D3DTFG_POINT ? GL_NEAREST : GL_LINEAR);
     gl->TexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, min_filter(st, levels));
@@ -3249,12 +3376,12 @@ static int volume_bind(RCTX *c, DWORD h, int stage, const struct shadow *sh)
    again at every bind: seven calls a stage each time any stage changed, a tenth of the
    processor's time in 3DMark03's Wings of Fury with the calls behind them. 1 when the object
    t already has this state; else the state is noted as the object's (the caller sets it). */
-static int sampler_same(TEXTURE *t, const DWORD *st, DWORD levels)
+static int sampler_same(TEXTURE *t, const DWORD *st, DWORD levels, DWORD base)
 {
     DWORD k[9];
     int i;
     k[0] = st[D3DTSS_MAGFILTER]; k[1] = st[D3DTSS_MINFILTER]; k[2] = st[D3DTSS_MIPFILTER];
-    k[3] = st[D3DTSS_MAXMIPLEVEL]; k[4] = st[D3DTSS_MIPMAPLODBIAS]; k[5] = st[D3DTSS_ADDRESSU];
+    k[3] = base; k[4] = st[D3DTSS_MIPMAPLODBIAS]; k[5] = st[D3DTSS_ADDRESSU];
     k[6] = st[D3DTSS_ADDRESSV]; k[7] = st[D3DTSS_BORDERCOLOR]; k[8] = levels;
     if (t->samp_ok) {
         for (i = 0; i < 9 && t->samp[i] == k[i]; i++) {}
@@ -3267,7 +3394,7 @@ static int sampler_same(TEXTURE *t, const DWORD *st, DWORD levels)
     return 0;
 }
 
-static void sampler_2d(GLF *gl, const DWORD *st, DWORD levels)
+static void sampler_2d(GLF *gl, const DWORD *st, DWORD levels, DWORD base)
 {
     GLfloat border[4], bias;
 
@@ -3276,7 +3403,7 @@ static void sampler_2d(GLF *gl, const DWORD *st, DWORD levels)
     gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_filter(st, levels));
     /* MAXMIPLEVEL is the largest level the program allows (0: the top) */
     gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL,
-                      st[D3DTSS_MAXMIPLEVEL] < levels ? st[D3DTSS_MAXMIPLEVEL] : levels - 1);
+                      base);
     bias = *(const float *)&st[D3DTSS_MIPMAPLODBIAS];
     gl->TexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, &bias);
     gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, gl_address(st[D3DTSS_ADDRESSU]));
@@ -3346,8 +3473,8 @@ static int texture_from_gpu(RCTX *c, DWORD h, TEXTURE *t, LPDDRAWI_DDRAWSURFACE_
     t->stamp = chain_stamp(lv, 1);
     t->scene = c->scene;
     t->dirty = 0;
-    if (!sampler_same(t, st, 1))
-        sampler_2d(gl, st, 1);
+    if (!sampler_same(t, st, 1, 0))
+        sampler_2d(gl, st, 1, 0);
     return 1;
 }
 
@@ -3397,7 +3524,8 @@ static int texture_bind(RCTX *c, DWORD h, int stage)
     DDPIXELFORMAT pf;
     PIXFMT f;
     const PALETTE8 *palette = NULL;
-    DWORD stamp, fmt, levels, l;
+    DWORD stamp, fmt, levels, l, base;
+    MANAGED_TEXTURE *managed;
     int keyed;
     DWORD *st = c->tss[stage];
 
@@ -3419,8 +3547,8 @@ static int texture_bind(RCTX *c, DWORD h, int stage)
         if (!t->dirty && t->name && t->mem == g->fpVidMem && t->w == g->wWidth && t->h == g->wHeight) {
             gl->BindTexture(GL_TEXTURE_2D, t->name);
             t->scene = c->scene;
-            if (!sampler_same(t, st, t->levels))
-                sampler_2d(gl, st, t->levels);
+            if (!sampler_same(t, st, t->levels, base_level(st, t->levels, 0)))
+                sampler_2d(gl, st, t->levels, base_level(st, t->levels, 0));
             return 1;
         }
         /* Its memory was written after all (a Lock), where the picture never was: what follows
@@ -3466,6 +3594,9 @@ static int texture_bind(RCTX *c, DWORD h, int stage)
     }
     gl->BindTexture(GL_TEXTURE_2D, t->name);
     levels = texture_levels(c, t, s, lv);
+    managed = managed_data(g);
+    t->priority = managed ? managed->priority : 0;
+    base = base_level(st, levels, managed ? managed->lod : 0);
     stamp = chain_stamp(lv, levels);
     /* The colour key, if the program turned it on and the texture has one: the key's colour
        is uploaded as transparent, so a change of either is a new upload (fmt) */
@@ -3508,8 +3639,8 @@ static int texture_bind(RCTX *c, DWORD h, int stage)
     t->stamp = stamp;
     t->scene = c->scene;
     t->dirty = 0;
-    if (!sampler_same(t, st, levels))
-        sampler_2d(gl, st, levels);
+    if (!sampler_same(t, st, levels, base))
+        sampler_2d(gl, st, levels, base);
     return 1;
 }
 
@@ -3869,9 +4000,10 @@ static void texture_forget(DWORD h)
 void d3d_surface_written(LPDDRAWI_DDRAWSURFACE_LCL s)
 {
     FLATPTR mem = s->lpGbl->fpVidMem;
+    MANAGED_TEXTURE *data = managed_data(s->lpGbl);
 
     targets_written(mem, NULL);         /* goes to the GPU before the next 3D draw into it */
-    textures_written(mem);
+    textures_written(data ? data->top : mem);
 }
 
 static void stage_state(RCTX *c, DWORD stage, DWORD state, DWORD v)
@@ -6289,8 +6421,9 @@ static void surface_handles(DDLOCAL *l, LPDDRAWI_DDRAWSURFACE_LCL root,
                 LPDDRAWI_DDRAWSURFACE_GBL g = m->lpGbl;
                 PIXFMT vf = gl_format(&g->ddpfSurface);
                 DWORD block = vf.block;         /* DXT: rows of 4x4 blocks */
-                g->lPitch = block ? (LONG)(((g->wWidth + 3) / 4) * block) :
-                                    (LONG)(g->wWidth * (vf.bytes ? vf.bytes : g->ddpfSurface.dwRGBBitCount / 8));
+                if (!managed_data(g))
+                    g->lPitch = block ? (LONG)(((g->wWidth + 3) / 4) * block) :
+                                        (LONG)(g->wWidth * (vf.bytes ? vf.bytes : g->ddpfSurface.dwRGBBitCount / 8));
                 g->dwBlockSizeY = (DWORD)g->lPitch * (block ? (g->wHeight + 3) / 4 : g->wHeight);
                 m = (m->ddsCaps.dwCaps & DDSCAPS_MIPMAP) && m->lpAttachList ? m->lpAttachList->lpAttached : NULL;
                 if (m == s)
@@ -7465,6 +7598,30 @@ static void palette_dirty(DDLOCAL *d, DWORD surface, const PALETTE8 *p)
     }
 }
 
+static void managed_state(RCTX *c, DWORD handle, DWORD value, int priority)
+{
+    LPDDRAWI_DDRAWSURFACE_LCL s = handle_get(c->ddl, handle);
+    MANAGED_TEXTURE *data = s && s->lpGbl ? managed_data(s->lpGbl) : NULL;
+    OWNER owner = me();
+    int i;
+
+    if (!data)
+        return;
+    if (priority)
+        data->priority = value;
+    else
+        data->lod = value;
+    for (i = 0; i < MAX_CONTEXTS; i++) {
+        RCTX *other = mine(&contexts[i].o, &owner) ? contexts[i].c : NULL;
+        if (!other || other->ddl != c->ddl || handle >= other->ntex)
+            continue;
+        if (priority)
+            other->tex[handle].priority = value;
+        else
+            other->stages_dirty = 1;
+    }
+}
+
 static DWORD variable_records(const BYTE *p, const BYTE *end, DWORD n, DWORD size, DWORD w1, DWORD w2)
 {
     DWORD used = 0, k, left = (DWORD)(end - p);
@@ -8136,11 +8293,19 @@ static DWORD WINAPI DrawPrimitives2(LPD3DHAL_DRAWPRIMITIVES2DATA d)
             break;
         }
         case RbDp2AddDirtyRect:
-            cmd = data + n * sizeof(RB_DP2_DIRTY_RECT);
+        case RbDp2AddDirtyBox: {
+            DWORD size = k->bCommand == RbDp2AddDirtyRect ? sizeof(RB_DP2_DIRTY_RECT) : sizeof(RB_DP2_DIRTY_BOX);
+            if (n > (DWORD)(end - data) / size)
+                goto bad;
+            for (i = 0; i < n; i++) {
+                LPDDRAWI_DDRAWSURFACE_LCL s = handle_get(c->ddl, *(const DWORD *)(data + i * size));
+                MANAGED_TEXTURE *m = s && s->lpGbl ? managed_data(s->lpGbl) : NULL;
+                if (m)
+                    textures_written(m->top);
+            }
+            cmd = data + n * size;
             break;
-        case RbDp2AddDirtyBox:
-            cmd = data + n * sizeof(RB_DP2_DIRTY_BOX);
-            break;
+        }
         case RbDp2VolumeBlt: {
             const RB_DP2_VOLUME_BLT *vb = (const RB_DP2_VOLUME_BLT *)data;
             if (data + n * sizeof *vb > end)
@@ -8161,11 +8326,17 @@ static DWORD WINAPI DrawPrimitives2(LPD3DHAL_DRAWPRIMITIVES2DATA d)
             cmd = data + n * sizeof(D3DHAL_DP2STATESET);
             break;
         case D3DDP2OP_SETPRIORITY:
-            cmd = data + n * sizeof(D3DHAL_DP2SETPRIORITY);
+        case D3DDP2OP_SETTEXLOD: {
+            /* Both commands carry (surface handle, value). The resource may be bound
+               already when the application changes its most detailed mip level. */
+            const DWORD *p = (const DWORD *)data;
+            if (n > (DWORD)(end - data) / (2 * sizeof *p))
+                goto bad;
+            for (i = 0; i < n; i++, p += 2)
+                managed_state(c, p[0], p[1], k->bCommand == D3DDP2OP_SETPRIORITY);
+            cmd = (BYTE *)p;
             break;
-        case D3DDP2OP_SETTEXLOD:
-            cmd = data + n * sizeof(D3DHAL_DP2SETTEXLOD);
-            break;
+        }
         case D3DDP2OP_SETCLIPPLANE: {
             const D3DHAL_DP2SETCLIPPLANE *p = (const D3DHAL_DP2SETCLIPPLANE *)data;
             if (data + n * sizeof *p > end)
@@ -8624,6 +8795,7 @@ static int d8_info(LPDDHAL_GETDRIVERINFODATA d)
     case RbGdi2Caps8: {
         RB_D3DCAPS8 caps;
         d8_caps(&caps);
+        caps.caps2 |= 0x10000000UL;     /* D3DCAPS2_CANMANAGERESOURCE for the D3D8 runtime */
         memcpy(h, &caps, room < sizeof caps ? room : sizeof caps);
         d->dwActualSize = sizeof caps;
         break;
