@@ -46,6 +46,10 @@ else warn "npci=0x2000 is missing" "add it (sudo sh install.sh does): without it
 if has -s; then warn "-s: every boot is single-user" "remove it: sudo sh install.sh drops it, or set boot-args without it in nvram or OpenCore"; fi
 case "$(flag ripple_gl)" in 0) warn "ripple_gl=0 switches OpenGL off" "use ripple_gl=1 (or run install.sh again)" ;; esac
 case "$(flag ripple_qe)" in 0) warn "ripple_qe=0 switches Quartz Extreme off" "use ripple_qe=1 (or run install.sh again)" ;; esac
+v=$(flag slto_us)
+if [ -z "$v" ]; then warn "slto_us is missing" "add slto_us=2000000 (sudo sh install.sh does): without it a host stall over 250 ms can panic the guest (known-issues KI-22)"
+elif [ "$v" -lt 2000000 ] 2>/dev/null; then warn "slto_us=$v is under 2000000" "use slto_us=2000000 or more, at most 4000000 (known-issues KI-22)"
+else ok "slto_us=$v"; fi
 if has serial=3; then warn "serial=3: under UTM 10.6.8 hangs early in the boot with it" "remove it unless this VM is known to boot with it"; fi
 
 # ---- the VM's devices ---------------------------------------------------------------------
