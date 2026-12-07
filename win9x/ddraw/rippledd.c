@@ -233,6 +233,8 @@ static DWORD WINAPI CreateSurface(LPDDHAL_CREATESURFACEDATA d)
 
     if (d->dwSCnt)
         d3d_trace("create: surfaces, caps", d->dwSCnt, d->lplpSList[0]->ddsCaps.dwCaps);
+    if (d3d_create_managed(d))
+        return DDHAL_DRIVER_HANDLED;
     /* DXT surfaces in video memory have no pitch DirectDraw could size them by: ask it for a
        block of the bytes their 4x4 blocks take (each level is a surface of its own). */
     for (i = 0; i < d->dwSCnt; i++) {
@@ -671,8 +673,9 @@ DWORD WINAPI DriverInit(DWORD context)
     scb = (LPDDHAL_DDSURFACECALLBACKS)s->surfcb;
     zero(scb, sizeof *scb);
     scb->dwSize = sizeof *scb;
-    scb->dwFlags = DDHAL_SURFCB32_FLIP | DDHAL_SURFCB32_LOCK | DDHAL_SURFCB32_GETBLTSTATUS |
+    scb->dwFlags = DDHAL_SURFCB32_DESTROYSURFACE | DDHAL_SURFCB32_FLIP | DDHAL_SURFCB32_LOCK | DDHAL_SURFCB32_GETBLTSTATUS |
                    DDHAL_SURFCB32_GETFLIPSTATUS;
+    scb->DestroySurface = d3d_destroy_surface;
     scb->Flip = Flip;
     scb->Lock = Lock;
     scb->GetBltStatus = GetBltStatus;

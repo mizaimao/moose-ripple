@@ -5,7 +5,7 @@
  * fog and lit untransformed vertices. Each case
  * draws on a 128x128 lockable back buffer and inspects a few pixels well
  * inside the shapes. "sw" asks for software vertex
- * processing. Built against the Microsoft headers; d3d8.dll is loaded at
+ * processing. "managed" checks selecting and restoring a managed mip level. Built against the Microsoft headers; d3d8.dll is loaded at
  * run time. */
 #define COBJMACROS
 #include <windows.h>
@@ -15,7 +15,7 @@
 #include <string.h>
 #include "drvcheck.h"
 
-enum { Side = 128 };
+enum { Side = 128, ManagedMip = -1 };
 enum { RefLimit = Side * Side / 1000 };   /* pixels of a case that may differ from the reference picture (as in d9pixels) */
 #define CLEAR_COLOR 0xff000066UL
 typedef struct { float x, y, z, rhw; DWORD diffuse; } TLVERTEX;
@@ -213,35 +213,49 @@ static void indexed(const char *name, UINT base, UINT step, DWORD color)
 }
 
 /* A 2x2 managed texture with four colours, point sampled over a quad. */
-static void case_texture(void)
+static void case_texture(BOOL test_lod)
 {
     static const SAMPLE s[] = { { 48, 48, 0xff0000 }, { 80, 48, 0x00ff00 }, { 48, 80, 0x0000ff },
                                 { 80, 80, 0xffffff }, { 8, 8, CLEAR_COLOR } };
+    static const SAMPLE lower[] = { { 48, 48, 0x8040c0 }, { 80, 48, 0x8040c0 }, { 48, 80, 0x8040c0 },
+                                    { 80, 80, 0x8040c0 }, { 8, 8, CLEAR_COLOR } };
+    static const char *const names[] = { "managed_top", "managed_lod", "managed_restore" };
     static const DWORD texels[4] = { 0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff };
     TLTEXVERTEX v[4] = {
         { 32, 32, 0.5f, 1, 0xffffffff, 0, 0 }, { 96, 32, 0.5f, 1, 0xffffffff, 1, 0 },
         { 32, 96, 0.5f, 1, 0xffffffff, 0, 1 }, { 96, 96, 0.5f, 1, 0xffffffff, 1, 1 } };
     IDirect3DTexture8 *t = NULL;
     D3DLOCKED_RECT r;
-    HRESULT hr = IDirect3DDevice8_CreateTexture(device, 2, 2, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &t);
-    int y;
+    HRESULT hr = IDirect3DDevice8_CreateTexture(device, 2, 2, test_lod ? 2 : 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &t);
+    int pass, y;
     if (FAILED(hr)) { fail_hr("texture", "create", hr); return; }
     if (SUCCEEDED(IDirect3DTexture8_LockRect(t, 0, &r, NULL, 0))) {
         for (y = 0; y < 2; ++y) memcpy((BYTE *)r.pBits + y * r.Pitch, texels + 2 * y, 8);
         IDirect3DTexture8_UnlockRect(t, 0);
     }
-    if (begin("texture")) {
+    if (test_lod) {
+        hr = IDirect3DTexture8_LockRect(t, 1, &r, NULL, 0);
+        if (FAILED(hr)) { fail_hr("managed_lod", "lock", hr); IDirect3DTexture8_Release(t); return; }
+        *(DWORD *)r.pBits = 0xff8040c0;
+        IDirect3DTexture8_UnlockRect(t, 1);
+    }
+    for (pass = 0; pass < (test_lod ? 3 : 1); pass++) {
+        const char *name = test_lod ? names[pass] : "texture";
+        if (test_lod)
+            IDirect3DTexture8_SetLOD(t, pass == 1 ? 1 : 0);
+        if (!begin(name))
+            continue;
         IDirect3DDevice8_SetTexture(device, 0, (IDirect3DBaseTexture8 *)t);
         IDirect3DDevice8_SetTextureStageState(device, 0, D3DTSS_COLOROP, D3DTOP_MODULATE);
         IDirect3DDevice8_SetTextureStageState(device, 0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
         IDirect3DDevice8_SetTextureStageState(device, 0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
         IDirect3DDevice8_SetTextureStageState(device, 0, D3DTSS_MAGFILTER, D3DTEXF_POINT);
         IDirect3DDevice8_SetTextureStageState(device, 0, D3DTSS_MINFILTER, D3DTEXF_POINT);
-        IDirect3DDevice8_SetTextureStageState(device, 0, D3DTSS_MIPFILTER, D3DTEXF_NONE);
+        IDirect3DDevice8_SetTextureStageState(device, 0, D3DTSS_MIPFILTER, test_lod ? D3DTEXF_POINT : D3DTEXF_NONE);
         IDirect3DDevice8_SetVertexShader(device, TLTEXFVF);
         hr = IDirect3DDevice8_DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, v, sizeof(v[0]));
-        if (FAILED(hr)) { fail_hr("texture", "draw", hr); IDirect3DDevice8_EndScene(device); }
-        else check("texture", s, 5);
+        if (FAILED(hr)) { fail_hr(name, "draw", hr); IDirect3DDevice8_EndScene(device); }
+        else check(name, pass == 1 ? lower : s, 5);
         IDirect3DDevice8_SetTexture(device, 0, NULL);
     }
     IDirect3DTexture8_Release(t);
@@ -1709,6 +1723,7 @@ int main(int argc, char **argv)
     /* "sw": software vertex processing; "ps=N": only pixel shader case N. */
     for (a = 1; a < argc; ++a) {
         if (!lstrcmpiA(argv[a], "sw")) software = TRUE;
+        else if (!lstrcmpiA(argv[a], "managed")) only = ManagedMip;
         /* "ref", "-noref", "-noskips": the automatic checks, as in d9pixels (drvcheck.h). */
         else if (!lstrcmpiA(argv[a], "ref")) reference = TRUE;
         else if (!lstrcmpiA(argv[a], "-noref")) noref = TRUE;
@@ -1799,6 +1814,7 @@ int main(int argc, char **argv)
     IDirect3DDevice8_SetRenderState(device, D3DRS_CULLMODE, D3DCULL_NONE);
     IDirect3DDevice8_SetRenderState(device, D3DRS_ZENABLE, D3DZB_FALSE);
     IDirect3DDevice8_SetRenderState(device, D3DRS_LIGHTING, FALSE);
+    if (only == ManagedMip) case_texture(TRUE);
     if (!only) {
         case_clear();
         case_up();
@@ -1807,7 +1823,7 @@ int main(int argc, char **argv)
         indexed("indexed", 0, 1, 0x00ffff);
         indexed("base", 3, 1, 0xff8000);
         indexed("sparse_tl", 3, 17, 0x4080ff);
-        case_texture();
+        case_texture(FALSE);
         case_transform();
         vs_case("vs11", 0xfffe0101, caps.VertexShaderVersion >= D3DVS_VERSION(1, 1) && (caps.DevCaps & D3DDEVCAPS_HWTRANSFORMANDLIGHT), FALSE);
         vs_case("vs11_buffer", 0xfffe0101, caps.VertexShaderVersion >= D3DVS_VERSION(1, 1) && (caps.DevCaps & D3DDEVCAPS_HWTRANSFORMANDLIGHT), TRUE);
