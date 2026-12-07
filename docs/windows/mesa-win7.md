@@ -687,6 +687,12 @@ query. Both 32-bit and 64-bit tests checked overlapping queries, reissue,
 and releasing an active query. Pixel readback independently verified which
 parts of the test scene were visible.
 
+The December 6 Windows 7 rig run at `f8fe5e3` repeated the D3D9 test with
+the installed x86 and x64 drivers. Both returned 0 hidden, 128 half-visible
+and 256 fully visible samples. The overlapping queries returned 384 and 192.
+Reissuing the first query after releasing the active second query returned
+192. These are the desktop OpenGL results for issue #76. [D3D9 query probe](../../tools/win7-hello/d3d9query.c)
+
 Windows 7 refused to create a hardware device at feature level 9_3 on UTM
 when the driver removed occlusion queries from its capability list. Keeping
 the capability and rejecting query creation later caused Direct3D 11 to
@@ -1086,7 +1092,13 @@ but a 90-pixel white block was still visible inside the search edit. This is
 why the regression probe checks the control's top, middle and bottom as well
 as the glass. The release driver preserves the application's pixel values.
 
-The visual defect remains open. [Search-box resize issue](https://github.com/mizaimao/moose-ripple/issues/69)
+On the Windows 7 rig at 1920×1440 (`f8fe5e3`), five half-second drags
+produced strips up to 14 pixels wide. Each cleared after the drag. In five
+paired measurements, the timing uncertainty included a simultaneous update
+of the backing bitmap and the desktop on every drag. To locate the delay
+in #69, trace Explorer's UI thread from the search field reaching its final
+position through the toolbar paint to the first backing bitmap containing
+the updated icon. [Resize probe analysis](../../tools/win7-debug/explorer-pixels.py) · [Search-box resize issue](https://github.com/mizaimao/moose-ripple/issues/69)
 
 ## Vertex buffer appends on a host that waits for the GPU
 
@@ -1155,10 +1167,11 @@ Three things had been taken for one "Welcome holds, then jumps to the desktop"
 
 **The seconds after the switch are a finished desktop.** A capture program
 started by a task at logon (`logonshots.exe`) read the screen 48 times from
-the moment the user's desktop became the input desktop. The first frame, 42 ms
-after the switch, already shows wallpaper, icons and taskbar. The next 28
-frames are identical; the first change, 4.4 s after the switch, is the
-notification icons arriving. A profile of the emulator over the same seconds
+the moment the user's desktop became the input desktop. Its first screen read
+started 42 ms after the switch and took 738 ms. That image contains the
+wallpaper, icons and taskbar. The next 28 frames are identical. The first
+change, 4.4 s after the switch, is the notification icons arriving.
+A profile of the emulator over the same seconds
 of another boot shows the guest's four processors idle for 79% of the samples
 and no host thread at work. The 2.4 to 3.8 s without a new frame in the
 earlier traces is this: nothing on the screen changes.
@@ -1168,18 +1181,15 @@ guest processors busy for 99% of the samples, a fifth of that translating code
 for the first time and looking it up. Its ring was redrawn 7 to 20 times a
 second.
 
-**The transition is a fade by gamma ramp, and the driver does not show it.**
+**Before gamma support, Windows requested a fade that the display never showed.**
 `gammawatch.exe`, started the same way, polled the display's gamma ramp through
 a logon. Windows lowered the top of the ramp from 65280 to 0 in 31 steps over
 0.50 s, switched desktops at zero, and raised it again in 0.48 s. Windows
-keeps the ramp it is given (`SetDeviceGammaRamp` succeeds and a half-brightness
-ramp reads back as set), although the kernel driver reports no gamma support
-and refuses a present path that carries a ramp. Nothing in the display path
-applies it. On the screen the ring stops for half a second and the desktop then
-appears at full brightness, with no fade in either direction.
-
-Showing the fade means applying the ramp where the kernel driver presents; the
-next section does that.
+kept the requested ramp. `SetDeviceGammaRamp` succeeded and a half-brightness
+ramp read back as set. The kernel driver then reported no gamma support
+and rejected a present path carrying a ramp. The ring stopped for half a
+second and the desktop appeared at full brightness. The driver now applies
+the ramp during presentation. [Gamma ramps](#gamma-ramps)
 
 `SwitchDesktopWithFade` cannot be tried from an ordinary program: it returns
 FALSE at once (`fadeprobe.exe`), while `SwitchDesktop` works. Locking and
@@ -1240,7 +1250,12 @@ they came. In UTM the display client then logged the fade to black (26 draws in
 0.5 s), 0.7 s of black, and the fade in (15 draws over 0.5 s). On the Intel
 host, where the first frame comes at once, frames taken every 0.1 s show six
 steps down and seven up as before, and the checks pass on both.
-What the screen itself shows in UTM has not been captured.
+The December 6 UTM follow-up stopped before capture because the Windows guest
+agent was unavailable. The remaining check for #71 is to record one logon
+with guest-command access and a time-stamped view of the guest display.
+Time how long Welcome stays visible, then align the desktop switch and
+the first visible desktop frame with the recorded gamma ramp.
+[Guest logon capture](../../tools/win7-debug/guest/logonshots.cmd) · [Gamma ramp probe](../../tools/win7-debug/guest/gammawatch.cmd)
 
 ## Video playback (2026-11-19)
 
@@ -1426,6 +1441,29 @@ through virgl, so no count is offered there: a program that asks for multisampli
 Direct3D's "not available", as on any card without it, and runs without. The control and
 the full-screen step pass there, and so do `d3d9flipex` (52 of 52) and the stream, upload
 and menu checks.
+
+## Returning to Aero after 3DMark Vantage
+
+On Windows 7, Vantage Entry could finish all ten tests and leave the normal
+desktop black. Windows could still draw the security screen and capture
+Vantage's populated Results window. A short fullscreen test reproduced the
+failure in Desktop Window Manager (`dwm.exe`). Windows rejected a batch
+that referenced a retired allocation with `D3DDDIERR_INVALIDHANDLE`. The
+batch also contained commands to create sampler views. Later draws tried to
+bind those views after the driver had discarded the batch.
+
+Commit `1da9868` submits queued D3D10 work in `DestroyResource` while
+Windows still owns a valid handle for the primary, shared or opened
+allocation. The driver does this at resource destruction without waiting
+for GPU completion. [D3D10 resource lifetime patch](../../windows/mesa/patches-virgl/0080-d3d10umd-submit-before-releasing-runtime-allocations.patch)
+
+On the December 6 Win7 rig, the full Entry run with both release user-mode
+drivers and a diagnostic kernel driver returned directly to the Results
+window on the 1920×1440 Aero desktop. Closing Vantage left the wallpaper,
+icons and taskbar visible with composition enabled. The renderer reported
+zero sampler-view errors, down from five in the earlier run. The earlier
+log omitted process IDs. The diagnostic run identified DWM as the owner of
+the affected context. Guest clock drift limits the run to a functional check.
 
 ## 3DMark06 on the Intel UHD 630 (2026-11-21)
 
