@@ -411,6 +411,12 @@ static u32 cpu_owner, last_cpu_sample, cpu_flips, cpu_samples, cpu_uploads;
 static u32 gpu_period = DISPLAY_PERIOD_MS, gpu_cost = 256;
 #define DOS13_PERIOD_MS 14
 static u32 visible = 0;                         /* last SET_SCANOUT acknowledged */
+/* GDI can access the display at interrupt time. Allocate fixed system pages only
+   when the first oversized desktop is selected and keep their address for the DIB
+   selector's lifetime. The physical VGA aperture remains the source for DOS. */
+#define WIDE_BYTES 0x01000000UL
+static u8 *wide_pixels;
+static int wide_mode;
 static u32 takeover = 0;                        /* virtio has taken the display from VGA */
 static u32 refresh_pending = 0;
 static u32 dos_active;                          /* foreground DOS VM */
@@ -1757,6 +1763,8 @@ static int valid_page(u32 w, u32 h, u32 bpp, u32 offset)
         (bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32))
         return 0;
     row = w * (bpp / 8);
+    if (wide_mode)
+        return wide_pixels && !offset && h <= WIDE_BYTES / row;
     return offset <= vram_bytes && offset % row == 0 && h <= (vram_bytes - offset) / row;
 }
 
@@ -1775,7 +1783,7 @@ static int valid_source(u32 w, u32 h, u32 bpp, u32 offset, int in_heap)
 
 static const u8 *page_source(u32 offset, int in_heap)
 {
-    return (in_heap ? (const u8 *)heap.address : vram) + offset;
+    return (in_heap ? (const u8 *)heap.address : wide_mode ? wide_pixels : vram) + offset;
 }
 
 /* One row of VGA pixels into the shadow, compared as it is copied: 1 if it changed, and the
@@ -2409,6 +2417,22 @@ static int desktop_refresh(int paced)
     return !stalled && serial == display_serial;
 }
 
+u32 __cdecl vgpu_wide_desktop(u32 operation)
+{
+    u32 handle;
+    if (!req_buf || stalled)
+        return 0;
+    if (!lock)
+        lock = vmm_mutex_create();
+    if (!lock)
+        return 0;
+    if (operation == 0x52565701UL)
+        return 0x34445652UL;
+    if (!wide_pixels)
+        wide_pixels = (u8 *)vmm_alloc_pages(WIDE_BYTES >> 12, &handle);
+    return (u32)wide_pixels;
+}
+
 /* Display callbacks merely record the VGA layout. No GPU command runs with the Win16 lock
    in a mode-change or palette callback. Older display drivers never send these messages. */
 void __cdecl vgpu_display_mode(u32 bpp, u32 size, u32 bytes)
@@ -2421,11 +2445,20 @@ void __cdecl vgpu_display_mode(u32 bpp, u32 size, u32 bytes)
     display_w = size >> 16;
     display_h = size & 0xffff;
     vram_bytes = bytes;
+    wide_mode = 0;
+    if (wide_pixels && display_w && display_h && display_w <= 4096 && display_h <= 4096 &&
+        (bpp == 8 || bpp == 16 || bpp == 24 || bpp == 32)) {
+        u32 visible_bytes = display_w * display_h * (bpp / 8);
+        if (visible_bytes > bytes && visible_bytes <= WIDE_BYTES) {
+            wide_mode = 1;
+            zero(wide_pixels, visible_bytes);    /* a mode set clears its physical VGA counterpart */
+        }
+    }
     display_bpp = bpp;
     display_offset = presenter = 0;
     display_heap = 0;
     drop_gpu_page();
-    if (takeover)
+    if (takeover || wide_mode)
         queue_refresh(1);
 }
 
@@ -2589,13 +2622,13 @@ void __cdecl vgpu_desktop_tick(void)
             cursor_tick();
         vmm_mutex_leave(lock);
     }
-    if (!takeover || (!upload.head && ((!display_bpp && !dos_active) || (gpu_page && !pending_gpu))))
+    if ((!takeover && !wide_mode) || (!upload.head && ((!display_bpp && !dos_active) || (gpu_page && !pending_gpu))))
         return;
     if (lock && !vmm_mutex_owner(lock)) {
         vmm_mutex_enter(lock);
         if (upload.head && device_ready())
             retire_upload(1);
-        if (takeover && (display_bpp || dos_active) && device_ready()) {
+        if ((takeover || wide_mode) && (display_bpp || dos_active) && device_ready()) {
             cursor_tick();
             if (!gpu_page) {
                 if (!cpu_owner || vmm_time_ms() - last_cpu_sample >= DISPLAY_PERIOD_MS)
@@ -2610,7 +2643,7 @@ void __cdecl vgpu_desktop_tick(void)
     }
     if (upload.head)
         queue_refresh(upload.expired || upload_test_held ? 17 : 2);
-    else if (takeover && (display_bpp || dos_active)) {
+    else if ((takeover || wide_mode) && (display_bpp || dos_active)) {
         if (!gpu_page && !cpu_owner) {
             if (dos_active && pal.valid && pal.serial == display_serial && visible == PAL_TARGET)
                 queue_refresh(DOS13_PERIOD_MS);

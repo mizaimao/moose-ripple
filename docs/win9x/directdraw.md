@@ -1134,6 +1134,22 @@ number is therefore about 27 percent too high, in both columns of the table, and
 quote. Why the guest loses time there is not known. (The guest runs with QEMU's `-rtc
 driftfix=slew`.)
 
+A later check of issue 322 used the published Win9x 0.6.2 driver on the same type of
+host (Core i9-9900K, UHD 630) and selected only the 3DMark 2000 single-texturing test.
+With `ioeventfd=on` and no USB controller, Windows counted 11.498 seconds against
+11.491 host seconds during rendering. With the emulated UHCI controller present and its
+Windows driver started, two runs counted 11.676 / 11.669 and 11.394 / 11.389 seconds
+(guest / host). The historical slowdown did not recur in these runs. All three measurements
+excluded one second at either end of the fullscreen interval and used the first and last
+complete clock samples within it. See [the guest clock investigation](display-driver.md#the-guests-clock-under-load-2026-12-01)
+for the driver and VM changes and the separate 3DMark03 measurements.
+
+To retry #322, recover the original QEMU version and VM configuration, including the
+GPU notification and USB settings, the guest DirectX and driver versions, and the
+saved 3DMark 2000 project or test settings. Replay its test order and compare elapsed
+guest `GetTickCount` with the host monotonic clock inside the single-texturing scene.
+The standalone release check above used 1024×768×16 and hardware T&L.
+
 Two numbers of the second run need a word:
 
 - The three-pass bump test reports 1085.7 where the timed run before the last buffer changes
@@ -1258,11 +1274,12 @@ shader, together with the fog variants).
 **The rest.** Stream offsets are added where the streams are read. The scissor rectangle
 narrows OpenGL's scissor test, which already keeps draws inside a small viewport, and clears
 stay inside it too. The render target and the depth buffer are set by separate commands. BLT,
-SURFACEBLT and COLORFILL (StretchRect, UpdateSurface, ColorFill) are copies in memory, by the
-nearest pixel, with the same rule as texture blits: the newest picture of both surfaces is
-brought into memory first, and the target's GPU copies follow from its memory afterwards. That
-is correct for any pair of surfaces but slow for render targets; a copy on the GPU, and with it
-linear filtering, is still to do. Queries, mipmap generation and instancing are not offered;
+SURFACEBLT and COLORFILL (StretchRect, UpdateSurface, ColorFill) operate on the current
+contents in guest memory. The target's GPU copies are refreshed after the write. For
+same-format RGB surfaces, StretchRect supports point and linear filtering when a
+rectangle changes size. Linear sampling maps destination pixel centres into the source
+rectangle, clamps at its edges, and interpolates the individual colour and alpha channels.
+Equal-sized rectangles use a row copy. Queries, mipmap generation and instancing are not offered;
 their commands are stepped over.
 
 **Two faults this path showed.** Managed DXT volume textures are filled with VOLUMEBLT on this
@@ -1788,6 +1805,17 @@ can be used in place. The HAL packs older flagged triangles and rebases nonzero 
 For a sparse 16-bit list of transformed vertices with fog off, it converts only the positions
 referenced by the list. Each position keeps its original slot alongside the other vertex attributes.
 
+For 32 or more 16-bit indices on a CPU with MMX, the HAL compares four unsigned indices
+at a time. Short lists, the last one to three indices and CPUs without MMX use the scalar
+loop. The rebase and the range passed to Mesa are the same.
+
+On nano (Win98 SE, virtual Pentium III, virgl, 2026-12-06), a measurement build based on
+`af049056` timed both scans on the same game data, alternating their order. In 3DMark03
+Wings of Fury, 15,372 paired scans took 8.41% fewer timestamp-counter ticks with MMX.
+In CPU test 2, 40,847 pairs took 53.52% fewer. Every pair returned identical bounds.
+These percentages measure time in the index scan. Test records: `cpu-two.e9` and
+`cpu-paired.txt` in the coordinator's `tmp-codex-9x/tmp-round2` directory.
+
 Traps: the callback table pointer in the HAL description is 16:16 like the other tables (a flat
 address made DirectDraw allocate execute buffers in video memory itself, and reading before such
 a buffer for a header faulted). Dynamic buffers stay on the old path: the runtime appends
@@ -1868,8 +1896,8 @@ Still failing then: the `vs1_inputs` declaration. It reads blend indices as
 `D3DDECLTYPE_UBYTE4`, which a Direct3D 9 runtime allows only where the caps' `DeclTypes` name
 it, and that field exists only in the caps of a driver with the Direct3D 9 interface. The same
 held for the scissor test and vertex shader flow control: all three came with that interface
-the next day ("The Direct3D 9 driver interface" above). Linear StretchRect is still not
-offered. Also not offered: L16 textures, and bump environment mapping as a
+the next day ("The Direct3D 9 driver interface" above). Linear StretchRect was added on
+2026-12-06. Other gaps recorded at the time: L16 textures, and bump environment mapping as a
 fixed-function stage operation (`D3DTOP_BUMPENVMAP`; a pixel shader's `texbem` works): the
 fixed-function stages are drawn with OpenGL's combine modes, which have no such operation, so
 it needs a fragment program for the stages. Not read from a declaration without code: blend
@@ -1923,7 +1951,15 @@ tests run too. All pictures look right except Advanced Pixel Shader: its boat an
 white and the water has no ripples (no shader was refused and no draw skipped; next to look at).
 Once, the multi-texturing fill-rate test made 3DMark quit without a message, on a second
 benchmark run in the same process after the game tests; two later fill-rate runs, one of them the
-second in its process, finished. Not explained.
+second in its process, finished.
+
+On December 6 the retro rig's Win98 SE guest ran 3DMark 2001 SE build 330 with the
+published Win9x 0.6.2 driver, software vertex processing and 1024×768×32. After
+all seven game tests, the same process completed the single- and multi-texturing
+fill-rate tests and displayed both results. The intermittent quit in #265 remains
+unexplained. For another attempt, recover the original program and driver builds,
+the saved test selection and order for both benchmark runs, and the vertex-processing
+setting. Keep 3DMark open between runs and record which test was active if it exits.
 
 
 ## Depth bias and blend operations (2026-11-27)

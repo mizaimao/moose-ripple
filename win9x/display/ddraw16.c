@@ -56,7 +56,7 @@ DWORD DDI DestroyDriver16(LPVOID data)
 static const WORD __near std_sizes[][2] = {
     {320, 200}, {320, 240}, {400, 300}, {512, 384}, {640, 400}, {640, 480}, {800, 600},
     {1024, 768}, {1152, 864}, {1280, 720}, {1280, 800}, {1280, 960}, {1280, 1024}, {1440, 900},
-    {1600, 900}, {1600, 1200}, {1680, 1050}, {1920, 1080},
+    {1600, 900}, {1600, 1200}, {1680, 1050}, {1920, 1080}, {1920, 1200}, {2560, 1440},
 };
 static const WORD __near std_bpp[] = { 8, 16, 32 };
 
@@ -186,7 +186,7 @@ static void fill_halinfo(void)
     for (i = 0; i < sizeof std_sizes / sizeof std_sizes[0]; i++) {
         for (j = 0; j < sizeof std_bpp / sizeof std_bpp[0]; j++) {
             WORD w = std_sizes[i][0], ht = std_sizes[i][1], b = std_bpp[j];
-            if (mul32(w * ((b + 7) / 8), ht) > shared.vram)
+            if (!display_mode_fits(w, ht, b))
                 continue;
             if (w == shared.width && ht == shared.height && b == shared.bpp)
                 cur = add_mode(w, ht, b);

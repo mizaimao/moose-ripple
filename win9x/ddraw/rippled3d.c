@@ -840,6 +840,7 @@ static int gl_load_ext(RPROC *p)
 }
 
 #define MAX_LEVELS 12                   /* mipmap levels of a 2048x2048 texture */
+static int have_mmx;
 static int d8_on;                       /* the Direct3D 8 interface is offered (d3d8_enabled) */
 static int tnl_on;                      /* with hardware vertex processing (D3D8 is "2") */
 static int buf_on;                      /* and buffers the driver allocates (unless D3D8Buffers is "0") */
@@ -6003,6 +6004,40 @@ static WORD *index_space(RCTX *c, DWORD words)
     return c->ibuf;
 }
 
+/* Four unsigned WORD minima and maxima at a time. Unsigned saturated subtraction
+   gives max(a-b,0), so a - max(a-b,0) is min(a,b) and b + max(a-b,0) is max(a,b). */
+static void index_range_mmx(const WORD *src, DWORD groups, DWORD *low, DWORD *high)
+{
+    WORD lows[4], highs[4];
+    DWORD mn = 65535, mx = 0;
+    int k;
+    __asm {
+        mov esi, src
+        mov ecx, groups
+        pcmpeqw mm0, mm0
+        pxor mm1, mm1
+    next_group:
+        movq mm2, [esi]
+        movq mm3, mm0
+        psubusw mm3, mm2
+        psubw mm0, mm3
+        psubusw mm2, mm1
+        paddw mm1, mm2
+        add esi, 8
+        dec ecx
+        jnz next_group
+        movq lows, mm0
+        movq highs, mm1
+        emms
+    }
+    for (k = 0; k < 4; k++) {
+        if (lows[k] < mn) mn = lows[k];
+        if (highs[k] > mx) mx = highs[k];
+    }
+    *low = mn;
+    *high = mx;
+}
+
 static const WORD *index_list(RCTX *c, const WORD *src, DWORD n, DWORD step, DWORD keep,
                               DWORD *lo, DWORD *span)
 {
@@ -6018,7 +6053,12 @@ static const WORD *index_list(RCTX *c, const WORD *src, DWORD n, DWORD step, DWO
                 buf[i * keep + j] = src[i * step + j];
         src = buf;
     }
-    for (i = 0; i < words; i++) {
+    i = 0;
+    if (words >= 32 && have_mmx) {
+        index_range_mmx(src, words >> 2, &mn, &mx);
+        i = words & ~3UL;
+    }
+    for (; i < words; i++) {
         WORD x = src[i];
         if (x < mn) mn = x;
         if (x > mx) mx = x;
@@ -7464,9 +7504,80 @@ static LPDDRAWI_DDRAWSURFACE_LCL d9_surface(RCTX *c, DWORD handle, DWORD level, 
     return s;
 }
 
+/* Map a destination pixel centre to two source texels inside the selected
+   rectangle. The product of two surface dimensions fits in an unsigned DWORD. */
+struct stretch_sample { DWORD first, next, weight; };
+
+static struct stretch_sample stretch_sample(DWORD at, DWORD src, DWORD dst)
+{
+    struct stretch_sample s;
+    DWORD pos = at * src;
+    DWORD divisor = 2 * dst;
+    DWORD phase = 2 * (pos % dst) + src;
+    DWORD centre = pos / dst + phase / divisor;
+    DWORD fraction = (phase % divisor) * 256 / divisor;
+
+    if (fraction < 128 && !centre) {
+        s.first = s.next = s.weight = 0;
+    } else {
+        s.first = centre - (fraction < 128);
+        s.next = s.first < src - 1 ? s.first + 1 : s.first;
+        s.weight = (fraction + 128) & 255;
+    }
+    return s;
+}
+
+static DWORD stretch_pixel(const BYTE *p, DWORD bytes)
+{
+    if (bytes == 4) return *(const DWORD *)p;
+    if (bytes == 3) return p[0] | ((DWORD)p[1] << 8) | ((DWORD)p[2] << 16);
+    return *(const WORD *)p;
+}
+
+/* Direct3D's RGB render-target formats have up to eight bits per channel.
+   Interpolate the actual channels so the bits in packed 565 cannot bleed. */
+static void stretch_rgb(LPDDRAWI_DDRAWSURFACE_GBL src, const RECTL *sr,
+                        LPDDRAWI_DDRAWSURFACE_GBL dst, const RECTL *dr,
+                        const DDPIXELFORMAT *pf, DWORD bytes)
+{
+    DWORD masks[4], shift[4], channels = 3, k, x, y;
+    DWORD sw = sr->right - sr->left, sh = sr->bottom - sr->top;
+    DWORD dw = dr->right - dr->left, dh = dr->bottom - dr->top;
+    const BYTE *base = (const BYTE *)src->fpVidMem + sr->top * src->lPitch + sr->left * bytes;
+    BYTE *out = (BYTE *)dst->fpVidMem + dr->top * dst->lPitch + dr->left * bytes;
+
+    masks[0] = pf->dwRBitMask; masks[1] = pf->dwGBitMask; masks[2] = pf->dwBBitMask;
+    if ((pf->dwFlags & DDPF_ALPHAPIXELS) && pf->dwRGBAlphaBitMask)
+        masks[channels++] = pf->dwRGBAlphaBitMask;
+    for (k = 0; k < channels; k++) {
+        shift[k] = 0;
+        while (masks[k] && !(masks[k] & 1)) { masks[k] >>= 1; shift[k]++; }
+    }
+    for (y = 0; y < dh; y++, out += dst->lPitch) {
+        struct stretch_sample v = stretch_sample(y, sh, dh);
+        const BYTE *top = base + v.first * src->lPitch, *bottom = base + v.next * src->lPitch;
+        BYTE *to = out;
+        for (x = 0; x < dw; x++, to += bytes) {
+            struct stretch_sample u = stretch_sample(x, sw, dw);
+            DWORD a = stretch_pixel(top + u.first * bytes, bytes), b = stretch_pixel(top + u.next * bytes, bytes);
+            DWORD c = stretch_pixel(bottom + u.first * bytes, bytes), d = stretch_pixel(bottom + u.next * bytes, bytes);
+            DWORD result = 0;
+            for (k = 0; k < channels; k++) {
+                DWORD m = masks[k], s = shift[k];
+                DWORD upper = ((a >> s) & m) * (256 - u.weight) + ((b >> s) & m) * u.weight;
+                DWORD lower = ((c >> s) & m) * (256 - u.weight) + ((d >> s) & m) * u.weight;
+                result |= ((upper * (256 - v.weight) + lower * v.weight + 32768) >> 16) << s;
+            }
+            to[0] = (BYTE)result; to[1] = (BYTE)(result >> 8);
+            if (bytes >= 3) to[2] = (BYTE)(result >> 16);
+            if (bytes == 4) to[3] = (BYTE)(result >> 24);
+        }
+    }
+}
+
 /* BLT and SURFACEBLT of the Direct3D 9 interface (StretchRect, UpdateSurface): a copy in memory
-   between two surfaces of one format, by the nearest pixel where the rectangles differ in
-   size. As for a texture blit, the newest picture of both must be in memory first, and the
+   between surfaces of one format, with the requested filtering when their sizes differ.
+   As for a texture blit, the newest picture of both must be in memory first, and the
    target's GPU copies follow from its memory afterwards (d3d_surface_written). Correct for any
    pair of surfaces; a copy between two render targets on the GPU would be quicker. */
 static void d9_blt(RCTX *c, const RB_DP2_BLT9 *b)
@@ -7493,20 +7604,28 @@ static void d9_blt(RCTX *c, const RB_DP2_BLT9 *b)
     sh = sr.bottom - sr.top;
     dw = dr.right - dr.left;
     dh = dr.bottom - dr.top;
-    for (y = 0; y < dh; y++) {
-        const BYTE *from = (const BYTE *)ss->lpGbl->fpVidMem +
-                           (sr.top + (sh == dh ? y : (LONG)(((DWORD)y * 2 + 1) * (DWORD)sh / ((DWORD)dh * 2)))) *
-                           ss->lpGbl->lPitch + sr.left * (LONG)sb;
-        BYTE *to = (BYTE *)ds->lpGbl->fpVidMem + (dr.top + y) * ds->lpGbl->lPitch + dr.left * (LONG)db;
-        if (sw == dw) {
-            memcpy(to, from, (DWORD)dw * db);
-        } else {
-            for (x = 0; x < dw; x++) {
-                const BYTE *p = from + (LONG)(((DWORD)x * 2 + 1) * (DWORD)sw / ((DWORD)dw * 2)) * (LONG)sb;
-                BYTE *q = to + x * (LONG)db;
-                DWORD k;
-                for (k = 0; k < db; k++)
-                    q[k] = p[k];
+    if ((b->flags & 2) && (sw != dw || sh != dh)) {
+        if (!(spf.dwFlags & DDPF_RGB) || sb < 2 || !same_format(&spf, &dpf)) {
+            SKIPPED(SKIP_COPY);
+            return;
+        }
+        stretch_rgb(ss->lpGbl, &sr, ds->lpGbl, &dr, &spf, sb);
+    } else {
+        for (y = 0; y < dh; y++) {
+            const BYTE *from = (const BYTE *)ss->lpGbl->fpVidMem +
+                               (sr.top + (sh == dh ? y : (LONG)(((DWORD)y * 2 + 1) * (DWORD)sh / ((DWORD)dh * 2)))) *
+                               ss->lpGbl->lPitch + sr.left * (LONG)sb;
+            BYTE *to = (BYTE *)ds->lpGbl->fpVidMem + (dr.top + y) * ds->lpGbl->lPitch + dr.left * (LONG)db;
+            if (sw == dw) {
+                memcpy(to, from, (DWORD)dw * db);
+            } else {
+                for (x = 0; x < dw; x++) {
+                    const BYTE *p = from + (LONG)(((DWORD)x * 2 + 1) * (DWORD)sw / ((DWORD)dw * 2)) * (LONG)sb;
+                    BYTE *q = to + x * (LONG)db;
+                    DWORD k;
+                    for (k = 0; k < db; k++)
+                        q[k] = p[k];
+                }
             }
         }
     }
@@ -8446,10 +8565,43 @@ static void prim_caps(D3DPRIMCAPS *p)
         D3DPTADDRESSCAPS_CLAMP | D3DPTADDRESSCAPS_BORDER | D3DPTADDRESSCAPS_INDEPENDENTUV;
 }
 
+/* Early x86 CPUs may lack CPUID. Test its ID flag before reading MMX support. */
+static int cpu_has_mmx(void)
+{
+    DWORD result;
+    __asm {
+        pushfd
+        pop ecx
+        mov eax, ecx
+        xor eax, 00200000h
+        push eax
+        popfd
+        pushfd
+        pop eax
+        push ecx
+        popfd
+        xor eax, ecx
+        and eax, 00200000h
+        jz done
+        xor eax, eax
+        cpuid
+        test eax, eax
+        jz done
+        mov eax, 1
+        cpuid
+        mov eax, edx
+        and eax, 00800000h
+    done:
+        mov result, eax
+    }
+    return result != 0;
+}
+
 void d3d_init(RDD_SHARED *s, DDCORECAPS *caps)
 {
     D3DDEVICEDESC_V1 *h = &global_data.hwCaps;
 
+    have_mmx = cpu_has_mmx();
     shared = s;
     memset(&global_data, 0, sizeof global_data);
     global_data.dwSize = sizeof global_data;
@@ -8699,8 +8851,7 @@ static void d8_caps(RB_D3DCAPS8 *c)
 
 /* D3DCAPS9 for a DirectX 9 runtime on the Direct3D 9 interface: the Direct3D 8 record with what
    that interface adds (the scissor test, UBYTE4 vertex data), and the DirectX 9 part: stream
-   offsets, which the runtime requires of such a driver, one render target, blits by the
-   nearest pixel, and the shader model 2 details (the minimums of version 2.0, which the
+   offsets, which the runtime requires of such a driver, one render target, point and linear blits, and the shader model 2 details (the minimums of version 2.0, which the
    translators meet). */
 static void d9_caps(RB_D3DCAPS9 *c)
 {
@@ -8721,7 +8872,8 @@ static void d9_caps(RB_D3DCAPS9 *c)
     c->devCaps2 = RB_D3DDEVCAPS2_STREAMOFFSET;
     c->numberOfAdaptersInGroup = 1;
     c->numSimultaneousRTs = 1;
-    c->stretchRectFilterCaps = RB_D3DPTFILTERCAPS_MINFPOINT | RB_D3DPTFILTERCAPS_MAGFPOINT;
+    c->stretchRectFilterCaps = RB_D3DPTFILTERCAPS_MINFPOINT | RB_D3DPTFILTERCAPS_MAGFPOINT |
+                               RB_D3DPTFILTERCAPS_MINFLINEAR | RB_D3DPTFILTERCAPS_MAGFLINEAR;
     if (c->caps8.vertexShaderVersion >= 0xFFFE0200UL) {
         c->declTypes = RB_D3DDTCAPS_UBYTE4;
         c->vs20NumTemps = 12;
