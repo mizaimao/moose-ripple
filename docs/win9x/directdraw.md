@@ -1798,6 +1798,17 @@ can be used in place. The HAL packs older flagged triangles and rebases nonzero 
 For a sparse 16-bit list of transformed vertices with fog off, it converts only the positions
 referenced by the list. Each position keeps its original slot alongside the other vertex attributes.
 
+For 32 or more 16-bit indices on a CPU with MMX, the HAL compares four unsigned indices
+at a time. Short lists, the last one to three indices and CPUs without MMX use the scalar
+loop. The rebase and the range passed to Mesa are the same.
+
+On nano (Win98 SE, virtual Pentium III, virgl, 2026-12-06), a measurement build based on
+`af049056` timed both scans on the same game data, alternating their order. In 3DMark03
+Wings of Fury, 15,372 paired scans took 8.41% fewer timestamp-counter ticks with MMX.
+In CPU test 2, 40,847 pairs took 53.52% fewer. Every pair returned identical bounds.
+These percentages measure time in the index scan. Test records: `cpu-two.e9` and
+`cpu-paired.txt` in the coordinator's `tmp-codex-9x/tmp-round2` directory.
+
 Traps: the callback table pointer in the HAL description is 16:16 like the other tables (a flat
 address made DirectDraw allocate execute buffers in video memory itself, and reading before such
 a buffer for a header faulted). Dynamic buffers stay on the old path: the runtime appends

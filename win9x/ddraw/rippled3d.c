@@ -840,6 +840,7 @@ static int gl_load_ext(RPROC *p)
 }
 
 #define MAX_LEVELS 12                   /* mipmap levels of a 2048x2048 texture */
+static int have_mmx;
 static int d8_on;                       /* the Direct3D 8 interface is offered (d3d8_enabled) */
 static int tnl_on;                      /* with hardware vertex processing (D3D8 is "2") */
 static int buf_on;                      /* and buffers the driver allocates (unless D3D8Buffers is "0") */
@@ -6003,6 +6004,40 @@ static WORD *index_space(RCTX *c, DWORD words)
     return c->ibuf;
 }
 
+/* Four unsigned WORD minima and maxima at a time. Unsigned saturated subtraction
+   gives max(a-b,0), so a - max(a-b,0) is min(a,b) and b + max(a-b,0) is max(a,b). */
+static void index_range_mmx(const WORD *src, DWORD groups, DWORD *low, DWORD *high)
+{
+    WORD lows[4], highs[4];
+    DWORD mn = 65535, mx = 0;
+    int k;
+    __asm {
+        mov esi, src
+        mov ecx, groups
+        pcmpeqw mm0, mm0
+        pxor mm1, mm1
+    next_group:
+        movq mm2, [esi]
+        movq mm3, mm0
+        psubusw mm3, mm2
+        psubw mm0, mm3
+        psubusw mm2, mm1
+        paddw mm1, mm2
+        add esi, 8
+        dec ecx
+        jnz next_group
+        movq lows, mm0
+        movq highs, mm1
+        emms
+    }
+    for (k = 0; k < 4; k++) {
+        if (lows[k] < mn) mn = lows[k];
+        if (highs[k] > mx) mx = highs[k];
+    }
+    *low = mn;
+    *high = mx;
+}
+
 static const WORD *index_list(RCTX *c, const WORD *src, DWORD n, DWORD step, DWORD keep,
                               DWORD *lo, DWORD *span)
 {
@@ -6018,7 +6053,12 @@ static const WORD *index_list(RCTX *c, const WORD *src, DWORD n, DWORD step, DWO
                 buf[i * keep + j] = src[i * step + j];
         src = buf;
     }
-    for (i = 0; i < words; i++) {
+    i = 0;
+    if (words >= 32 && have_mmx) {
+        index_range_mmx(src, words >> 2, &mn, &mx);
+        i = words & ~3UL;
+    }
+    for (; i < words; i++) {
         WORD x = src[i];
         if (x < mn) mn = x;
         if (x > mx) mx = x;
@@ -8446,10 +8486,43 @@ static void prim_caps(D3DPRIMCAPS *p)
         D3DPTADDRESSCAPS_CLAMP | D3DPTADDRESSCAPS_BORDER | D3DPTADDRESSCAPS_INDEPENDENTUV;
 }
 
+/* Early x86 CPUs may lack CPUID. Test its ID flag before reading MMX support. */
+static int cpu_has_mmx(void)
+{
+    DWORD result;
+    __asm {
+        pushfd
+        pop ecx
+        mov eax, ecx
+        xor eax, 00200000h
+        push eax
+        popfd
+        pushfd
+        pop eax
+        push ecx
+        popfd
+        xor eax, ecx
+        and eax, 00200000h
+        jz done
+        xor eax, eax
+        cpuid
+        test eax, eax
+        jz done
+        mov eax, 1
+        cpuid
+        mov eax, edx
+        and eax, 00800000h
+    done:
+        mov result, eax
+    }
+    return result != 0;
+}
+
 void d3d_init(RDD_SHARED *s, DDCORECAPS *caps)
 {
     D3DDEVICEDESC_V1 *h = &global_data.hwCaps;
 
+    have_mmx = cpu_has_mmx();
     shared = s;
     memset(&global_data, 0, sizeof global_data);
     global_data.dwSize = sizeof global_data;
