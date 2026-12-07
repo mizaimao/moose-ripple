@@ -1,0 +1,50 @@
+d3d10umd: submit pending work before a runtime allocation is released
+
+Windows may close a primary or shared allocation when DestroyResource
+returns. A Gallium reference keeps the driver's object alive but cannot
+keep that Windows handle valid. A subsequent submit by the compositor
+could then fail with D3DDDIERR_INVALIDHANDLE, losing the sampler view
+creations in the same batch. Later draws bound those missing views and
+the normal desktop stayed black after an exclusive fullscreen test.
+
+Remember which resources use runtime allocations, including shared
+resources opened by the runtime. Submit pending commands at destruction
+while the allocation is still valid. This does not request a fence.
+
+--- a/src/gallium/frontends/d3d10umd/Resource.cpp
++++ b/src/gallium/frontends/d3d10umd/Resource.cpp
+@@ -300,6 +300,7 @@
+    Resource *pResource = CastResource(hResource);
+
+    memset(pResource, 0, sizeof *pResource);
++   pResource->runtimeAllocation = device->device.hRTResource != NULL;
+
+ #if 0
+    if (pCreateResource->pPrimaryDesc) {
+@@ -549,4 +550,5 @@ OpenResource
++   pResource->runtimeAllocation = true;
+    struct winsys_handle whandle;
+    memset(&whandle, 0, sizeof(whandle));
+    whandle.type = WINSYS_HANDLE_TYPE_WIN32_HANDLE;
+    whandle.handle = (HANDLE)pOpenResource->hKMResource.handle;
+@@ -625,6 +627,10 @@
+    }
+    free(pResource->transfers);
+
++   /* Windows can retire a shared or primary allocation when this DDI returns.
++    * Submit queued references while its kernel handle is still valid. */
++   if (pResource->runtimeAllocation)
++      pipe->flush(pipe, NULL, 0);
+    pipe_resource_reference(&pResource->resource, NULL);
+ }
+
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -251,6 +251,7 @@
+    UINT MipLevels;
+    UINT NumSubResources;
+    bool buffer;
++   bool runtimeAllocation;
+    struct pipe_resource *resource;
+    enum pipe_format decoded_from;   /* moose-ripple: the format a decoded volume texture was asked in */
+    struct pipe_transfer **transfers;
