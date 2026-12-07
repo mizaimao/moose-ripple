@@ -19,8 +19,7 @@
 # or packed. The signature is inside viogpu3d.sys; there is no catalog, which Windows needs only
 # to name a publisher it trusts, and it does not trust a test certificate.
 #
-# The kernel driver is built as in every test so far (DEBUG=1 LEVEL=3 in windows/kmd/build.sh):
-# it can write its warnings to the first serial port, and does when its SerialLog value asks.
+# Release kernel drivers leave COM1 available to Windows even on prepared test guests.
 set -eu
 ver=${1:?usage: make-release.sh VERSION [OUT]}
 here=$(cd "$(dirname "$0")" && pwd)
@@ -78,12 +77,12 @@ if [ -z "${REPACK:-}" ]; then
 # 1. Build: the kernel driver and the user-mode driver (64-bit and 32-bit) for each system.
 echo "== kernel driver, Vista"
 if [ -n "$vista_libs" ]; then
-    DEBUG=1 LEVEL=3 RIPPLE_TARGET=vista WDK_TARGET_LIBS=$vista_libs "$root/windows/kmd/build.sh" "$OUT/kmd-vista"
+    DEBUG=0 RIPPLE_TARGET=vista WDK_TARGET_LIBS=$vista_libs "$root/windows/kmd/build.sh" "$OUT/kmd-vista"
 else
-    DEBUG=1 LEVEL=3 RIPPLE_TARGET=vista "$root/windows/kmd/build.sh" "$OUT/kmd-vista"
+    DEBUG=0 RIPPLE_TARGET=vista "$root/windows/kmd/build.sh" "$OUT/kmd-vista"
 fi
 echo "== kernel driver, Windows 7"
-DEBUG=1 LEVEL=3 RIPPLE_TARGET=win7 "$root/windows/kmd/build.sh" "$OUT/kmd-win7"
+DEBUG=0 RIPPLE_TARGET=win7 "$root/windows/kmd/build.sh" "$OUT/kmd-win7"
 for t in vista win7; do
     for a in x64 x86; do
         echo "== user-mode driver, $t $a"

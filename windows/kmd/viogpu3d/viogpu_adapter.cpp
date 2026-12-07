@@ -502,7 +502,8 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                              ("pQueryAdapterInfo->OutputDataSize (0x%u) is smaller than sizeof(VIOGPU_ADAPTERINFO) "
                               "(0x%u)\n",
                               pQueryAdapterInfo->OutputDataSize,
-                              sizeof(VIOGPU_ADAPTERINFO))) return STATUS_BUFFER_TOO_SMALL;
+                              sizeof(VIOGPU_ADAPTERINFO)));
+                    return STATUS_BUFFER_TOO_SMALL;
                 }
                 VIOGPU_ADAPTERINFO *info = (VIOGPU_ADAPTERINFO *)pQueryAdapterInfo->pOutputData;
                 info->IamVioGPU = VIOGPU_IAM;

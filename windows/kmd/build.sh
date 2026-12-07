@@ -46,7 +46,10 @@ COMMON="/nologo /c /O2 /W3 /Zp8 /GS- /Gy /kernel /Gz -fms-compatibility-version=
 # (The driver's trace.h turns its own messages on; COM_DEBUG sends them to the serial port
 # instead of the kernel debugger. DBG itself is not defined: the kit's assertions do not
 # compile as C++ with clang.)
-[ "$DEBUG" = 1 ] && COMMON="$COMMON /DCOM_DEBUG /DRIPPLE_DEBUG_LEVEL=$LEVEL"
+case "$DEBUG" in
+    1) COMMON="$COMMON /DCOM_DEBUG /DRIPPLE_DEBUG_LEVEL=$LEVEL" ;;
+    0) COMMON="$COMMON /DRIPPLE_NO_KMD_LOG" ;;
+esac
 # TRACE_PRESENT=1: a line for every copy to the screen (surfaces and rectangles), at any LEVEL
 [ -z "${TRACE_PRESENT:-}" ] || COMMON="$COMMON /DRIPPLE_TRACE_PRESENT"
 # TEST_TDR=1: a test build that can hold a command buffer back on request (VIOGPU_TEST_STALL),

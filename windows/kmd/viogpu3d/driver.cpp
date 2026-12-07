@@ -46,7 +46,7 @@ int bBreakAlways;
 
 tDebugPrintFunc VirtioDebugPrintProc;
 
-#ifdef DBG
+#if defined(DBG) && !defined(RIPPLE_NO_KMD_LOG)
 #if defined(COM_DEBUG)
 // Whether the log to the first serial port is asked for: the DWORD value SerialLog in the
 // service's Parameters key, absent or 0 for no. The messages are written to the port's

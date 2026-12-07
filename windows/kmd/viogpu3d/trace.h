@@ -16,7 +16,12 @@
 #define TRACE_LEVEL_RESERVED9   9
 #endif // TRACE_LEVEL_INFORMATION
 
-#if DBG
+#if defined(RIPPLE_NO_KMD_LOG)
+#define DbgPrint(Level, MSG) ((void)0)
+#define VioGpuDbgBreak() ((void)0)
+#define WPP_INIT_TRACING(driver, regpath)
+#define WPP_CLEANUP(driver)
+#elif DBG
 #define PRINT_DEBUG 1
 //#define COM_DEBUG 1
 
