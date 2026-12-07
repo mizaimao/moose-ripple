@@ -47,6 +47,11 @@ static int watch(const char *file, int seconds)
                    p.op[RB2K_D7_DRAW].submits, p.op[RB2K_D7_CLEAR].calls, p.op[RB2K_D7_PRESENT].calls,
                    p.op[RB2K_D7_PRESENT].failed, p.op[RB2K_D7_UPLOAD].calls, p.failCount, p.requestFailures,
                    p.commandFailures, p.memoryPresents, p.memoryFailures, p.memoryStale, p.memoryChain);
+        if (dc && ExtEscape(dc, RB2K_D3D7_PROFILE_ESCAPE, 0, NULL, sizeof(p), (LPSTR)&p) > 0) {
+            int i;   /* bytes sent to the host so far, by operation (RB2K_D7_* order) */
+            printf(" mp_bytes");
+            for (i = 0; i < RB2K_D7_OPS; ++i) printf("%c%lu", i ? ',' : '=', p.op[i].bytes);
+        }
         if (dc && ExtEscape(dc, RB2K_D3D7_PROFILE_ESCAPE, 0, NULL, sizeof(p), (LPSTR)&p) > 0)
             printf(" host_shaders=%lu host_shader_bytes=%lu vs_made=%lu,%lu,%lu ps_made=%lu,%lu,%lu",
                    p.shaders, p.shaderBytes,
