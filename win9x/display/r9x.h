@@ -116,6 +116,12 @@ typedef struct {
 #define RVD_SCANOUT_QUERY  0x53434F55UL
 #define RVD_SCANOUT_REPLY  0x32445652UL
 #define RVD_DISPLAY_MODE   0x52564400UL
+/* A display larger than the VGA aperture lives in the mini-VDD's system pages. */
+#define RVD_WIDE_QUERY     0x52565701UL
+#define RVD_WIDE_ADDRESS   0x52565703UL
+#define RVD_WIDE_REPLY     0x34445652UL
+#define RVD_WIDE_BYTES     0x01000000UL
+WORD display_mode_fits(WORD x, WORD y, WORD bpp);
 #define RVD_DISPLAY_COLOR  0x52565000UL
 /* The gamma ramp for the mini-VDD: an entry at a time (low byte: its index, EDX: 00RRGGBB), then
    SET puts the collected ramp in force. QUERY asks whether the mini-VDD takes ramps: it answers

@@ -132,10 +132,12 @@ about 57 times a second; frames in between are rendered and not shown,
 as with vsync off. docs/win9x/display-driver.md and directdraw.md have
 the checks behind these figures.
 
-Known gaps: no shader model 3.0; no Windows desktop over 8 MB of video
-memory (1600x1200 at 32 bits is the largest); Direct3D 8 programs
-keep each managed texture twice in guest memory, so give such a guest
-512 MB if it pages.
+Windows desktops can use 1920x1200 and 2560x1440 at 32 bits on virtio-vga.
+Choose a monitor profile that supports the resolution for fullscreen games.
+The mini-VDD displays desktops larger than VGA memory from guest system RAM.
+
+Shader model 3.0 is unavailable. DirectX 8.0a on Windows 95 keeps a second
+guest copy of managed textures. Later Direct3D 8 runtimes can use one copy.
 
 Source and installation guide
 

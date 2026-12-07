@@ -38,6 +38,8 @@ RVD_HIRES_OFF   equ     0
 RVD_SIGNATURE   equ     31445652h       ; "RVD1", our answer in EAX
 RVD_SCANOUT_QUERY equ   53434F55h       ; EDX with HIRES_ON: ask for scanout display ABI
 RVD_SIGNATURE2  equ     32445652h       ; "RVD2"
+RVD_WIDE_QUERY  equ     52565701h
+RVD_WIDE_ADDRESS equ    52565703h
 RVD_MODE        equ     52564400h       ; low byte = bpp, EDX = (width << 16) | height
 RVD_PALETTE     equ     52565000h       ; low byte = palette index, EDX = 00RRGGBBh
 RVD_GAMMA       equ     52564700h       ; low byte = gamma ramp index, EDX = 00RRGGBBh
@@ -80,6 +82,7 @@ MsgVMEnd        db      'rvd: a VM ends', 13, 10, 0
 VxD_LOCKED_DATA_ENDS
 
 VxD_LOCKED_CODE_SEG
+        extrn   _vgpu_wide_desktop:near
         extrn   _vgpu_display_mode:near, _vgpu_display_colour:near, _vgpu_display_gamma:near
         extrn   _vgpu_leave_windows:near, _vgpu_desktop_tick:near
         extrn   _vgpu_show_dos:near
@@ -242,6 +245,10 @@ EndProc RippleVD_VbeTrap
 ; The display driver's VDD_REGISTER_DISPLAY_DRIVER_INFO call: EBP = its registers.
 BeginProc MiniVDD_RegisterDisplayDriver
         mov     eax, [ebp.Client_ECX]
+        cmp     eax, RVD_WIDE_QUERY
+        je      rd_wide
+        cmp     eax, RVD_WIDE_ADDRESS
+        je      rd_wide
         mov     edx, eax
         and     edx, 0FFFFFF00h
         cmp     edx, RVD_MODE
@@ -270,6 +277,14 @@ BeginProc MiniVDD_RegisterDisplayDriver
 rd_off: SAY     MsgRegOff
 rd_said:
         mov     [ebp.Client_EAX], RVD_SIGNATURE
+        ret
+rd_wide:
+        pushad
+        push    eax
+        call    _vgpu_wide_desktop
+        add     esp, 4
+        mov     [ebp.Client_EAX], eax
+        popad
         ret
 rd_mode:
         pushad

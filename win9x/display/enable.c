@@ -16,6 +16,9 @@ WORD   wEnabled;
 static WORD  wXRes = 640, wYRes = 480, wBpp = 8, wDpi = 96;
 static WORD  wEngineSize;           /* bytes of the PDEVICE that belong to the DIB engine */
 static WORD  wScreenSel;            /* selector covering the frame buffer */
+static WORD wideSel;                /* DIB engine selector for an oversized desktop */
+static DWORD wideLinear;
+static BYTE wideSupported;
 static DWORD dwVramSize;
 static DWORD dwLinear;              /* flat address of the frame buffer */
 static BYTE  bReEnable;
@@ -140,6 +143,10 @@ static WORD map_card(void)
 
 static void set_mode(void)
 {
+    /* The GPU displays a large desktop from system pages. Keep the VGA hardware
+       in its last valid mode, including its real aperture for DOS. */
+    if (mul32(stride(), wYRes) > dwVramSize)
+        return;
     vbe_write(VBE_ENABLE, 0);
     vbe_write(VBE_XRES, wXRes);
     vbe_write(VBE_YRES, wYRes);
@@ -174,7 +181,7 @@ static void set_dac(WORD start, WORD count, BYTE __far *colors)
     }
 }
 
-static WORD mode_fits(WORD x, WORD y, WORD bpp)
+WORD display_mode_fits(WORD x, WORD y, WORD bpp)
 {
     WORD bytes = (bpp + 7) / 8;
     if (bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32)
@@ -185,7 +192,13 @@ static WORD mode_fits(WORD x, WORD y, WORD bpp)
        engine's lines 4-byte aligned, as they must be. */
     if (x & 7)
         return 0;
-    return dwVramSize == 0 || mul32(x * bytes, y) <= dwVramSize;
+    if (!dwVramSize || mul32(x * bytes, y) <= dwVramSize)
+        return 1;
+    if (mul32(x * bytes, y) > RVD_WIDE_BYTES || mul32(x, y) > 0x800000UL)
+        return 0;
+    if (!wideSupported)
+        wideSupported = vdd_call(VDD_REGISTER_DISPLAY_DRIVER_INFO, RVD_WIDE_QUERY, 0, 0, 0) == RVD_WIDE_REPLY;
+    return wideSupported;
 }
 
 /* Before the card is mapped: are its VBE registers there, and how much memory has it? */
@@ -212,7 +225,13 @@ static void vdd_register(void)
     /* ECX: bytes of the visible screen; EDX 0: the VDD may virtualise the card for DOS boxes.
        The answer is the memory the screen and the VDD use; the function code back means no VDD
        took the call. */
-    r = vdd_call(VDD_DRIVER_REGISTER, mul32(stride(), wYRes), 0, reset.w.hi, reset.w.lo);
+    {
+        DWORD visible = mul32(stride(), wYRes);
+        /* The Windows VDD saves physical VGA memory when it virtualizes a DOS box. */
+        if (visible > dwVramSize)
+            visible = mul32(vbe_read(VBE_XRES) * ((vbe_read(VBE_BPP) + 7) / 8), vbe_read(VBE_YRES));
+        r = vdd_call(VDD_DRIVER_REGISTER, visible, 0, reset.w.hi, reset.w.lo);
+    }
     dbg("r9x: VDD register "); dbg_hex(r); dbg("\r\n");
 }
 
@@ -269,20 +288,45 @@ void __cdecl r9x_init(void)                 /* from LibEntry */
     /* GDI is told this mode and sizes the PDEVICE for it before Enable sets up the card, so
        a mode the card can't show (chosen with more video memory, say) is replaced here. */
     probe_card();
-    if (!mode_fits(wXRes, wYRes, wBpp)) {
+    if (!display_mode_fits(wXRes, wYRes, wBpp)) {
         dbg("r9x: mode doesn't fit, using 640x480 8 bpp\r\n");
         wXRes = 640; wYRes = 480; wBpp = 8;
     }
+}
+
+/* Keep both selectors stable across a mode switch. A failed allocation leaves the
+   old display and its PDEVICE usable by ReEnable's restoration path. */
+static WORD prepare_wide(void)
+{
+    WORD sel;
+    if (wideSel)
+        return 1;
+    wideLinear = vdd_call(VDD_REGISTER_DISPLAY_DRIVER_INFO, RVD_WIDE_ADDRESS, 0, 0, 0);
+    if (!wideLinear)
+        return 0;
+    sel = AllocSelector(wScreenSel);
+    if (!sel)
+        return 0;
+    SetSelectorBase(sel, wideLinear);
+    SetSelectorLimit(sel, RVD_WIDE_BYTES - 1);
+    if (sel_limit(sel) != RVD_WIDE_BYTES - 1) {
+        FreeSelector(sel);
+        return 0;
+    }
+    wideSel = sel;
+    return 1;
 }
 
 static WORD hw_enable(void)
 {
     if (!wScreenSel && !map_card())
         return 0;
-    if (!mode_fits(wXRes, wYRes, wBpp)) {
+    if (!display_mode_fits(wXRes, wYRes, wBpp)) {
         dbg("r9x: mode doesn't fit, using 640x480 8 bpp\r\n");
         wXRes = 640; wYRes = 480; wBpp = 8;
     }
+    if (mul32(stride(), wYRes) > dwVramSize && !prepare_wide())
+        return 0;
     vdd_call(VDD_PRE_MODE_CHANGE, 0, 0, 0, 0);
     set_mode();
     vdd_register();
@@ -494,7 +538,7 @@ WORD DDI Enable(LPVOID lpDevice, WORD style, LPVOID lpDeviceType, LPVOID lpOutpu
         }
 
         bits.w.lo = 0;
-        bits.w.hi = wScreenSel;
+        bits.w.hi = mul32(stride(), wYRes) > dwVramSize ? wideSel : wScreenSel;
         if (!dib_create((LPVOID)bi, lpDevice, bits.p, flags)) {
             dbg("r9x: CreateDIBPDevice failed\r\n");
             return 0;
@@ -513,7 +557,10 @@ WORD DDI Enable(LPVOID lpDevice, WORD style, LPVOID lpDeviceType, LPVOID lpOutpu
             hook_int2f();
         }
         wEnabled = 1;
-        dd_mode_set(dwLinear, dwVramSize, wXRes, wYRes, wBpp, stride());
+        if (bits.w.hi == wideSel)
+            dd_mode_set(wideLinear, mul32(stride(), wYRes), wXRes, wYRes, wBpp, stride());
+        else
+            dd_mode_set(dwLinear, dwVramSize, wXRes, wYRes, wBpp, stride());
         dbg("r9x: enabled\r\n");
         return 1;
     }
@@ -525,7 +572,7 @@ WORD DDI ReEnable(LPVOID lpPDevice, LPVOID lpGDIInfo)
     WORD ox = wXRes, oy = wYRes, ob = wBpp, ok;
 
     read_settings();
-    if (!mode_fits(wXRes, wYRes, wBpp)) {   /* refused, not replaced: the caller would take
+    if (!display_mode_fits(wXRes, wYRes, wBpp)) {   /* refused, not replaced: the caller would take
                                                another mode for the one it asked for */
         dbg("r9x: mode doesn't fit, keeping the current one\r\n");
         wXRes = ox; wYRes = oy; wBpp = ob;
@@ -633,7 +680,7 @@ static WORD validate(DISPVALMODE __far *m)
         return VALMODE_NO_WRONGDRV;
     if (m->dvmBpp != 8 && m->dvmBpp != 16 && m->dvmBpp != 24 && m->dvmBpp != 32)
         return VALMODE_NO_NODAC;
-    if (!mode_fits(m->dvmXRes, m->dvmYRes, m->dvmBpp))
+    if (!display_mode_fits(m->dvmXRes, m->dvmYRes, m->dvmBpp))
         return VALMODE_NO_NOMEM;
     return VALMODE_YES;
 }

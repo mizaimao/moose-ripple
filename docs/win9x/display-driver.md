@@ -12,6 +12,14 @@ driver ([mesa.md](mesa.md)) and `rippledd.dll` ([directdraw.md](directdraw.md)).
 
 - The desktop at 8, 16, 24 and 32 bits a pixel, 640x480 up to what the card's 8 MB hold
   (1600x1200 at 32 bits), including sizes Windows 98 never had, such as 1280x720.
+- On virtio-vga with the matching mini-VDD, desktops that exceed the VGA aperture use a
+  separate 16 MiB allocation of fixed system memory, obtained on the first such mode
+  change. The DIB engine draws there and the GPU displays it. Win98 SE displayed
+  1920×1200 and 2560×1440 at 32 bits, including a restart at 1920×1200. DirectDraw
+  enumerates these modes when the configured monitor supports their resolution. The
+  VGA aperture stays available to DOS. The Direct3D 7 HAL pixel tests passed at
+  1920×1200. At 2560×1440 DirectDraw flipped successfully, but Direct3D 7 returned
+  88760082h when creating the device (Win98 SE on nano, 2026-12-06).
 - 256 colours with Windows' palette manager (the Welcome window's gradient is right).
 - Changing resolution and colour depth from Display Properties without a restart.
 - A full-screen DOS session and back (Alt+Enter): the VDD (Windows' virtual display device)
