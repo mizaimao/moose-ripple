@@ -45,6 +45,21 @@ grep -i -E "error|warning|unresolved" link.log && { cat link.log; exit 1; }
 
 "$T/openwatcom/binl64/wrc" -q -r -bt=windows -fo=ripple9x.res ripple9x.rc
 "$T/openwatcom/binl64/wrc" -q -bt=windows -31 ripple9x.res ripple9x.drv
+# WRC's newest Win16 target is 3.1. Windows 95 checks the NE expected
+# Windows version before allowing DirectDraw to change colour depth at boot.
+perl -e '
+    use strict;
+    use warnings;
+    open my $drv, "+<:raw", $ARGV[0] or die "$ARGV[0]: $!";
+    my $image = do { local $/; <$drv> };
+    die "Missing MZ header" unless length($image) >= 64 && substr($image, 0, 2) eq "MZ";
+    my $ne = unpack("V", substr($image, 0x3c, 4));
+    die "Unexpected Win16 resource compiler output" unless $ne + 64 <= length($image)
+        && substr($image, $ne, 2) eq "NE" && substr($image, $ne + 0x3e, 2) eq pack("v", 0x030a);
+    seek($drv, $ne + 0x3e, 0) or die "Seeking to NE version: $!";
+    print {$drv} pack("v", 0x0400) or die "Writing NE version: $!";
+    close $drv or die "$ARGV[0]: $!";
+' ripple9x.drv
 WINEPATH="$(W "$T/ddk98/ddk/bin/win98")" wine mapsym.exe -n -o ripple9x.sym ripple9x.map >/dev/null 2>&1 || true
 
 cp ripple9x.drv "$OUT/"

@@ -30,6 +30,8 @@
 #define CHECK(name, cond) typedef char name[(cond) ? 1 : -1]
 CHECK(c_halinfo, sizeof(RDD_HALINFO) == sizeof(DDHALINFO));
 CHECK(c_vmidata, FIELD_OFFSET(RDD_HALINFO, fpPrimary) == FIELD_OFFSET(DDHALINFO, vmiData));
+CHECK(c_caps2, FIELD_OFFSET(DDCORECAPS, dwCaps2) == RDD_DWCAPS2 * sizeof(DWORD));
+CHECK(c_gamma, DDCAPS2_PRIMARYGAMMA == RDD_CAPS2_PRIMARYGAMMA);
 CHECK(c_caps, FIELD_OFFSET(RDD_HALINFO, ddCaps) == FIELD_OFFSET(DDHALINFO, ddCaps));
 CHECK(c_heaps, FIELD_OFFSET(RDD_HALINFO, dwNumHeaps) == FIELD_OFFSET(DDHALINFO, vmiData) + FIELD_OFFSET(VIDMEMINFO, dwNumHeaps));
 CHECK(c_modeidx, FIELD_OFFSET(RDD_HALINFO, dwModeIndex) == FIELD_OFFSET(DDHALINFO, dwModeIndex));

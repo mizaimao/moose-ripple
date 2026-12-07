@@ -119,8 +119,17 @@ the GPU only while the mouse pointer is hidden, as games hide it (with the point
 frames go through GDI into the card's memory, where the software pointer lives). The first
 run of the test left the pointer on and saw no ramp; the test hides it now.
 
-Not checked yet: a Direct3D program that sets a ramp of its own (it goes through the same
-copy, which was seen asking for the ramp during 3DMark 2000), and Quake III.
+On Windows 95 OSR2.5 with DirectX 8.0a, a full-screen Direct3D 8 program cleared to RGB
+`20 40 60` and set its own ramp. The host displayed `20 40 60` with the identity,
+`40 80 c0` with the doubled ramp, and `20 40 60` after restoring the identity.
+Quake III Arena's demo001 set the same three sampled ramp entries to twice their
+identity values (clamped to 255) with one overbright bit. It left them at the
+identity with zero overbright bits and restored the desktop ramp on exit.
+
+The 0.6.2 driver omitted the full-screen gamma capability from Direct3D, so a game
+checking capabilities could hide its brightness control even though the ramp worked.
+The driver now reports primary-surface gamma to DirectDraw and full-screen gamma to
+Direct3D in the same modes where the display driver accepts it.
 
 ## Files
 
@@ -216,6 +225,27 @@ the end and drew right, and on Windows 95 OSR2.5, where the Quake III demo ran t
 `+set net_noudp 1` (the VM had no network card; Quake III cannot start its own local game
 without one).
 
+On Windows 95 OSR2.5 with the published 0.6.2 driver, a DirectDraw game requesting
+16-bit colour can fail just after Windows starts. Change the desktop resolution in
+Display Properties, keeping the current colour depth, then switch back if desired.
+On the Iris Xe test host with the published
+0.6.2 files and DirectX 8.0a, changing from 640×480 to 800×600 and back at 32 bits
+made 640×480 at 16 bits available to DirectDraw. `ddtest restore` then entered that mode,
+lost and restored its surfaces, and flipped successfully. If you have built the test
+utilities with `tools/win9x/build-tools.sh`, run `modeset reset` before starting the game.
+It reapplies the current resolution and colour depth for this Windows session. On an
+800×600×32 desktop, DirectDraw then enumerated 640×480 at 8, 16 and 32 bits and the
+16-bit restore test passed. The same command at 640×480×32 let the first DirectDraw
+program after startup enter 16-bit mode and restore its surfaces. Repeat the reset
+after restarting Windows if needed.
+
+The 16-bit display module in 0.6.2 declares Windows 3.10 in the NE executable
+header's expected Windows version field. On the same Win95 guest, changing that
+word alone to 4.00 let `ddtest restore` enter 16-bit mode on two fresh starts.
+Putting the 0.6.2 file back brought back the failure. The build now sets this
+field to 4.00 after binding resources. Windows 95 can then change colour depth
+for the first DirectDraw program in the session.
+
 On 2026-11-28, the 0.6.1 release files matched the disc on both a fresh Windows 98 SE
 installation and an upgraded guest. With DirectX 9.0c, both passed all 125 Direct3D 9
 hardware vertex processing cases, all 123 software vertex processing cases and all 51
@@ -250,7 +280,8 @@ Learnt in the 0.6.0 clean install (2026-11-26):
   Logic on that disk). Remove it and restart.
 - **DirectX 7 or later.** With the DirectX 6.1 that Windows 98 SE ships, DirectDraw gets no video
   memory or flips from the HAL (ddtest in software, also with `D3D8` = `"0"`), while OpenGL works.
-  Install DirectX 9.0c (December 2006) on 98 SE and Me, DirectX 7 or 8.1 on 95.
+  Install DirectX 9.0c (December 2006) on 98 SE and Me. On Windows 95, use DirectX 7
+  or DirectX 8.0a, the last runtime for that system.
 
 On Windows 95, the bundled IE4 installation supplies `MSVCRT.DLL` for OpenGL.
 Microsoft's DirectX 7 runtime also supplies that library and the Direct3D 7 and

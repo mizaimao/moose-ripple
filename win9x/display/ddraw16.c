@@ -105,6 +105,11 @@ static void fill_halinfo(void)
         shared.ddcb[RDD_CB_DESTROYDRIVER] = destroy.d;
     }
 
+    if (display_has_gamma())
+        h->ddCaps[RDD_DWCAPS2] |= RDD_CAPS2_PRIMARYGAMMA;
+    else
+        h->ddCaps[RDD_DWCAPS2] &= ~RDD_CAPS2_PRIMARYGAMMA;
+
     h->fpPrimary = shared.lfb;
     h->vmFlags = 0;
     h->dwDisplayWidth = shared.width;

@@ -34,12 +34,19 @@ device, Device Manager still lists an earlier display adapter, for
 example Cirrus Logic from before the VM's display was changed. Remove
 that entry under Display adapters and restart.
 
+Direct3D 7 textures
+
+The HAL and T&L HAL support 8-bit indexed textures with editable palettes.
+Fixed-function environment bump mapping supports signed V8U8 offsets and
+luminance maps in L6V5U5 and X8L8V8U8 format.
+
 Direct3D 8 and 9
 
 Since 0.6.0 the driver offers the Direct3D 8 and 9 driver interface by
 default: pixel shaders 1.1 to 1.3 and 2.0, vertex shaders 1.1 and 2.0
-(without flow control), fixed-function vertex processing on the GPU,
-DXT, cube, volume and bump map textures. Programs need Microsoft's
+(including static flow control in Direct3D 9), fixed-function vertex
+processing on the GPU, DXT, cube, volume and bump map textures.
+Programs need Microsoft's
 DirectX 8.1 runtime, or DirectX 9.0c (December 2006 is the last that
 installs on Windows 98 and Me) for Direct3D 9. On Windows 95 the last
 runtime is DirectX 8.0a, so programs that ask for 8.1 or 9 (3DMark 2001
@@ -104,8 +111,12 @@ DirectX 8.0a (51 of 52 on 2 December; the last case needs 8.1), and
 the Quake III Arena demo. Quake III needs a network adapter for its
 local game even when playing alone: on a Windows 95 VM without one it
 stops with "Disconnected from server" after loading the map. Give the
-VM a network card, or start it with +set net_noudp 1. Known there: a
-DirectDraw program's switch to a 16-bit mode fails (also with 0.6.1).
+VM a network card, or start it with +set net_noudp 1.
+
+On Windows 95, the first DirectDraw game after startup can switch to
+16-bit colour directly. If you still use 0.6.2, change the desktop
+resolution once at the current colour depth before starting the game.
+You can switch back to your usual resolution immediately.
 
 Not tested: Direct3D 8 and 9 games (those paths have run benchmarks and
 tests only). Most games of the time have not been tried.

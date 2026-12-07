@@ -20,7 +20,6 @@ static DWORD dwVramSize;
 static DWORD dwLinear;              /* flat address of the frame buffer */
 static BYTE  bReEnable;
 static BYTE  bScanoutVdd;           /* mini-VDD accepts desktop mode and palette updates */
-static WORD  gamma_vdd(void);       /* does the mini-VDD take gamma ramps (below) */
 static BYTE  bRepaintOff, bRepaintPending;
 static void (__far __pascal *lpRepaint)(void);  /* USER's "repaint the whole screen" */
 static BYTE __far *lpColorTable;    /* the screen's colour table inside the PDEVICE (8 bpp) */
@@ -423,7 +422,7 @@ WORD DDI Enable(LPVOID lpDevice, WORD style, LPVOID lpDeviceType, LPVOID lpOutpu
         g->dpDCManage   = DC_IgnoreDFNP;
         /* no hardware drawing yet: the engine does it all (C1_SLOW_CARD) */
         g->dpCaps1 |= C1_REINIT_ABLE | C1_BYTE_PACKED | C1_COLORCURSOR | C1_SLOW_CARD;
-        if (wBpp != 8 && gamma_vdd())
+        if (display_has_gamma())
             g->dpCaps1 |= C1_GAMMA_RAMP;    /* GDI calls DDIGammaRamp */
 
         if (wBpp == 8) {
@@ -670,9 +669,12 @@ static BYTE bGammaSet;
 
 /* Does the mini-VDD take gamma ramps? Asked until it says yes (GDI asks for the capabilities
    before the driver has registered with the VDD, and again at each change of mode). */
-static WORD gamma_vdd(void)
+WORD display_has_gamma(void)
 {
     static BYTE yes, said;
+
+    if (wBpp == 8)
+        return 0;
 
     if (!yes)
         yes = vdd_call(VDD_REGISTER_DISPLAY_DRIVER_INFO, RVD_DISPLAY_GAMMA_QUERY, 0, 0, 0) ==
@@ -690,7 +692,7 @@ WORD DDI DDIGammaRamp(LPVOID lpDevice, WORD set, WORD __far *ramp)
 
     (void)lpDevice;
     TRACEC('y');
-    if (wBpp == 8 || !ramp || !gamma_vdd())
+    if (!ramp || !display_has_gamma())
         return 0;
     if (!set) {
         for (c = 0; c < 3; c++)
