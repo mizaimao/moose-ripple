@@ -1144,6 +1144,12 @@ excluded one second at either end of the fullscreen interval and used the first 
 complete clock samples within it. See [the guest clock investigation](display-driver.md#the-guests-clock-under-load-2026-12-01)
 for the driver and VM changes and the separate 3DMark03 measurements.
 
+To retry #322, recover the original QEMU version and VM configuration, including the
+GPU notification and USB settings, the guest DirectX and driver versions, and the
+saved 3DMark 2000 project or test settings. Replay its test order and compare elapsed
+guest `GetTickCount` with the host monotonic clock inside the single-texturing scene.
+The standalone release check above used 1024×768×16 and hardware T&L.
+
 Two numbers of the second run need a word:
 
 - The three-pass bump test reports 1085.7 where the timed run before the last buffer changes
@@ -1945,7 +1951,15 @@ tests run too. All pictures look right except Advanced Pixel Shader: its boat an
 white and the water has no ripples (no shader was refused and no draw skipped; next to look at).
 Once, the multi-texturing fill-rate test made 3DMark quit without a message, on a second
 benchmark run in the same process after the game tests; two later fill-rate runs, one of them the
-second in its process, finished. Not explained.
+second in its process, finished.
+
+On December 6 the retro rig's Win98 SE guest ran 3DMark 2001 SE build 330 with the
+published Win9x 0.6.2 driver, software vertex processing and 1024×768×32. After
+all seven game tests, the same process completed the single- and multi-texturing
+fill-rate tests and displayed both results. The intermittent quit in #265 remains
+unexplained. For another attempt, recover the original program and driver builds,
+the saved test selection and order for both benchmark runs, and the vertex-processing
+setting. Keep 3DMark open between runs and record which test was active if it exits.
 
 
 ## Depth bias and blend operations (2026-11-27)

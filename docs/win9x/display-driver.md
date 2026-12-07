@@ -14,12 +14,11 @@ driver ([mesa.md](mesa.md)) and `rippledd.dll` ([directdraw.md](directdraw.md)).
   (1600x1200 at 32 bits), including sizes Windows 98 never had, such as 1280x720.
 - On virtio-vga with the matching mini-VDD, desktops that exceed the VGA aperture use a
   separate 16 MiB allocation of fixed system memory, obtained on the first such mode
-  change. The DIB engine draws there and the GPU displays it. Win98 SE displayed
-  1920×1200 and 2560×1440 at 32 bits, including a restart at 1920×1200. DirectDraw
-  enumerates these modes when the configured monitor supports their resolution. The
-  VGA aperture stays available to DOS. The Direct3D 7 HAL pixel tests passed at
-  1920×1200. At 2560×1440 DirectDraw flipped successfully, but Direct3D 7 returned
-  88760082h when creating the device (Win98 SE on nano, 2026-12-06).
+  change. The DIB engine draws there and the GPU displays it. Win95 OSR2 and Win98 SE
+  displayed 1920×1200 and 2560×1440 at 32 bits on nano. Win98 SE also restarted at
+  1920×1200. DirectDraw enumerates these modes when the configured monitor supports
+  their resolution. The VGA aperture stays available to DOS.
+  See [Direct3D 7 device creation in wide modes](#direct3d-7-device-creation-in-wide-modes).
 - 256 colours with Windows' palette manager (the Welcome window's gradient is right).
 - Changing resolution and colour depth from Display Properties without a restart.
 - A full-screen DOS session and back (Alt+Enter): the VDD (Windows' virtual display device)
@@ -49,6 +48,25 @@ driver ([mesa.md](mesa.md)) and `rippledd.dll` ([directdraw.md](directdraw.md)).
 
 Not there yet: hardware drawing (everything is the DIB engine in software, which QEMU makes fast
 enough for a desktop). DirectDraw and Direct3D: [directdraw.md](directdraw.md).
+
+## Direct3D 7 device creation in wide modes
+
+On Win98 SE on nano, fullscreen DirectDraw flips worked at both wide resolutions.
+The Direct3D 7 HAL pixel tests passed at 1920×1200×32. At 2560×1440, getting the
+attached back buffer and attaching a depth buffer both succeeded. Creating a HAL device
+with no depth buffer returned `DDERR_INVALIDOBJECT` (`0x88760082`) on the front and
+back buffers independently, at both 16 and 32 bits. The 16-bit desktop fits in the
+8 MiB VGA aperture. A diagnostic build advertising a 4096×4096 texture limit
+returned the same error (issue #264, December 6, 2026).
+
+To locate the failure, keep the same Win98 guest, driver and wide-monitor profile for
+both runs. Run `d3dtest 1920 1200 32 2` first and `d3dtest 2560 1440 32 2` second.
+For each `IDirect3D7::CreateDevice` call, record its HRESULT and trace entry to the
+driver's `ContextCreate` callback, its render-target arguments and `d->ddrval` on
+every return. If only the passing call reaches the callback, follow the runtime's
+validation of the render target before dispatch. If both reach it, compare the first
+difference in the callback or, if both callbacks succeed, follow the runtime's return
+path. See [the guest test](../../tools/win9x/d3dtest.c) and [the driver callback](../../win9x/ddraw/rippled3d.c).
 
 ## Restart and Shut Down ended in a blue screen (found and fixed 2026-11-16)
 
