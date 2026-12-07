@@ -515,7 +515,7 @@ cover.
 
 ## KI-22: A busy host can panic the guest ("TLB invalidation IPI timeout", "Unresponsive processor")
 
-GitHub issue: not opened yet. Found on 2026-12-07, after earlier panics of the same kind on
+GitHub issue: [#440](https://github.com/mizaimao/moose-ripple/issues/440). Found on 2026-12-07, after earlier panics of the same kind on
 2026-11-27 and 2026-12-04.
 
 **Symptom.** On a host with a slower GPU (an Intel Iris Xe laptop, Fedora's QEMU), Cinebench
