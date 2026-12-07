@@ -1268,11 +1268,12 @@ shader, together with the fog variants).
 **The rest.** Stream offsets are added where the streams are read. The scissor rectangle
 narrows OpenGL's scissor test, which already keeps draws inside a small viewport, and clears
 stay inside it too. The render target and the depth buffer are set by separate commands. BLT,
-SURFACEBLT and COLORFILL (StretchRect, UpdateSurface, ColorFill) are copies in memory, by the
-nearest pixel, with the same rule as texture blits: the newest picture of both surfaces is
-brought into memory first, and the target's GPU copies follow from its memory afterwards. That
-is correct for any pair of surfaces but slow for render targets; a copy on the GPU, and with it
-linear filtering, is still to do. Queries, mipmap generation and instancing are not offered;
+SURFACEBLT and COLORFILL (StretchRect, UpdateSurface, ColorFill) operate on the current
+contents in guest memory. The target's GPU copies are refreshed after the write. For
+same-format RGB surfaces, StretchRect supports point and linear filtering when a
+rectangle changes size. Linear sampling maps destination pixel centres into the source
+rectangle, clamps at its edges, and interpolates the individual colour and alpha channels.
+Equal-sized rectangles use a row copy. Queries, mipmap generation and instancing are not offered;
 their commands are stepped over.
 
 **Two faults this path showed.** Managed DXT volume textures are filled with VOLUMEBLT on this
@@ -1889,8 +1890,8 @@ Still failing then: the `vs1_inputs` declaration. It reads blend indices as
 `D3DDECLTYPE_UBYTE4`, which a Direct3D 9 runtime allows only where the caps' `DeclTypes` name
 it, and that field exists only in the caps of a driver with the Direct3D 9 interface. The same
 held for the scissor test and vertex shader flow control: all three came with that interface
-the next day ("The Direct3D 9 driver interface" above). Linear StretchRect is still not
-offered. Also not offered: L16 textures, and bump environment mapping as a
+the next day ("The Direct3D 9 driver interface" above). Linear StretchRect was added on
+2026-12-06. Other gaps recorded at the time: L16 textures, and bump environment mapping as a
 fixed-function stage operation (`D3DTOP_BUMPENVMAP`; a pixel shader's `texbem` works): the
 fixed-function stages are drawn with OpenGL's combine modes, which have no such operation, so
 it needs a fragment program for the stages. Not read from a declaration without code: blend

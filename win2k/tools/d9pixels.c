@@ -3988,11 +3988,13 @@ static void rt_cases(int only)
         if (whole) IDirect3DTexture9_Release(whole);
     }
     /* 59: StretchRect of the whole back buffer (red left, green right) into the 64x64 texture with
-     * linear filtering, then the texture drawn over the back buffer. */
+     * linear filtering, then the texture drawn over the back buffer. The red/green boundary
+     * splits a source pair so point sampling cannot pass the middle check. */
     if (FAILED(IDirect3DDevice9_GetDeviceCaps(device, &dc)) || (~dc.StretchRectFilterCaps & (D3DPTFILTERCAPS_MINFLINEAR | D3DPTFILTERCAPS_MAGFLINEAR)))
         printf("D9PIX linear StretchRect not offered\n");
     else if (!only || only == 59) {
-        static const SAMPLE h[] = { { 16, 64, 0xff0000 }, { 112, 64, 0x00ff00 }, { 8, 8, 0xff0000 }, { 120, 120, 0x00ff00 } };
+        static const SAMPLE h[] = { { 16, 64, 0xff0000 }, { 112, 64, 0x00ff00 }, { 8, 8, 0xff0000 }, { 120, 120, 0x00ff00 },
+                                    { 62, 64, 0x808000 } };
         IDirect3DTexture9_GetSurfaceLevel(texture, 0, &surface);
         IDirect3DDevice9_GetRenderTarget(device, 0, &back);
         if (begin("stretch_linear")) {
@@ -4000,9 +4002,9 @@ static void rt_cases(int only)
             IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
             IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
             IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
-            quad(half, 0, 0, 64, Side, 0xffff0000);
+            quad(half, 0, 0, 63, Side, 0xffff0000);
             IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLELIST, 2, half, sizeof(half[0]));
-            quad(half, 64, 0, Side, Side, 0xff00ff00);
+            quad(half, 63, 0, Side, Side, 0xff00ff00);
             IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLELIST, 2, half, sizeof(half[0]));
             IDirect3DDevice9_EndScene(device);
             hr = IDirect3DDevice9_StretchRect(device, back, NULL, surface, NULL, D3DTEXF_LINEAR);
@@ -4017,7 +4019,7 @@ static void rt_cases(int only)
                 IDirect3DDevice9_SetTexture(device, 0, NULL);
                 IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
                 if (FAILED(hr)) { fail_hr("stretch_linear", "draw", hr); IDirect3DDevice9_EndScene(device); }
-                else check("stretch_linear", h, 4);
+                else check("stretch_linear", h, sizeof h / sizeof h[0]);
             }
         }
         if (surface) { IDirect3DSurface9_Release(surface); surface = NULL; }
