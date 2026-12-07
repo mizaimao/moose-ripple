@@ -1134,6 +1134,16 @@ number is therefore about 27 percent too high, in both columns of the table, and
 quote. Why the guest loses time there is not known. (The guest runs with QEMU's `-rtc
 driftfix=slew`.)
 
+A later check of issue 322 used the published Win9x 0.6.2 driver on the same type of
+host (Core i9-9900K, UHD 630) and selected only the 3DMark 2000 single-texturing test.
+With `ioeventfd=on` and no USB controller, Windows counted 11.498 seconds against
+11.491 host seconds during rendering. With the emulated UHCI controller present and its
+Windows driver started, two runs counted 11.676 / 11.669 and 11.394 / 11.389 seconds
+(guest / host). The historical slowdown did not recur in these runs. All three measurements
+excluded one second at either end of the fullscreen interval and used the first and last
+complete clock samples within it. See [the guest clock investigation](display-driver.md#the-guests-clock-under-load-2026-12-01)
+for the driver and VM changes and the separate 3DMark03 measurements.
+
 Two numbers of the second run need a word:
 
 - The three-pass bump test reports 1085.7 where the timed run before the last buffer changes
