@@ -2,8 +2,8 @@
  * A Direct3D 10 draw with no render target view and no depth-stencil view bound, as in a
  * stream-output pass or a pass an occlusion query counts (3DMark Vantage draws such passes while
  * loading graphics test 1): a triangle covering the whole 64x64 viewport is drawn inside an
- * occlusion query, which should count 4096 samples; then a red triangle is drawn over a green
- * render target and the middle pixel read back, to show the device still draws.
+ * occlusion query, with and without a pixel shader. Both should count 4096 samples. A red
+ * triangle is then drawn over a green render target and the middle pixel read back.
  * Writes d3d10noview.txt next to the program after each step (a host that drops the context
  * leaves the program waiting: the file then says how far it got); its last line is "passed"
  * or "failed: N".
@@ -138,26 +138,29 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     ID3D10Device_RSSetState(dev, rs);
     ID3D10Device_RSSetViewports(dev, 1, &vp);
     ID3D10Device_VSSetShader(dev, vs);
-    ID3D10Device_PSSetShader(dev, ps);
-
-    /* 1: no views bound, the draw counted by an occlusion query */
     ID3D10Device_OMSetRenderTargets(dev, 0, NULL, NULL);
-    add("no views: drawing\r\n");
-    ID3D10Asynchronous_Begin((ID3D10Asynchronous *)query);
-    ID3D10Device_Draw(dev, 3, 0);
-    ID3D10Asynchronous_End((ID3D10Asynchronous *)query);
-    t0 = GetTickCount();
-    while ((hr = ID3D10Asynchronous_GetData((ID3D10Asynchronous *)query, &samples, sizeof(samples), 0)) == S_FALSE &&
-           GetTickCount() - t0 < 10000)
-        Sleep(1);
-    if (hr != S_OK) {
-        add("no views: no answer from the occlusion query after 10 s (0x%08lx): WRONG\r\n", (unsigned long)hr);
-        failed++;
-    } else {
-        add("no views: %lu samples (expected 4096): %s\r\n", (unsigned long)samples,
-            samples == 4096 ? "ok" : "WRONG");
-        failed += samples != 4096;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        ID3D10Device_PSSetShader(dev, pass ? NULL : ps);
+        add("no views: drawing %s a pixel shader\r\n", pass ? "without" : "with");
+        /* Exercise the transition from an unobserved draw to one that counts samples. */
+        ID3D10Device_Draw(dev, 3, 0);
+        ID3D10Asynchronous_Begin((ID3D10Asynchronous *)query);
+        ID3D10Device_Draw(dev, 3, 0);
+        ID3D10Asynchronous_End((ID3D10Asynchronous *)query);
+        t0 = GetTickCount();
+        while ((hr = ID3D10Asynchronous_GetData((ID3D10Asynchronous *)query, &samples, sizeof(samples), 0)) == S_FALSE &&
+               GetTickCount() - t0 < 10000)
+            Sleep(1);
+        if (hr != S_OK) {
+            add("no views: no answer from the occlusion query after 10 s (0x%08lx): WRONG\r\n", (unsigned long)hr);
+            failed++;
+        } else {
+            add("no views: %lu samples (expected 4096): %s\r\n", (unsigned long)samples,
+                samples == 4096 ? "ok" : "WRONG");
+            failed += samples != 4096;
+        }
     }
+    ID3D10Device_PSSetShader(dev, ps);
 
     /* 2: the device still draws: red over green, middle pixel read back */
     ID3D10Device_OMSetRenderTargets(dev, 1, &rtv, NULL);

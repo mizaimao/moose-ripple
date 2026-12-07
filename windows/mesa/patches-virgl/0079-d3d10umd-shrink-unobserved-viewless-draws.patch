@@ -1,0 +1,120 @@
+d3d10umd: use a one-pixel framebuffer for unobserved viewless raster
+
+Stream output happens before rasterization. Without a pixel shader, views,
+or a query observing rasterization the host only needs a complete framebuffer.
+Restore the full extent before a draw counted by an occlusion or pipeline
+statistics query, even when the program has kept its views unchanged.
+
+--- a/src/gallium/frontends/d3d10umd/Draw.cpp
++++ b/src/gallium/frontends/d3d10umd/Draw.cpp
+@@ -460,6 +460,16 @@
+ static void
+ ResolveState(Device *pDevice)
+ {
++   /* A query or pixel shader can change while the same empty set of views
++    * stays bound. Also initialize the framebuffer for the first viewless draw. */
++   if (!pDevice->fb.nr_cbufs && !pDevice->fb.zsbuf) {
++      unsigned extent = NoViewExtent(pDevice);
++      if (pDevice->fb.width != extent || pDevice->fb.height != extent) {
++         pDevice->fb.width = pDevice->fb.height = extent;
++         pDevice->pipe->set_framebuffer_state(pDevice->pipe, &pDevice->fb);
++      }
++   }
++
+    if (pDevice->bound_empty_gs && pDevice->bound_vs &&
+        pDevice->bound_vs->state.tokens) {
+       /* moose-ripple: stream output straight from the vertex shader. Gallium keeps the
+--- a/src/gallium/frontends/d3d10umd/OutputMerger.cpp
++++ b/src/gallium/frontends/d3d10umd/OutputMerger.cpp
+@@ -794,14 +794,7 @@
+     */
+    unsigned width, height;
+    if (!util_framebuffer_min_size(&pDevice->fb, &width, &height)) {
+-      /*
+-       * No view bound: a stream-output pass, or one counted by an occlusion
+-       * query. D3D10 draws it all the same, within the viewport. A 0x0
+-       * framebuffer would reach the host as an incomplete one, whose draws GL
+-       * refuses (GL_INVALID_FRAMEBUFFER_OPERATION), so it gets the largest
+-       * size a D3D10 viewport can cover.
+-       */
+-      width = height = 8192;
++      width = height = NoViewExtent(pDevice);
+    }
+    pDevice->fb.width = width;
+    pDevice->fb.height = height;
+--- a/src/gallium/frontends/d3d10umd/Query.cpp
++++ b/src/gallium/frontends/d3d10umd/Query.cpp
+@@ -140,6 +140,8 @@
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    Query *pQuery = CastQuery(hQuery);
+ 
++   if (pQuery->counts_raster)
++      --CastDevice(hDevice)->raster_queries;
+    if (pQuery->handle) {
+       pipe->destroy_query(pipe, pQuery->handle);
+    }
+@@ -167,11 +169,16 @@
+    Device *pDevice = CastDevice(hDevice);
+    struct pipe_context *pipe = pDevice->pipe;
+ 
+-   struct pipe_query *state = CastPipeQuery(hQuery);
+-
+-   if (state) {
+-      assert(CastQuery(hQuery)->pipe_type < PIPE_QUERY_TYPES);
+-      pipe->begin_query(pipe, state);
++   Query *query = CastQuery(hQuery);
++   if (query->handle) {
++      assert(query->pipe_type < PIPE_QUERY_TYPES);
++      if (pipe->begin_query(pipe, query->handle) && !query->counts_raster &&
++          (query->pipe_type == PIPE_QUERY_OCCLUSION_COUNTER ||
++           query->pipe_type == PIPE_QUERY_OCCLUSION_PREDICATE ||
++           query->pipe_type == PIPE_QUERY_PIPELINE_STATISTICS)) {
++         query->counts_raster = true;
++         ++pDevice->raster_queries;
++      }
+    }
+ }
+ 
+@@ -199,6 +206,10 @@
+    Query *pQuery = CastQuery(hQuery);
+    struct pipe_query *state = pQuery->handle;
+ 
++   if (pQuery->counts_raster) {
++      --pDevice->raster_queries;
++      pQuery->counts_raster = false;
++   }
+    pQuery->SeqNo = ++pDevice->LastEmittedQuerySeqNo;
+    pQuery->GetDataCount = 0;
+ 
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -119,6 +119,7 @@
+    struct Resource *draw_so_resource;
+    unsigned shader_serial;
+    struct RasterizerState *rasterizer;   /* the one set now */
++   unsigned raster_queries;   /* active queries that observe work after stream output */
+    unsigned rasterizer_clip;             /* clip distances switched on in what is bound */
+    void *so_vs_bound;   /* the vertex shader variant bound now, if one is */
+    Shader *bound_empty_gs;
+@@ -157,6 +158,13 @@
+    mtx_t CreateResourceMtx;
+ };
+ 
++/* The host requires a complete framebuffer even for pure stream output. */
++static inline unsigned
++NoViewExtent(const Device *device)
++{
++   return device->raster_queries || device->bound_shaders[PIPE_SHADER_FRAGMENT] ? 8192 : 1;
++}
++
+ /* moose-ripple: before each draw (Shader.cpp) */
+ void UpdateCbViews(Device *pDevice);
+ void UpdateTexPairs(Device *pDevice, bool bind);
+@@ -487,6 +495,7 @@
+    struct pipe_query *handle;
+    INT SeqNo;
+    UINT GetDataCount;
++   bool counts_raster;
+ 
+    D3D10_DDI_QUERY_DATA_PIPELINE_STATISTICS Statistics;
+ };
