@@ -158,6 +158,7 @@ extern void  __far __pascal DIB_EndAccess(LPVOID, WORD);
 extern WORD  __far __pascal DIB_SetPaletteExt(WORD start, WORD count, LPVOID colors, LPVOID pdev);
 extern WORD  __far __pascal DIB_SetPaletteTranslateExt(LPVOID xlat, LPVOID pdev);
 extern void  __far __pascal DIB_SetCursorExt(LPVOID shape, LPVOID pdev);
+extern void  __far __pascal DIB_MoveCursorExt(WORD x, WORD y, LPVOID pdev);
 extern WORD  __far __pascal AllocSelector(WORD);
 extern WORD  __far __pascal FreeSelector(WORD);
 extern WORD  __far __pascal SetSelectorBase(WORD sel, DWORD base);

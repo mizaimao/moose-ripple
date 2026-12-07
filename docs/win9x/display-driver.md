@@ -39,6 +39,11 @@ driver ([mesa.md](mesa.md)) and `rippledd.dll` ([directdraw.md](directdraw.md)).
   The debug port says "r9x: the pointer is the host's" and "rvd: the pointer is on the host's
   cursor plane".
 
+  The display driver also transfers the latest pointer position when ownership changes.
+  On Win98 SE a 32×32 colour pointer with hotspot (3,7) at (659,358) originally
+  appeared clipped at the screen origin. After the fix the host capture showed the whole
+  pointer at (656,351), and hiding it removed its pixels. The monochrome cursor plane
+  reported its requested (5,11) hotspot again after the transition (nano, 2026-12-06).
 - A DOS session in a window, and installing a monitor, leave the screen alone: the mini-VDD
   (`win9x/minivdd/`, below) keeps the video BIOS off the card's mode-setting ports.
 

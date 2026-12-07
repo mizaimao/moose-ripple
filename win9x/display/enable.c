@@ -766,6 +766,7 @@ WORD DDI DDIGammaRamp(LPVOID lpDevice, WORD set, WORD __far *ramp)
    cursor plane, and a move costs one small request instead of waiting for the next desktop copy
    (#344: the pointer lagged in UTM). MoveCursor may come at interrupt time: only vdd_call. */
 static BYTE bHwCursor;
+static DWORD cursorPosition;
 
 int __cdecl hw_set_cursor(LPVOID shape)
 {
@@ -777,13 +778,17 @@ int __cdecl hw_set_cursor(LPVOID shape)
             said++;
             dbg("r9x: SetCursor, the mini-VDD said "); dbg_hex(r); dbg("\r\n");
         }
-        if (bHwCursor)
+        if (bHwCursor) {
+            /* The DIB engine did not see moves while the host drew the pointer. */
+            DIB_MoveCursorExt((WORD)cursorPosition, (WORD)(cursorPosition >> 16), lpDriverPDevice);
             dbg("r9x: the pointer is drawn in the frame buffer again\r\n");
+        }
         bHwCursor = 0;
         return 0;
     }
     if (!bHwCursor) {
         DIB_SetCursorExt(0, lpDriverPDevice);    /* take the engine's pointer off the screen */
+        vdd_call(VDD_REGISTER_DISPLAY_DRIVER_INFO, RVD_CURSOR_MOVE, cursorPosition, 0, 0);
         dbg("r9x: the pointer is the host's\r\n");
         bHwCursor = 1;
     }
@@ -792,9 +797,10 @@ int __cdecl hw_set_cursor(LPVOID shape)
 
 int __cdecl hw_move_cursor(WORD x, WORD y)
 {
+    cursorPosition = ((DWORD)y << 16) | x;
     if (!bHwCursor)
         return 0;
-    if (vdd_call(VDD_REGISTER_DISPLAY_DRIVER_INFO, RVD_CURSOR_MOVE, ((DWORD)y << 16) | x, 0, 0) ==
+    if (vdd_call(VDD_REGISTER_DISPLAY_DRIVER_INFO, RVD_CURSOR_MOVE, cursorPosition, 0, 0) ==
         RVD_SIGNATURE3)
         return 1;
     bHwCursor = 0;                  /* (shown again by the engine from the next SetCursor) */
