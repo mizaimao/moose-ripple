@@ -137,6 +137,7 @@ def build_programs(work):
         ("cursorqa.exe", ["tools/cursorqa"], ["-lgdi32", "-luser32"]),
         ("rundiag.exe", ["tools/rundiag"], ["-luser32"]),
         ("guiclick.exe", ["tools/guiclick"], ["-luser32"]),
+        ("gzmon.exe", ["tools/gzmon"], []),
         ("pstacks.exe", ["tools/pstacks"], ["-luser32"]),
         ("scap.exe", ["tools/scap"], ["-lgdi32", "-luser32"]),
         ("d9asm.exe", ["tools/d9asm"], []),
