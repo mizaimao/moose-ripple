@@ -80,6 +80,10 @@ static DWORD pattern(int x, int y)
     return (((17*x + 3*y) & 255UL) << 16) | (((x + 13*y) & 255UL) << 8) | ((x ^ y) & 255UL);
 }
 
+/* The result of the last offscreen surface creation: the driver declines video-memory offscreen
+ * surfaces with DDERR_OUTOFVIDEOMEMORY unless RippleDirectDrawGpuSurfaces is 1 (issue 444). */
+static HRESULT lastCreate;
+
 static BOOL texture(LPDIRECTDRAW dd, DWORD memory, LPDIRECTDRAWSURFACE *out)
 {
     DDSURFACEDESC d;
@@ -88,7 +92,8 @@ static BOOL texture(LPDIRECTDRAW dd, DWORD memory, LPDIRECTDRAWSURFACE *out)
     d.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT;
     d.dwWidth = SourceW; d.dwHeight = SourceH;
     d.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | memory;
-    if (!call("create offscreen", IDirectDraw_CreateSurface(dd, &d, out, NULL))) return FALSE;
+    lastCreate = IDirectDraw_CreateSurface(dd, &d, out, NULL);
+    if (!call("create offscreen", lastCreate)) return FALSE;
     d.dwSize = sizeof(d);
     return call("describe offscreen", IDirectDrawSurface_GetSurfaceDesc(*out, &d)) &&
            (d.ddsCaps.dwCaps & memory) && d.dwWidth==SourceW && d.dwHeight==SourceH &&
@@ -192,23 +197,30 @@ static BOOL present(WINDOW_TEST *t, BOOL patterned, BOOL covered)
         lockReads=after.offscreen.transfers.readbacks-before.offscreen.transfers.readbacks;
         printf("Window present rectangles=%lu readbacks=%lu bytes=%lu visible_pixels=%lu uploads=%lu lock_readbacks=%lu\n",
                rects,reads,bytes,visible,uploads,lockReads);
-        if (!rects || uploads || lockReads || bytes!=(patterned ? visible*4 : 0) ||
-            reads!=(patterned ? rects : 0)) return FALSE;
+        /* With the desktop in guest memory (RipplePrimaryInMemory, the default since issue 121)
+         * a present is a copy on the host into the desktop's resource: nothing is read back
+         * (gpu_surface.c), and sample() has already checked the pixels. On a desktop in VGA
+         * memory each patterned present reads the visible pixels back once per rectangle. */
+        if (!rects || uploads || lockReads) return FALSE;
+        if ((reads || bytes) && (bytes!=(patterned ? visible*4 : 0) || reads!=(patterned ? rects : 0))) return FALSE;
     }
     return TRUE;
 }
 
-BOOL probe_ddraw_window(LPDIRECTDRAW dd, const char *path, DWORD memory)
+/* 1: the pictures are right; 0: they are not; -1: the driver declined a video-memory offscreen
+ * surface, which it does by default (system-memory surfaces are faster in a window). */
+int probe_ddraw_window(LPDIRECTDRAW dd, const char *path, DWORD memory)
 {
     WINDOW_TEST t;
     WNDCLASSA wc;
     DDSURFACEDESC d;
     DDBLTFX fx;
-    BOOL ok=FALSE;
+    int ok=0;
+    lastCreate=S_OK;
     ZeroMemory(&t,sizeof(t)); t.path=path; t.hardware=(memory==DDSCAPS_VIDEOMEMORY);
     ZeroMemory(&wc,sizeof(wc)); wc.lpfnWndProc=paint; wc.hInstance=GetModuleHandleA(NULL);
     wc.lpszClassName=className;
-    if (!RegisterClassA(&wc)) return FALSE;
+    if (!RegisterClassA(&wc)) return 0;
     if (!windows(&t,wc.hInstance)) goto done;
     if (!call("normal cooperative level",IDirectDraw_SetCooperativeLevel(dd,t.frame,DDSCL_NORMAL))) goto done;
     ZeroMemory(&d,sizeof(d)); d.dwSize=sizeof(d); d.dwFlags=DDSD_CAPS;
@@ -217,14 +229,17 @@ BOOL probe_ddraw_window(LPDIRECTDRAW dd, const char *path, DWORD memory)
         !call("create clipper",IDirectDraw_CreateClipper(dd,0,&t.clipper,NULL)) ||
         !call("clip to child window",IDirectDrawClipper_SetHWnd(t.clipper,0,t.canvas)) ||
         !call("attach clipper",IDirectDrawSurface_SetClipper(t.primary,t.clipper)) ||
-        !texture(dd,memory,&t.texture) || !texture(dd,memory,&t.upload)) goto done;
+        !texture(dd,memory,&t.texture) || !texture(dd,memory,&t.upload)) {
+        if (t.hardware && lastCreate==DDERR_OUTOFVIDEOMEMORY) ok=-1;
+        goto done;
+    }
     if (t.hardware) t.display=CreateDCA("DISPLAY",NULL,NULL,NULL);
     ZeroMemory(&fx,sizeof(fx)); fx.dwSize=sizeof(fx); fx.dwFillColor=0x004378c9;
     if (!call("fill source",IDirectDrawSurface_Blt(t.texture,NULL,NULL,NULL,DDBLT_COLORFILL|DDBLT_WAIT,&fx)) ||
         !present(&t,FALSE,TRUE) || !upload_pattern(&t) || !present(&t,TRUE,TRUE)) goto done;
     ShowWindow(t.cover,SW_HIDE);
     RedrawWindow(t.canvas,NULL,NULL,RDW_INVALIDATE|RDW_UPDATENOW);
-    ok=present(&t,TRUE,FALSE);
+    ok=present(&t,TRUE,FALSE) ? 1 : 0;
 done:
     if (t.display) DeleteDC(t.display);
     if (t.upload) IDirectDrawSurface_Release(t.upload);

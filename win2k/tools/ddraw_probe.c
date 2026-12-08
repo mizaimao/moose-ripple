@@ -8,9 +8,9 @@
 #include "rb2kprobe.h"
 
 typedef HRESULT (WINAPI *CREATE_DIRECTDRAW)(GUID *, LPDIRECTDRAW *, IUnknown *);
-BOOL probe_ddraw_window(LPDIRECTDRAW dd, const char *path, DWORD memory);
+int probe_ddraw_window(LPDIRECTDRAW dd, const char *path, DWORD memory);
 BOOL probe_ddraw_flip(LPDIRECTDRAW dd, const char *path, DWORD createFlags, DWORD bpp);
-enum { Unavailable, Passed, Mismatch, NoHardware };
+enum { Unavailable, Passed, Mismatch, NoHardware, Declined };
 
 static HRESULT report(const char *path, const char *operation, HRESULT hr)
 {
@@ -203,7 +203,8 @@ static int check_path(CREATE_DIRECTDRAW create, const char *path, DWORD createFl
         goto done;
     }
     if (test == RB2K_DDRAW_WINDOW) {
-        result = probe_ddraw_window(dd, path, memory) ? Passed : Mismatch;
+        int window = probe_ddraw_window(dd, path, memory);
+        result = window > 0 ? Passed : window < 0 ? Declined : Mismatch;
         goto done;
     }
     hr = IDirectDraw_SetCooperativeLevel(dd, NULL, DDSCL_NORMAL);
@@ -234,7 +235,8 @@ done:
 
 int probe_ddraw(enum RB2K_DDRAW_TEST test)
 {
-    static const char *const states[] = {"unavailable", "pixel-pass", "pixel-mismatch", "no-HAL"};
+    static const char *const states[] = {"unavailable", "pixel-pass", "pixel-mismatch", "no-HAL",
+                                         "declined-by-default"};
     char filename[MAX_PATH];
     UINT length;
     HMODULE module;
@@ -273,5 +275,6 @@ int probe_ddraw(enum RB2K_DDRAW_TEST test)
                states[hardware], states[emulation]);
     if (fflush(stdout) || ferror(stdout) || emulation != Passed || normal != Passed || hardware == Mismatch) return 1;
     if (hardware == NoHardware) return 3;
-    return hardware == Passed ? 0 : 5;
+    /* A declined video-memory surface in a window is the driver's default, not a failure. */
+    return hardware == Passed || (test == RB2K_DDRAW_WINDOW && hardware == Declined) ? 0 : 5;
 }
