@@ -3,6 +3,13 @@
 # Apple's software compositor on 210, the 9600 GT on 211: VMID=211). Copies build/frame-meter
 # into the guest, then for each scenario runs it for 6 s while the scenario's keys go in.
 #   scripts/frame-meter-run.sh [SCENARIO ...]     default: expose dashboard menu
+# Expose reads 0 screens/s if a screen saver was stopped by killing ScreenSaverEngine (as a test
+# that starts Flurry directly does): the Dock keeps Expose off while a screen saver runs and only
+# turns it back on at the notification com.apple.screensaver.didstop, which a killed saver never
+# posts (issue 442; Snow Leopard's behaviour, not the driver's). Post it after such a test, e.g.
+#   python -c "import Foundation; Foundation.NSDistributedNotificationCenter.defaultCenter().\
+#     postNotificationName_object_userInfo_deliverImmediately_('com.apple.screensaver.didstop', None, None, True)"
+# (run in the user's session), or restart the Dock.
 set -eu
 . "$(dirname "$0")/lib.sh"
 [ $# -gt 0 ] || set -- expose dashboard menu

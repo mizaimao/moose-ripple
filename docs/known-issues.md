@@ -548,4 +548,6 @@ end in a panic.
 and the guest's clock and sound can stall with them. The rig and gl39 hosts did not show the
 panic, although rig VM 210 runs without `slto_us` (its flags on 2026-12-07: `-v npci=0x2000
 ripple_gl=1 ripple_qe=1 ripple_hwcursor=1`; KI-5's 4000000 is no longer set there): their
-host GPUs keep the stalls short enough.
+host GPUs keep the stalls short enough. A Windows host through WSL2 (Mesa's Direct3D 12 driver,
+GeForce RTX 4090) did: a guest without the flag panicked "Unresponsive processor" in Cinebench
+on 2026-12-07, and with `slto_us=2000000` it did not panic again.
