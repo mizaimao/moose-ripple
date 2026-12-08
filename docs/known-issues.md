@@ -553,10 +553,10 @@ GeForce RTX 4090) did: a guest without the flag panicked "Unresponsive processor
 on 2026-12-07, and with `slto_us=2000000` it did not panic again.
 
 **`ioeventfd=on` makes it worse (2026-12-08).** With `ioeventfd=on` on the display device
-(`-device virtio-vga-gl,ioeventfd=on`), a Snow Leopard guest hung in its first OpenArena run on
-two hosts: on the Proxmox host without `slto_us` ("TLB invalidation IPI timeout"), and on the
-WSL2 host above even with `slto_us=2000000` ("Spinlock acquisition timed out", the other
-processor in Apple's USB interrupt handler). The guest's clock showed steps of up to 0.7 s with
+(`-device virtio-vga-gl,ioeventfd=on`), Snow Leopard guests hung on two hosts: on the Proxmox
+host (without `slto_us`) right after an OpenArena run ("TLB invalidation IPI timeout"), and on
+the WSL2 host above during an OpenArena run even with `slto_us=2000000` ("Spinlock acquisition
+timed out", the other processor in Apple's USB interrupt handler). The guest's clock showed steps of up to 0.7 s with
 it on and under 0.1 s with it off. It did run Cinebench faster on the Proxmox host (41 to 47
 frames/s against 38 to 39), but leave it off for Snow Leopard; the release's numbers were all
 measured without it. The Windows guests use it without this problem.

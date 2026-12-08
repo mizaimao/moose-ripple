@@ -72,9 +72,8 @@ Where you write QEMU's arguments yourself, give the card `ioeventfd=on`
 (`-device virtio-vga-gl,ioeventfd=on`) for the Windows guests: a notification from the guest then
 returns at once instead of waiting for QEMU, which leaves it off by default. Measured with KVM
 in 3DMark03: 5 to 7% in the CPU tests on Windows XP, about 2% on Windows 98; not measured on
-Vista and 7, nor under emulation without KVM. Leave it off for Snow Leopard: there it stalled a
-guest processor long enough to panic the guest
-([docs/install.md](docs/install.md#plain-qemu)).
+Vista and 7, nor under emulation without KVM. Leave it off for Snow Leopard: there it hung the guest
+on two hosts ([docs/install.md](docs/install.md#plain-qemu)).
 
 ## Snow Leopard
 

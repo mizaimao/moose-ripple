@@ -108,11 +108,11 @@ qemu-system-x86_64 \
   -netdev user,id=net0 -device e1000,netdev=net0
 ```
 
-Leave `ioeventfd` off (the device's default) for Snow Leopard. On Snow Leopard, `ioeventfd=on` on
-the display device stalled a guest processor long enough to panic the guest on two hosts (a
-Proxmox host and a Windows 11 host through WSL2, December 2026), even with `slto_us`. Every Snow
-Leopard number in this repository was measured with it off. The Windows guests' guides recommend
-it for those guests. Details: [KI-22](known-issues.md).
+On Snow Leopard, `ioeventfd=on` on the display device hung the guest on two hosts (8 Dec): one
+guest stalled right after an OpenArena run, and on the second host the guest panicked during one
+even with `slto_us` set. Leave it off (the device's default); every Snow Leopard number in this
+repository was measured without it. The Windows guests' guides recommend it for those guests.
+Details: [KI-22](known-issues.md).
 
 `-display gtk,gl=on` works too, but with display scaling above 100% (WSLg on a 4K screen, for
 example) its pointer lands away from where you click. Proxmox uses `-display egl-headless,gl=core`
