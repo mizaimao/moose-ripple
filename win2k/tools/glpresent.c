@@ -135,6 +135,17 @@ int main(int argc, char **argv)
     renderer = (const char *)glGetString(GL_RENDERER);
     printf("GLP begin mode=%s shape=%s view=%s %dx%d renderer=%s\n", mode, argv[1],
         argc == 3 ? argv[2] : "hidden", width, height, renderer ? renderer : "(none)");
+    {   /* what a program sees: the context a plain wglCreateContext gives */
+        const char *version = (const char *)glGetString(GL_VERSION);
+        const char *vendor = (const char *)glGetString(GL_VENDOR);
+        const char *glsl = (const char *)glGetString(0x8B8C);   /* GL_SHADING_LANGUAGE_VERSION */
+        const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+        int count = 0;
+        const char *p;
+        for (p = ext; p && *p; ++p) if (*p == ' ' && p[1] && p[1] != ' ') ++count;
+        printf("GLP info vendor=%s version=%s glsl=%s extensions=%d\n", vendor ? vendor : "(none)",
+            version ? version : "(none)", glsl ? glsl : "(none)", ext && *ext ? count + 1 : 0);
+    }
     fflush(stdout);
     if (!renderer || !strstr(renderer, "virgl")) return 1;
     glViewport(0, 0, width, height);
