@@ -185,27 +185,35 @@ not measured on Vista, 7 and Snow Leopard, nor under emulation without KVM.
   processor and 512 MB under KVM), frames a second for each scene, next to a GeForce 9600 GT
   passed through to a Windows XP guest:
 
-  | 3DMark03 scene | GeForce 9600 GT | Core i9-9900K, Intel UHD 630 (2026-12-03) |
+  | 3DMark03 scene | GeForce 9600 GT | Core i9-9900K, Intel UHD 630, release 0.5.0 |
   |---|---:|---:|
-  | Game test 1 | 974.0 | 635.3 |
-  | Game test 2 | 290.6 | 245.7 |
-  | Game test 3 | 194.9 | 203.7 |
-  | Game test 4 | 163.1 | 224.1 |
-  | CPU test 1 (640x480) | 462.7 | 260.9 |
-  | CPU test 2 (640x480) | 101.4 | 45.5 |
-  | 3DMarks | 33348 | 31993 |
+  | Game test 1 | 974.0 | 720.1 |
+  | Game test 2 | 290.6 | 270.7 |
+  | Game test 3 | 194.9 | 225.9 |
+  | Game test 4 | 163.1 | 251.3 |
+  | CPU test 1 (640x480) | 462.7 | 384.7 |
+  | CPU test 2 (640x480) | 101.4 | 49.1 |
+  | 3DMarks | 33348 | 35634 |
 
-  Conditions: one run, the guest alone on the host, `ioeventfd=on` on the device, the host
-  GPU's lowest clock raised to 1200 MHz and the processor governor at performance. How it was
-  checked: the guest's clock against the host's over the run (516.83 of 516.87 seconds); the
-  driver's count of draws, clears and states it had to leave out (none); the driver's frame
-  counts against 3DMark's; and a second run of the same driver with a picture every 12
-  seconds, each test showing its scene (31969 3DMarks). The card's guest had a different
-  virtual processor model and 2 GB. 3DMark 2001 SE was last measured on 27 November 2026,
-  before this work: 7220, where the card scores 53913.
+  Conditions: the published release 0.5.0, mean of five runs, each on a fresh boot (3DMarks
+  35597 to 35726), 8 December 2026; the guest alone on the host, `ioeventfd=on` on the device,
+  QEMU's D-Bus display, the host GPU's lowest clock raised to 1200 MHz and the processor
+  governor at performance. How it was checked: the guest's clock against the host's over each
+  run (within 1 percent, else the run fails); the driver's frame counts against 3DMark's; every
+  3DMark03 test's picture against Microsoft's reference rasterizer, and the two CPU tests,
+  frame by frame, against pictures saved from the card. The card's guest had a different
+  virtual processor model and 2 GB. 3DMark 2001 SE on the same host: 44497 (mean of three,
+  44185 to 44666), where the card scores 53913.
+
+  On a second host (Core i9-10900K, GeForce RTX 3090, QEMU 10.0.13, virglrenderer 1.1.0, the
+  guest with QEMU's `host` processor model) 3DMark03 scores 55786 (mean of three, 55531 to
+  56119), and one boot ran 3DMark03, 3DMark05, 3DMark 2001 SE and the Quake III demo six times
+  in a row (2 h 38 min) with no slowdown, driver error or crash: 3DMark03 between 54987 and
+  55848 in every round.
 - **Not yet:** speed where the guest's one processor is the limit (game test 1 and the CPU
-  tests reach 45 to 65 percent of the card), shader model 3.0, wireframe drawing, and desktops
-  that need more than 8 MB of video memory (1920x1080 at 32 bits).
+  tests reach 48 to 83 percent of the card), Call of Duty 2 (its demo stops at start-up:
+  "Video card or driver doesn't support alpha blending"), shader model 3.0, wireframe drawing,
+  and desktops that need more than 8 MB of video memory (1920x1080 at 32 bits).
 
 Everything in detail, and how to install it: [docs/win2k/install.md](docs/win2k/install.md).
 
