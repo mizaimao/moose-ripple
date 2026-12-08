@@ -118,20 +118,22 @@ The test machine is a Proxmox VE 8.4 host with an Intel Core i9-9900K and its bu
 Graphics 630. The guest runs at 1280x800 with 4 virtual CPUs. The software rendering column is
 the same VM with moose-ripple's kernel driver loaded but its OpenGL driver and Quartz Extreme
 switched off (booted without `ripple_gl=1 ripple_qe=1`), so Apple's software renderer draws,
-also at 1280x800. The moose-ripple column is release 0.6.3, measured on 8 December 2026 on QEMU's D-Bus
-display (which does not read frames back), 3 fresh boots per figure; the other two columns are
-from November 2026. The GeForce 9600 GT column is the same Snow Leopard
-install with a real GeForce 9600 GT passed through to it, running Apple's own NVIDIA driver at
-1920x1080 (its monitor has no 1280x800 mode), so each of its screens has about twice as many
-pixels.
+also at 1280x800. The moose-ripple column is release 0.6.3, measured on 8 December 2026 on
+QEMU's D-Bus display (which does not read frames back), 3 fresh boots per figure. The software
+column's Arabesque and Angry Birds Rio rows are release 0.6.3 too (8 December 2026, the same
+setup); its other rows and the GeForce 9600 GT column are from November 2026. The Dashboard and
+Exposé rows are all from November, taken the same way. The GeForce 9600 GT column is the same
+Snow Leopard install with a real GeForce 9600 GT passed through to it, running Apple's own NVIDIA
+driver at 1920x1080 (its monitor has no 1280x800 mode), so each of its screens has about twice as
+many pixels.
 
 | | Software rendering | moose-ripple | GeForce 9600 GT |
 |---|---|---|---|
-| Quartz Composer (Arabesque) | doesn't start | 60 frames/s | 58 frames/s |
-| Angry Birds Rio | doesn't start (needs OpenGL 2.0) | 60 frames/s | 60 frames/s |
+| Quartz Composer (Arabesque) | starts, draws nothing | 60 frames/s | 58 frames/s |
+| Angry Birds Rio | starts, draws nothing (needs OpenGL 2.0) | 60 frames/s | 60 frames/s |
 | Flurry screen saver | 29 frames/s, 66% of a CPU | 30 frames/s, 3-4% of a CPU | 30 frames/s, 2% of a CPU |
-| Dashboard animation, screens per second | 7.4-7.9 | 21.3-23.4 | 10.8-11.9 (1920x1080) |
-| Exposé animation, screens per second | 3.6-5.3 | 17.6-19.0 | 7.4-10.5 (1920x1080) |
+| Dashboard animation, screens per second | 7.4-7.9 | 14.3-16.9 | 10.8-11.9 (1920x1080) |
+| Exposé animation, screens per second | 3.6-5.3 | 8.8-14.7 | 7.4-10.5 (1920x1080) |
 
 - Screens per second is the mean of WindowServer's own frame meter (the one in Quartz Debug),
   counted in full screens' worth of pixels.
@@ -146,6 +148,9 @@ pixels.
   330 frames/s (328-336 in three boots), and at about 265 with the Dock drawn over its window
   (measured earlier). On Proxmox's own display (egl-headless with its VNC console), which reads
   every frame back, Cinebench gets 36-41 frames/s and OpenArena about 300 (8 December 2026).
+  With software rendering (the setup above), Cinebench starts but gives no score, and
+  OpenArena's timedemo runs at 7.8-7.9 frames/s (three runs, 8 December 2026). No screen
+  captures were written during those OpenArena runs, so their picture was not checked.
 - Video: Snow Leopard's Welcome movie (H.264, 1008x630, 24 frames/s) plays at its full
   24 frames/s in QuickTime Player with moose-ripple, on the Proxmox host and in UTM. With
   software rendering the same UTM guest gets about a tenth of the pixels to the screen (2.4
