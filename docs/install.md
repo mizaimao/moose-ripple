@@ -113,8 +113,8 @@ qemu-system-x86_64 \
 
 `ioeventfd=on` on the display device lets a notification from the guest return at once instead
 of waiting for QEMU; the device's default is off. It is in every QEMU line we recommend: with
-our Windows drivers on the same device it is worth 5 to 7% in 3DMark03's CPU tests on XP and
-about 2% on Windows 98 (KVM). On a Windows 11 host under WSL2 (Mesa's Direct3D 12 driver) it
+our Windows drivers on the same device it is worth 15 to 21% in 3DMark03's CPU tests on XP
+(release 0.5.0) and about 2% on Windows 98 (KVM). On a Windows 11 host under WSL2 (Mesa's Direct3D 12 driver) it
 matters far more: XP's 3DMark03 went from 13,329 to 25,498 with it (issue 443), because there
 every wait for QEMU's main thread is long (see "The clock chip's ports while QEMU draws" in
 docs/win2k/development.md). Under Snow Leopard its gain is not measured. Proxmox's
