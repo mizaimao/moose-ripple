@@ -32,9 +32,11 @@ Not yet
 
 Install
 1. Start the guest with a virtio-vga-gl device and a display with OpenGL
-   (for example -device virtio-vga-gl -display gtk,gl=on, or sdl,gl=on),
-   and with the clock option -rtc base=localtime,driftfix=slew: without
-   driftfix=slew a guest that draws a heavy scene loses time, and
+   (for example -device virtio-vga-gl,ioeventfd=on -display gtk,gl=on,
+   or sdl,gl=on), and with the clock option
+   -rtc base=localtime,driftfix=slew. ioeventfd=on lets the driver signal
+   the device without waiting for QEMU's main lock, held while QEMU draws;
+   without driftfix=slew a guest that draws a heavy scene loses time, and
    benchmarks print scores that are too high.
 2. Copy all files of this package to a folder in the guest.
 3. Device Manager, Display adapters, the adapter's Properties, Driver,
