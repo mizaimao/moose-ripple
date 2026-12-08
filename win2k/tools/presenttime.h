@@ -75,6 +75,42 @@ static void pt_clock_hooks(void)
     }
 }
 
+/* D9TRACE_FRAMES=1: also keep each present's raw time-stamp counter and its draw count, and write them
+ * to frames.log when the stretch ends: "FTSTRETCH n count tsc_per_s", then one line per present,
+ * "tsc(16 hex digits) draws". Under KVM the guest's counter is the host's plus a fixed offset, so these
+ * can be set against host traces taken with the x86-tsc clock. At most PT_FRAMES presents a stretch. */
+#define PT_FRAMES 32768
+static BOOL ptFrames;
+static ULONG ptFrameCount;
+static ULONGLONG ptFrameTsc[PT_FRAMES];
+static USHORT ptFrameDraws[PT_FRAMES];
+
+static void pt_write_frames(ULONG stretch, LONGLONG perSecond)
+{
+    static char buf[65536];
+    ULONG i, n;
+    HANDLE f;
+    DWORD done;
+    if (!ptFrames || !ptFrameCount) return;
+    f = CreateFileA("frames.log", FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    n = wsprintfA(buf, "FTSTRETCH %lu %lu %lu\r\n", stretch, ptFrameCount, (ULONG)perSecond);
+    for (i = 0; i < ptFrameCount; ++i) {
+        if (n > sizeof(buf) - 64) { WriteFile(f, buf, n, &done, NULL); n = 0; }
+        n += wsprintfA(buf + n, "%08lx%08lx %u\r\n", (ULONG)(ptFrameTsc[i] >> 32), (ULONG)ptFrameTsc[i], ptFrameDraws[i]);
+    }
+    WriteFile(f, buf, n, &done, NULL);
+    CloseHandle(f);
+    ptFrameCount = 0;
+}
+
+static void pt_keep_frame(LARGE_INTEGER now, ULONG draws)
+{
+    if (!ptFrames || ptFrameCount >= PT_FRAMES) return;
+    ptFrameTsc[ptFrameCount] = (ULONGLONG)now.QuadPart;
+    ptFrameDraws[ptFrameCount++] = (USHORT)(draws < 65535 ? draws : 65535);
+}
+
 static void pt_write(const char *text)
 {
     HANDLE f = CreateFileA("presents.log", FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS,
@@ -125,6 +161,7 @@ static void pt_end_stretch(void)
                   (ULONG)(ptClock[1] - ptClockStart[1]), (ULONG)(ptClock[2] - ptClockStart[2]));
     }
     pt_write(line);
+    pt_write_frames(pt.stretch, freq);
     ++pt.stretch;
     pt.running = FALSE;
 }
@@ -150,20 +187,24 @@ static void pt_present(void)
     LARGE_INTEGER now;
     LONGLONG dt;
     BOOL light;
+    ULONG frameDraws;
     if (!ptLockMade || !pt.second.QuadPart) return;
     now.QuadPart = (LONGLONG)__rdtsc();
     EnterCriticalSection(&ptLock);
     light = pt.frameDraws < PT_SCENE_DRAWS;
+    frameDraws = pt.frameDraws;
     pt.draws += pt.frameDraws;
     pt.frameDraws = 0;
     dt = now.QuadPart - pt.last.QuadPart;
     if (!pt.running || dt < 0 || dt >= 2 * pt.second.QuadPart) {
         pt_end_stretch();
         pt_begin(now);
+        pt_keep_frame(now, frameDraws);
         LeaveCriticalSection(&ptLock);
         return;
     }
     ++pt.presents;
+    pt_keep_frame(now, frameDraws);
     if (light || pt.lastLight) ++pt.lights;
     else {
         ULONG place = (ULONG)(dt * 10000 / pt.second.QuadPart);
@@ -195,6 +236,10 @@ static void pt_attach(void)
     InitializeCriticalSection(&ptLock);
     ptLockMade = TRUE;
     pt_clock_hooks();
+    {
+        char value[8];
+        ptFrames = GetEnvironmentVariableA("D9TRACE_FRAMES", value, sizeof(value)) && value[0] == '1';
+    }
     /* the time-stamp counter's rate, over 50 ms of the performance counter */
     if (!QueryPerformanceFrequency(&frequency) || !frequency.QuadPart) return;
     QueryPerformanceCounter(&q0);
