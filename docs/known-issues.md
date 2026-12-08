@@ -443,7 +443,7 @@ needs it.
 
 **Workaround.** None. No program is known yet that needs it.
 
-## KI-20: No multisampling, and auxiliary buffers shared the drawable's depth buffer (fixed after 0.6.2)
+## KI-20: No multisampling, and auxiliary buffers shared the drawable's depth buffer (fixed in 0.6.3)
 
 GitHub issue: [#325](https://github.com/mizaimao/moose-ripple/issues/325). Found on 2026-11-27,
 fixed on 2026-12-04.
@@ -464,7 +464,7 @@ them. `gl-feature-check msaa` and `gl-feature-check auxdepth` check both.
 **Left.** `glReadPixels` of depth or stencil values while the read buffer is an auxiliary
 buffer with its own returns the drawable's values (counted as a skip; no program known).
 
-## KI-21: In UTM, Real Racing 2 can stay on a black screen at start (mostly fixed after 0.6.2)
+## KI-21: In UTM, Real Racing 2 can stay on a black screen at start (mostly fixed in 0.6.3)
 
 GitHub issue: [#342](https://github.com/mizaimao/moose-ripple/issues/342). Found on 2026-12-05.
 
@@ -479,7 +479,7 @@ isPlaying`). The game is 64-bit, so QuickTime plays the movie in its 32-bit help
 pbuffer data has its size one word earlier than a 64-bit one's, and the bundle read width 0.
 So the movie was never drawn and never ended.
 
-**Now (fixed after 0.6.2, PR #423).** The bundle reads 32-bit pbuffers right. The movie plays
+**Now (fixed in 0.6.3, PR #423).** The bundle reads 32-bit pbuffers right. The movie plays
 in real time: the helper decodes slower than that under emulation and drops frames, and the
 game reaches its menu about 2.5 minutes after start.
 
