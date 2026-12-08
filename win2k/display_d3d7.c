@@ -331,11 +331,11 @@ static DISPLAY *drawQueueDisplay;
 static RB2K_D7_BATCHSTATS batchStats;
 /* Phase times of transformed stream draws (development builds): the cycles since the last mark. */
 static LONGLONG tlLast;
-#if RB2K_DEVCHECKS
+#define TL_START() (tlLast = (LONGLONG)__builtin_ia32_rdtsc())
 #define TL_MARK(i) do { LONGLONG tlNow = (LONGLONG)__builtin_ia32_rdtsc(); batchStats.tlTicks[i] += tlNow - tlLast; tlLast = tlNow; } while (0)
 #else
+#define TL_START() ((void)0)
 #define TL_MARK(i) ((void)0)
-#endif
 #endif
 
 /* Time stamps in processor cycles: EngQueryPerformanceCounter reads the ACPI
@@ -3252,7 +3252,6 @@ static void ff_why(D7_CONTEXT *c, const PRIMS *p, ULONG per, BOOL sized, ULONG s
 
 static HRESULT shader_triangles(D7_CONTEXT *c, const PRIMS *p)
 {
-    LONGLONG tlEntry = (tlLast = (LONGLONG)__builtin_ia32_rdtsc());
     ULONG per = prim_per(p);   /* vertices a primitive has: 3, 2 for lines, 1 for points */
     DISPLAY *d = c->display;
     RB2K_D3D8_DRAW *draw = &c->draw8;
@@ -3270,7 +3269,9 @@ static HRESULT shader_triangles(D7_CONTEXT *c, const PRIMS *p)
     BOOL objectSpace;
     const BYTE *base;
     LONGLONG lo, hi;
-    HRESULT hr = render_surfaces(c, &s, &z);
+    HRESULT hr;
+    TL_START();
+    hr = render_surfaces(c, &s, &z);
     if (FAILED(hr)) return hr;
     if (hr != DD_OK) return DD_OK;      /* left out: see render_surfaces */
     if (!p->primitives) return DD_OK;
@@ -3411,7 +3412,6 @@ static HRESULT shader_triangles(D7_CONTEXT *c, const PRIMS *p)
         }
         if (take && ff_host_draw(c, p, draw, fields, &hr)) return hr;
     }
-    (void)tlEntry;
     TL_MARK(0);
     /* A draw stream_tl's placed table can take goes there with the highest index its stream
      * holds, and its indices are not read here first; it comes back when the table cannot draw
