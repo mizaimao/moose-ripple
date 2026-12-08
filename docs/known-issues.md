@@ -443,7 +443,7 @@ needs it.
 
 **Workaround.** None. No program is known yet that needs it.
 
-## KI-20: No multisampling, and auxiliary buffers shared the drawable's depth buffer (fixed after 0.6.2)
+## KI-20: No multisampling, and auxiliary buffers shared the drawable's depth buffer (fixed in 0.6.3)
 
 GitHub issue: [#325](https://github.com/mizaimao/moose-ripple/issues/325). Found on 2026-11-27,
 fixed on 2026-12-04.
@@ -464,7 +464,7 @@ them. `gl-feature-check msaa` and `gl-feature-check auxdepth` check both.
 **Left.** `glReadPixels` of depth or stencil values while the read buffer is an auxiliary
 buffer with its own returns the drawable's values (counted as a skip; no program known).
 
-## KI-21: In UTM, Real Racing 2 can stay on a black screen at start (mostly fixed after 0.6.2)
+## KI-21: In UTM, Real Racing 2 can stay on a black screen at start (mostly fixed in 0.6.3)
 
 GitHub issue: [#342](https://github.com/mizaimao/moose-ripple/issues/342). Found on 2026-12-05.
 
@@ -479,7 +479,7 @@ isPlaying`). The game is 64-bit, so QuickTime plays the movie in its 32-bit help
 pbuffer data has its size one word earlier than a 64-bit one's, and the bundle read width 0.
 So the movie was never drawn and never ended.
 
-**Now (fixed after 0.6.2, PR #423).** The bundle reads 32-bit pbuffers right. The movie plays
+**Now (fixed in 0.6.3, PR #423).** The bundle reads 32-bit pbuffers right. The movie plays
 in real time: the helper decodes slower than that under emulation and drops frames, and the
 game reaches its menu about 2.5 minutes after start.
 
@@ -551,3 +551,12 @@ ripple_gl=1 ripple_qe=1 ripple_hwcursor=1`; KI-5's 4000000 is no longer set ther
 host GPUs keep the stalls short enough. A Windows host through WSL2 (Mesa's Direct3D 12 driver,
 GeForce RTX 4090) did: a guest without the flag panicked "Unresponsive processor" in Cinebench
 on 2026-12-07, and with `slto_us=2000000` it did not panic again.
+
+**`ioeventfd=on` makes it worse (2026-12-08).** With `ioeventfd=on` on the display device
+(`-device virtio-vga-gl,ioeventfd=on`), Snow Leopard guests hung on two hosts: on the Proxmox
+host (without `slto_us`) right after an OpenArena run ("TLB invalidation IPI timeout"), and on
+the WSL2 host above during an OpenArena run even with `slto_us=2000000` ("Spinlock acquisition
+timed out", the other processor in Apple's USB interrupt handler). The guest's clock showed steps of up to 0.7 s with
+it on and under 0.1 s with it off. It did run Cinebench faster on the Proxmox host (41 to 47
+frames/s against 38 to 39), but leave it off for Snow Leopard; the release's numbers were all
+measured without it. The Windows guests use it without this problem.

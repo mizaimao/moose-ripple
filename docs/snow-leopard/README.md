@@ -116,7 +116,9 @@ How to set up each: [docs/install.md](../install.md#2-set-up-the-vm).
 
 The test machine is a Proxmox VE 8.4 host with an Intel Core i9-9900K and its built-in Intel UHD
 Graphics 630. The guest runs at 1280x800 with 4 virtual CPUs. The software rendering column is
-the same VM booted without moose-ripple. The GeForce 9600 GT column is the same Snow Leopard
+the same VM with moose-ripple's kernel driver loaded but its OpenGL driver and Quartz Extreme
+switched off (booted without `ripple_gl=1 ripple_qe=1`), so Apple's software renderer draws,
+also at 1280x800. The GeForce 9600 GT column is the same Snow Leopard
 install with a real GeForce 9600 GT passed through to it, running Apple's own NVIDIA driver at
 1920x1080 (its monitor has no 1280x800 mode), so each of its screens has about twice as many
 pixels.

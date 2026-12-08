@@ -69,10 +69,11 @@ The parts on each guest:
 | Windows Vista and 7 | `viogpu_d3d10.dll` (Direct3D 9 and 10, Mesa) and `viogpu_wgl.dll` (OpenGL, Mesa) | `viogpu3d.sys`, a WDDM driver |
 
 Where you write QEMU's arguments yourself, give the card `ioeventfd=on`
-(`-device virtio-vga-gl,ioeventfd=on`), for every guest: a notification from the guest then
+(`-device virtio-vga-gl,ioeventfd=on`) for the Windows guests: a notification from the guest then
 returns at once instead of waiting for QEMU, which leaves it off by default. Measured with KVM
 in 3DMark03: 5 to 7% in the CPU tests on Windows XP, about 2% on Windows 98; not measured on
-Vista, 7 and Snow Leopard, nor under emulation without KVM.
+Vista and 7, nor under emulation without KVM. Leave it off for Snow Leopard: there it hung the guest
+on two hosts ([docs/install.md](docs/install.md#plain-qemu)).
 
 ## Snow Leopard
 
