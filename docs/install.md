@@ -352,7 +352,12 @@ The boot flags:
 | `ripple_hwcursor=1` | optional: the pointer as a hardware cursor. QEMU's own window then draws it without lag; VNC consoles draw their own. |
 
 The flags are kept in the VM's UEFI variables (Proxmox's efidisk, or the VARS file with plain
-QEMU), so they survive restarts.
+QEMU), so they survive restarts. They live there and not on the disk: a copy of the VM that gets
+fresh variables (a new efidisk, or a new copy of `OVMF_VARS`) boots with OpenCore's default
+flags only. The kext still loads and the screen comes up, but without `ripple_gl=1 ripple_qe=1`
+WindowServer and every program fall back to Apple's software renderer (`gl-feature-check
+strings` prints "ours: no context"). Copy the VARS file with the disks, or run `install.sh`
+again, or set the flags with `sudo nvram boot-args="..."` and restart.
 
 With Chameleon there are no UEFI variables, so what `install.sh` sets with `nvram` is gone after
 the restart. Put the flags in the Kernel Flags of `/Extra/org.chameleon.Boot.plist` on the Snow
