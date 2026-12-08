@@ -303,6 +303,99 @@ static int hooks(void)
     return mode;
 }
 
+/* Device life (#453): each Release with the count left, Reset, the cooperative level when it is not
+ * D3D_OK, the texture memory left after creation, and every failed surface or buffer creation. */
+static ULONG (WINAPI *realRelease)(IDirect3DDevice9 *);
+static HRESULT (WINAPI *realReset)(IDirect3DDevice9 *, D3DPRESENT_PARAMETERS *);
+static HRESULT (WINAPI *realTestCoop)(IDirect3DDevice9 *);
+static HRESULT (WINAPI *realCreateRT)(IDirect3DDevice9 *, UINT, UINT, D3DFORMAT, D3DMULTISAMPLE_TYPE, DWORD, BOOL,
+                                     IDirect3DSurface9 **, HANDLE *);
+static HRESULT (WINAPI *realCreateDS)(IDirect3DDevice9 *, UINT, UINT, D3DFORMAT, D3DMULTISAMPLE_TYPE, DWORD, BOOL,
+                                     IDirect3DSurface9 **, HANDLE *);
+static HRESULT (WINAPI *realCreateVB)(IDirect3DDevice9 *, UINT, DWORD, DWORD, D3DPOOL, IDirect3DVertexBuffer9 **, HANDLE *);
+static HRESULT (WINAPI *realCreateIB)(IDirect3DDevice9 *, UINT, DWORD, D3DFORMAT, D3DPOOL, IDirect3DIndexBuffer9 **, HANDLE *);
+
+static ULONG WINAPI device_release(IDirect3DDevice9 *device)
+{
+    char line[64];
+    ULONG n = realRelease(device);
+    if (n < 4) { wsprintfA(line, "Device Release -> %lu\r\n", n); say(line); }
+    return n;
+}
+
+static HRESULT WINAPI device_reset(IDirect3DDevice9 *device, D3DPRESENT_PARAMETERS *params)
+{
+    char line[64];
+    HRESULT hr;
+    say_present("reset", params);
+    hr = realReset(device, params);
+    wsprintfA(line, "Reset -> 0x%08lx\r\n", (DWORD)hr);
+    say(line);
+    return hr;
+}
+
+static HRESULT WINAPI device_test_coop(IDirect3DDevice9 *device)
+{
+    static HRESULT last;
+    HRESULT hr = realTestCoop(device);
+    if (hr != last) {
+        char line[64];
+        wsprintfA(line, "TestCooperativeLevel -> 0x%08lx\r\n", (DWORD)hr);
+        say(line);
+        last = hr;
+    }
+    return hr;
+}
+
+static HRESULT WINAPI create_rt(IDirect3DDevice9 *device, UINT w, UINT h, D3DFORMAT f, D3DMULTISAMPLE_TYPE ms, DWORD q,
+                                BOOL lockable, IDirect3DSurface9 **s, HANDLE *share)
+{
+    HRESULT hr = realCreateRT(device, w, h, f, ms, q, lockable, s, share);
+    if (FAILED(hr)) {
+        char line[128];
+        wsprintfA(line, "CreateRenderTarget %ux%u format=%lu ms=%d -> 0x%08lx\r\n", w, h, (DWORD)f, (int)ms, (DWORD)hr);
+        say(line);
+    }
+    return hr;
+}
+
+static HRESULT WINAPI create_ds(IDirect3DDevice9 *device, UINT w, UINT h, D3DFORMAT f, D3DMULTISAMPLE_TYPE ms, DWORD q,
+                                BOOL discard, IDirect3DSurface9 **s, HANDLE *share)
+{
+    HRESULT hr = realCreateDS(device, w, h, f, ms, q, discard, s, share);
+    if (FAILED(hr)) {
+        char line[128];
+        wsprintfA(line, "CreateDepthStencilSurface %ux%u format=%lu ms=%d -> 0x%08lx\r\n", w, h, (DWORD)f, (int)ms,
+                  (DWORD)hr);
+        say(line);
+    }
+    return hr;
+}
+
+static HRESULT WINAPI create_vb(IDirect3DDevice9 *device, UINT len, DWORD usage, DWORD fvf, D3DPOOL pool,
+                                IDirect3DVertexBuffer9 **b, HANDLE *share)
+{
+    HRESULT hr = realCreateVB(device, len, usage, fvf, pool, b, share);
+    if (FAILED(hr)) {
+        char line[128];
+        wsprintfA(line, "CreateVertexBuffer %u usage=0x%lx pool=%d -> 0x%08lx\r\n", len, usage, (int)pool, (DWORD)hr);
+        say(line);
+    }
+    return hr;
+}
+
+static HRESULT WINAPI create_ib(IDirect3DDevice9 *device, UINT len, DWORD usage, D3DFORMAT f, D3DPOOL pool,
+                                IDirect3DIndexBuffer9 **b, HANDLE *share)
+{
+    HRESULT hr = realCreateIB(device, len, usage, f, pool, b, share);
+    if (FAILED(hr)) {
+        char line[128];
+        wsprintfA(line, "CreateIndexBuffer %u usage=0x%lx pool=%d -> 0x%08lx\r\n", len, usage, (int)pool, (DWORD)hr);
+        say(line);
+    }
+    return hr;
+}
+
 static HRESULT WINAPI create_device(IDirect3D9 *d3d, UINT adapter, D3DDEVTYPE type, HWND window, DWORD flags,
                                     D3DPRESENT_PARAMETERS *params, IDirect3DDevice9 **device)
 {
@@ -327,6 +420,15 @@ static HRESULT WINAPI create_device(IDirect3D9 *d3d, UINT adapter, D3DDEVTYPE ty
     }
     if (SUCCEEDED(hr) && *device) {
         IDirect3DDevice9Vtbl *v = (*device)->lpVtbl;
+        wsprintfA(line, "  texture memory left %u\r\n", v->GetAvailableTextureMem(*device));
+        say(line);
+        patch((void **)&v->Release, (void *)device_release, (void **)&realRelease);
+        patch((void **)&v->Reset, (void *)device_reset, (void **)&realReset);
+        patch((void **)&v->TestCooperativeLevel, (void *)device_test_coop, (void **)&realTestCoop);
+        patch((void **)&v->CreateRenderTarget, (void *)create_rt, (void **)&realCreateRT);
+        patch((void **)&v->CreateDepthStencilSurface, (void *)create_ds, (void **)&realCreateDS);
+        patch((void **)&v->CreateVertexBuffer, (void *)create_vb, (void **)&realCreateVB);
+        patch((void **)&v->CreateIndexBuffer, (void *)create_ib, (void **)&realCreateIB);
         patch((void **)&v->CreateTexture, (void *)create_texture, (void **)&realCreateTexture);
         patch((void **)&v->CreateVolumeTexture, (void *)create_volume, (void **)&realCreateVolume);
         patch((void **)&v->CreateCubeTexture, (void *)create_cube, (void **)&realCreateCube);
