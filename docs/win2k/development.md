@@ -2541,6 +2541,20 @@ This is not something the display driver can change. For its size, the same gues
 of Fury at 739 and 744 frames a second against 666, CPU test 1 at 311 and 315 against 297,
 CPU test 2 at 50.6 against 47.3. That HAL is not a recommendation: the guest's clock lost 3%
 of the time in the heavier game tests under it, which also makes their scores read too high.
+On a Windows 11 host under WSL2 (Mesa's Direct3D 12 driver on an RTX 4090, QEMU 8.2, issue 443)
+the same waits are what holds XP back. QEMU's main thread spends most of its processor time in
+NVIDIA's Direct3D 12 user-mode driver and the WSL graphics kernel calls, and it also sleeps
+holding the lock in calls that go to the Windows host and wait for its answer: two or more budget queries
+per command batch from Mesa's residency code (`d3d12_process_batch_residency`) and waits on
+fences. With the display device's `ioeventfd` off (the default), the guest processor ran only 23
+to 33% of the time in every 3DMark03 test, even CPU test 2 (9.7 frames a second against about
+50 on the rig): 4,079 of its 4,080 sleeps in a 10 s sample of CPU test 2 were waits for that lock,
+from the clock ports and from the display device's notify write. `ioeventfd=on` takes the notify
+out of the lock and nearly doubled the run (3DMark03 13,329 to 25,498; Wings of Fury 157 to 214
+frames a second, Troll's Lair 111 to 226); the clock-port waits stay. Mesa's software renderer
+instead of Direct3D 12 does not help: it draws on the same thread under the same lock (CPU
+test 2 at 8.6 frames a second). What is left is the host's cost per drawing call while QEMU holds
+its lock, not something the guest driver can remove.
 The trace scripts must print when each trace was taken: an earlier set of "per scene" traces
 was in fact taken during loading, and the counts first written here were wrong.
 
