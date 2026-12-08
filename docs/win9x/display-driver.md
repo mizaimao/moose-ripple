@@ -196,7 +196,7 @@ DirectDraw and Direct3D driver; these four `build.sh` makes, in `build/win9x/`) 
   (`-device virtio-vga-gl,ioeventfd=on`): a notification then returns at once instead of waiting
   for QEMU, which leaves it off by default. Measured on Windows 98 with KVM: about 2% in
   3DMark03's CPU tests (262.2 to 267.5 and 41.6 to 42.3 fps, see "Trips to the host that only
-  cost time"); on XP with the same device 5 to 7%. Not measured under emulation without KVM (UTM).
+  cost time"); on XP with the same device 15 to 21% (release 0.5.0). Not measured under emulation without KVM (UTM).
   With it the mini-VDD also stops waiting for each display update: 3DMark03 30,236 to 31,706 on
   the reference host (see "The display update is not waited for").
 - **The guest's processor: Pentium II or newer** (QEMU's `-cpu pentium2`, `pentium3` or later).

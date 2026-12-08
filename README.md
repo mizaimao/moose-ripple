@@ -174,8 +174,8 @@ OpenGL, drawn by the host GPU. Its releases are tagged `win2k-vX.Y.Z`.
 Where you write QEMU's arguments yourself, give the device `ioeventfd=on`
 (`-device virtio-vga-gl,ioeventfd=on`), for every guest: a notification from the guest then
 returns at once instead of waiting for QEMU, which leaves it off by default. Measured with KVM
-in 3DMark03: 5 to 7% in the CPU tests on Windows XP, about 2% on Windows 98; not measured on
-Vista, 7 and Snow Leopard, nor under emulation without KVM.
+in 3DMark03: 15 to 21% in the CPU tests on Windows XP (release 0.5.0), about 2% on Windows 98;
+not measured on Vista, 7 and Snow Leopard, nor under emulation without KVM.
 
 - **Works:** Direct3D 7 with hardware transform and lighting; Direct3D 8 and 9 with pixel
   shaders up to 2.0 and vertex shaders on the host GPU. 3DMark 2001 SE, 3DMark03 and 3DMark05
