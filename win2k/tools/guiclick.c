@@ -1,7 +1,7 @@
 /* Press through a program's dialogs without a person, for installing test
  * programs in a test machine and for starting benchmarks from a script.
  *
- *   guiclick <seconds> [-press text]... [-check text]... [-dismiss text]... [-close text]... [-until text]
+ *   guiclick <seconds> [-press text]... [-check text]... [-dismiss text]... [-close text]... [-ignore text]... [-until text]
  *            [-fill file] [-pick N=K]... [-set N=text]... [-debug] <program> [arguments]
  *
  * Every visible top-level window other than the shell's is reported when
@@ -17,6 +17,8 @@
  *   - a window showing a -dismiss text has its first enabled push button
  *     pressed, whatever its label (owner-drawn buttons often have none).
  *   - a window showing a -close text is asked to close.
+ *   - a top window whose title contains an -ignore text is left alone entirely (a monitoring
+ *     tool such as GPU-Z, a dialog with a Close button, running beside the benchmark).
  *   - "-press #N" presses the enabled button whose control ID is N, owner-drawn
  *     or not; buttons are reported with their IDs and places for this.
  *   - "-press @Title#N" does the same only in a window whose title contains Title.
@@ -49,6 +51,8 @@
 #define MaxNames 8
 #define MaxWindows 64
 static const char *press[MaxNames + 16], *checks[MaxNames], *dismiss[MaxNames], *closes[MaxNames], *until;
+static const char *ignores[MaxNames];
+static int ignoreCount;
 static int pressCount, checkCount, dismissCount, closeCount, userPress, pressed[MaxNames];
 static DWORD untilSeen;
 static DWORD shellPid, selfPid;
@@ -473,6 +477,10 @@ static BOOL CALLBACK top(HWND w, LPARAM arg)
     GetWindowTextA(w, title, sizeof(title));
     GetClassNameA(w, name, sizeof(name));
     if (!lstrcmpA(name, "Shell_TrayWnd") || !lstrcmpA(name, "Progman") || !lstrcmpA(name, "ConsoleWindowClass")) return TRUE;
+    {
+        int k;
+        for (k = 0; k < ignoreCount; ++k) if (title[0] && contains(title, ignores[k])) return TRUE;
+    }
     /* Only a window the user could close: one that a modal dialog has disabled waits its turn.
      * 3DMark03 never ends when its main window is closed under its result dialogs (its dialog
      * loop takes the quit message and does not pass it on), and whether that happened was a
@@ -733,6 +741,7 @@ int main(void)
         else if (!lstrcmpA(w, "-until")) until = word(&command);
         else if (!lstrcmpA(w, "-dismiss") && dismissCount < MaxNames) dismiss[dismissCount++] = word(&command);
         else if (!lstrcmpA(w, "-close") && closeCount < MaxNames) closes[closeCount++] = word(&command);
+        else if (!lstrcmpA(w, "-ignore") && ignoreCount < MaxNames) ignores[ignoreCount++] = word(&command);
         else if (!lstrcmpA(w, "-fill")) load_fills(word(&command));
         else if (!lstrcmpA(w, "-pick") && pickCount < 8) {
             char *v = word(&command);
