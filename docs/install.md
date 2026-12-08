@@ -313,7 +313,7 @@ doesn't match. Otherwise it does what you would do by hand:
 4. Rebuilds the kext cache with `kextcache -system-mkext`, run from `/` (from a folder on a CD
    it fails with "Couldn't lock").
 5. Turns sleep off (`pmset -a sleep 0 displaysleep 0 disksleep 0`).
-6. Adds `npci=0x2000 ripple_gl=1 ripple_qe=1` to the boot flags with `nvram boot-args`,
+6. Adds `npci=0x2000 ripple_gl=1 ripple_qe=1 slto_us=2000000` to the boot flags with `nvram boot-args`,
    keeping the flags already there except `-s` (left over from single-user mode, it would make
    every boot single-user).
 
@@ -348,7 +348,7 @@ The boot flags:
 | `ripple_gl=1` | OpenGL through moose-ripple. Without it the kext only drives the display (any resolution, no 3D). |
 | `ripple_qe=1` | Quartz Extreme. Needs `ripple_gl=1`. |
 | `-v` | text instead of the grey Apple screen while booting. Optional. |
-| `slto_us=4000000` | optional: add it if you take snapshots of the running VM ([KI-5](known-issues.md)). |
+| `slto_us=2000000` | gives the guest's processors 2 s instead of 250 ms to answer each other, so a busy host can't panic the guest ([KI-22](known-issues.md)). `install.sh` sets it and keeps a larger value. Use `slto_us=4000000` if you take snapshots of the running VM ([KI-5](known-issues.md)). |
 | `ripple_hwcursor=1` | optional: the pointer as a hardware cursor. QEMU's own window then draws it without lag; VNC consoles draw their own. |
 
 The flags are kept in the VM's UEFI variables (Proxmox's efidisk, or the VARS file with plain
@@ -360,7 +360,7 @@ Leopard disk instead. Chameleon reads that file even when it starts from its CD,
 Flags take the place of the CD's own (`npci=0x2000 -v`), so keep `npci=0x2000` in it:
 
 ```
-sudo /usr/libexec/PlistBuddy -c 'Add :"Kernel Flags" string "npci=0x2000 -v ripple_gl=1 ripple_qe=1"' /Extra/org.chameleon.Boot.plist
+sudo /usr/libexec/PlistBuddy -c 'Add :"Kernel Flags" string "npci=0x2000 -v ripple_gl=1 ripple_qe=1 slto_us=2000000"' /Extra/org.chameleon.Boot.plist
 ```
 
 (Use `Set` instead of `Add` if the file already has Kernel Flags.) For a single boot, type

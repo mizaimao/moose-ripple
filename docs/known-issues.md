@@ -512,3 +512,40 @@ there are short silent holes: 6 holes of 66 to 469 ms in 2.5 s (another run: 8 o
 350 ms).
 The stutter reported in #342 was with UTM's USB audio device and Core Audio, which this check doesn't
 cover.
+
+## KI-22: A busy host can panic the guest ("TLB invalidation IPI timeout", "Unresponsive processor")
+
+GitHub issue: [#440](https://github.com/mizaimao/moose-ripple/issues/440). Found on 2026-12-07, after earlier panics of the same kind on
+2026-11-27 and 2026-12-04.
+
+**Symptom.** On a host with a slower GPU (an Intel Iris Xe laptop, Fedora's QEMU), Cinebench
+R11.5's OpenGL test panicked the guest within about a minute of starting: `TLB invalidation IPI
+timeout: CPU(s) failed to respond to interrupts` or `Unresponsive processor`. The backtrace names
+whatever the panicking processor happened to run (our kext once, Apple's USB driver once), so it
+does not point at the cause. The guest looks hung: all its processors spin in
+`mp_rendezvous_action` or `mp_kdp_wait`, and the panic report shows at the next boot.
+
+**Cause.** QEMU runs virgl's commands on its main-loop thread, which holds QEMU's big lock and
+waits on the host's GL driver while it works, for example while the host compiles a shader. A
+virtual processor that needs QEMU in the meantime (most device access does) waits for that lock.
+On the Iris Xe host, per-thread run times sampled every 20 ms showed virtual processors standing
+still for 0.3 to 1.15 s while Cinebench set up its scene. 10.6.8 panics when another processor
+takes longer than `LockTimeOut` to answer a TLB shootdown, 250 ms by default (xnu-1504.15.3,
+`ml_init_lock_timeout`). It is the same limit as in KI-5, reached through the host instead of a
+snapshot. The more virtual processors, the more often a stall lands in a shootdown: with 4 the
+panic came 4 of 4 times, with 2 and with 1 none in 3 runs each.
+
+**Fix.** The boot flag `slto_us=2000000` raises the limit to 2 s. With it the same host and
+guest passed Cinebench 3 of 3 times with 4 processors (37 to 39 frames/s, reference match
+99.38%), although the processors still stood still for up to 1.15 s. Since this release
+`install.sh` sets it, keeping a larger value already there (KI-5 suggests 4000000 for live
+snapshots; the value is held in 32 bits of nanoseconds, so about 4.29 s is the most).
+`ripple-doctor.sh` warns when it is missing. `uninstall.sh` leaves it in place; it does no harm
+without the driver. The only cost is that a real deadlock takes up to 2 s instead of 250 ms to
+end in a panic.
+
+**What remains.** The stalls themselves: frames take longer while the host compiles shaders,
+and the guest's clock and sound can stall with them. The rig and gl39 hosts did not show the
+panic, although rig VM 210 runs without `slto_us` (its flags on 2026-12-07: `-v npci=0x2000
+ripple_gl=1 ripple_qe=1 ripple_hwcursor=1`; KI-5's 4000000 is no longer set there): their
+host GPUs keep the stalls short enough.
