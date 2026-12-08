@@ -1,0 +1,51 @@
+virgl: RIPPLE_READBACK_WAIT=1 waits in the guest before a texture read-back
+
+A texture read through a staging buffer was encoded right after the
+draws it depends on and sent in the same batch. The host ran the draws
+and at once glReadPixels, which waited for the GPU on QEMU's main loop
+with QEMU's lock held; the guest's processors and its clock interrupt
+waited with it (Windows 7, 3DMark Vantage: the tick clock fell to a
+tenth of real time).
+
+With RIPPLE_READBACK_WAIT=1 the batch with the draws is sent first and
+the thread that maps waits for the source's host fence (the kernel
+driver's resource wait) before the read is encoded, so the host finds
+the GPU done and the read returns at once. The guest waits about as
+long either way; the wait moves off the host's main loop. Unset, nothing
+changes.
+
+---
+--- a/src/gallium/drivers/virgl/virgl_resource.c
++++ b/src/gallium/drivers/virgl/virgl_resource.c
+@@ -20,6 +20,7 @@
+  * OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+  * USE OR OTHER DEALINGS IN THE SOFTWARE.
+  */
++#include <stdlib.h>
+ #include "util/format/u_format.h"
+ #include "util/u_inlines.h"
+ #include "util/u_memory.h"
+@@ -431,6 +432,23 @@
+     *   3. flush the execbuffer to the host
+     *   4. wait till copy on the host is done
+     */
++   /* moose-ripple: RIPPLE_READBACK_WAIT=1: the draws the read depends on are sent first, and
++    * this thread waits until the host reports them done; only then is the read encoded. Without
++    * it the host gets the draws and the read in one batch and its glReadPixels waits for the GPU
++    * on QEMU's main loop with the big lock held, which stalls the guest's processors and
++    * clock (Windows 7, 3DMark Vantage). The guest waits as long either way. */
++   static int wait_first = -1;
++   if (wait_first < 0) {
++      const char *e = getenv("RIPPLE_READBACK_WAIT");
++      wait_first = e && atoi(e) > 0;
++   }
++   if (wait_first) {
++      struct virgl_resource *src = virgl_resource(vtransfer->base.resource);
++      if (vws->res_is_referenced(vws, vctx->cbuf, src->hw_res))
++         vctx->base.flush(&vctx->base, NULL, 0);
++      vws->resource_wait(vws, src->hw_res);
++   }
++
+    map_addr = virgl_staging_map(vctx, vtransfer);
+    vtransfer->direction = VIRGL_TRANSFER_FROM_HOST;
+    virgl_encode_copy_transfer(vctx, vtransfer);

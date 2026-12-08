@@ -1,0 +1,128 @@
+d3d10umd: RIPPLE_MAP_STATS counts the Map calls and the time inside them
+
+With RIPPLE_UMD_LOG set, RIPPLE_MAP_STATS writes to the driver log once a
+second the Map calls of that second, grouped by map type, buffer or
+texture, usage, bind flags, format, size and level, with their count, the
+time spent inside the map and the longest one. A map that has to read
+back what the GPU drew waits for the host there, so the log names the
+program call behind a read-back made every frame. Not thread-safe: for
+one program's drawing thread.
+
+---
+--- a/src/gallium/frontends/d3d10umd/Resource.cpp
++++ b/src/gallium/frontends/d3d10umd/Resource.cpp
+@@ -35,6 +35,10 @@
+ #include "Draw.h"
+ #include "Format.h"
+ #include "RippleLog.h"
++#include "util/os_time.h"
++#include "util/format/u_format.h"
++#include <stdlib.h>
++#include <string.h>
+ #include "State.h"
+ #include "Query.h"
+ 
+@@ -635,6 +639,86 @@
+ }
+ 
+ 
++/* moose-ripple: RIPPLE_MAP_STATS with RIPPLE_UMD_LOG: once a second, the Map calls of that
++ * second grouped by map type (D3D10_DDI_MAP_*), kind, usage, bind flags, format, size and level,
++ * with their count and the time spent inside the map. A map that has to read back what the GPU
++ * drew waits for the host there, so this names the program call behind a per-frame read-back.
++ * Not thread-safe: meant for one program's drawing thread. */
++struct ripple_map_stat {
++   int ddimap;
++   bool buffer;
++   unsigned usage, bind, w, h, level;
++   enum pipe_format format;
++   unsigned count;
++   uint64_t ns, max_ns;
++};
++static struct ripple_map_stat ripple_map_stats[24];
++static unsigned ripple_map_nstats, ripple_map_lost;
++static uint64_t ripple_map_window;
++
++static void
++ripple_map_note(int ddimap, const struct pipe_resource *r, bool buffer, unsigned level,
++                const struct pipe_box *box, uint64_t ns)
++{
++   static int on = -1;
++   if (on < 0)
++      on = getenv("RIPPLE_MAP_STATS") != NULL;
++   if (!on)
++      return;
++   const uint64_t now = os_time_get_nano();
++   if (!ripple_map_window)
++      ripple_map_window = now;
++   struct ripple_map_stat *s = NULL;
++   for (unsigned i = 0; i < ripple_map_nstats; ++i) {
++      struct ripple_map_stat *t = &ripple_map_stats[i];
++      if (t->ddimap == ddimap && t->buffer == buffer && t->usage == r->usage &&
++          t->bind == r->bind && t->format == r->format && t->w == (unsigned)box->width &&
++          t->h == (unsigned)box->height && t->level == level) {
++         s = t;
++         break;
++      }
++   }
++   if (!s) {
++      if (ripple_map_nstats < ARRAY_SIZE(ripple_map_stats)) {
++         s = &ripple_map_stats[ripple_map_nstats++];
++         memset(s, 0, sizeof *s);
++         s->ddimap = ddimap;
++         s->buffer = buffer;
++         s->usage = r->usage;
++         s->bind = r->bind;
++         s->format = r->format;
++         s->w = box->width;
++         s->h = box->height;
++         s->level = level;
++      } else {
++         ripple_map_lost++;
++      }
++   }
++   if (s) {
++      s->count++;
++      s->ns += ns;
++      if (ns > s->max_ns)
++         s->max_ns = ns;
++   }
++   if (now - ripple_map_window >= 1000000000ull) {
++      for (unsigned i = 0; i < ripple_map_nstats; ++i) {
++         const struct ripple_map_stat *t = &ripple_map_stats[i];
++         ripple_logf("mapstats %.2f s: map %d %s usage %u bind 0x%x %s %ux%u level %u: "
++                     "%u maps, %.2f ms inside, longest %.2f ms",
++                     (now - ripple_map_window) / 1e9, t->ddimap,
++                     t->buffer ? "buffer" : "texture", t->usage, t->bind,
++                     util_format_short_name(t->format), t->w, t->h, t->level, t->count,
++                     t->ns / 1e6, t->max_ns / 1e6);
++      }
++      if (ripple_map_lost)
++         ripple_logf("mapstats: %u more maps in groups past the table's 24", ripple_map_lost);
++      ripple_map_nstats = 0;
++      ripple_map_lost = 0;
++      ripple_map_window = now;
++   }
++}
++
++
+ /*
+  * ----------------------------------------------------------------------
+  *
+@@ -699,6 +783,7 @@
+ 
+    assert(!pResource->transfers[SubResource]);
+ 
++   const uint64_t map_start = os_time_get_nano();
+    void *map;
+    if (pResource->buffer) {
+       map = pipe->buffer_map(pipe,
+@@ -715,6 +800,8 @@
+                               &box,
+                               &pResource->transfers[SubResource]);
+    }
++   ripple_map_note(DDIMap, resource, pResource->buffer, level, &box,
++                   os_time_get_nano() - map_start);
+    if (!map) {
+       DebugPrintf("%s: failed to map resource\n", __func__);
+       SetError(hDevice, E_FAIL);
