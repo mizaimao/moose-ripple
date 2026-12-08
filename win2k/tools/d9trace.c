@@ -406,11 +406,57 @@ static void say_failed(const char *what, HRESULT hr)
     say(line);
 }
 
+/* D9TRACE_FAKEQUERY=1 (#453 test only): an event query the driver cannot create is answered by a stand-in
+ * whose GetData always reports the GPU done, to see whether a program gets past it. */
+typedef struct { IDirect3DQuery9Vtbl *lpVtbl; LONG refs; IDirect3DDevice9 *device; } FAKEQUERY;
+static HRESULT WINAPI fq_qi(IDirect3DQuery9 *q, REFIID id, void **out) { (void)id; *out = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI fq_addref(IDirect3DQuery9 *q) { return (ULONG)InterlockedIncrement(&((FAKEQUERY *)q)->refs); }
+static ULONG WINAPI fq_release(IDirect3DQuery9 *q)
+{
+    LONG n = InterlockedDecrement(&((FAKEQUERY *)q)->refs);
+    if (!n) HeapFree(GetProcessHeap(), 0, q);
+    return (ULONG)n;
+}
+static HRESULT WINAPI fq_device(IDirect3DQuery9 *q, IDirect3DDevice9 **d)
+{
+    *d = ((FAKEQUERY *)q)->device;
+    (*d)->lpVtbl->AddRef(*d);
+    return D3D_OK;
+}
+static D3DQUERYTYPE WINAPI fq_type(IDirect3DQuery9 *q) { (void)q; return D3DQUERYTYPE_EVENT; }
+static DWORD WINAPI fq_size(IDirect3DQuery9 *q) { (void)q; return sizeof(BOOL); }
+static HRESULT WINAPI fq_issue(IDirect3DQuery9 *q, DWORD flags) { (void)q; (void)flags; return D3D_OK; }
+static HRESULT WINAPI fq_data(IDirect3DQuery9 *q, void *data, DWORD size, DWORD flags)
+{
+    (void)q; (void)flags;
+    if (data && size >= sizeof(BOOL)) *(BOOL *)data = TRUE;
+    return S_OK;
+}
+static IDirect3DQuery9Vtbl fakeQueryVtbl = { fq_qi, fq_addref, fq_release, fq_device, fq_type, fq_size, fq_issue, fq_data };
+
+static int fake_queries(void)
+{
+    char value[4];
+    DWORD n = GetEnvironmentVariableA("D9TRACE_FAKEQUERY", value, sizeof(value));
+    return n == 1 && value[0] == '1';
+}
+
 static HRESULT (WINAPI *realCreateQuery)(IDirect3DDevice9 *, D3DQUERYTYPE, IDirect3DQuery9 **);
 static HRESULT WINAPI create_query(IDirect3DDevice9 *d, D3DQUERYTYPE type, IDirect3DQuery9 **q)
 {
     char line[64];
     HRESULT hr = realCreateQuery(d, type, q);
+    if (FAILED(hr) && type == D3DQUERYTYPE_EVENT && fake_queries()) {
+        FAKEQUERY *f;
+        if (!q) { say("CreateQuery type=8 (probe) answered by the stand-in\r\n"); return D3D_OK; }
+        f = (FAKEQUERY *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*f));
+        if (f) {
+            f->lpVtbl = &fakeQueryVtbl; f->refs = 1; f->device = d;
+            *q = (IDirect3DQuery9 *)f;
+            say("CreateQuery type=8 answered by the stand-in\r\n");
+            return D3D_OK;
+        }
+    }
     wsprintfA(line, "CreateQuery type=%d%s", (int)type, q ? "" : " (probe)");
     if (FAILED(hr) || !q) { wsprintfA(line + lstrlenA(line), " -> 0x%08lx\r\n", (DWORD)hr); say(line); }
     return hr;
