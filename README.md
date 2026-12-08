@@ -212,8 +212,8 @@ not measured on Vista, 7 and Snow Leopard, nor under emulation without KVM.
   55848 in every round.
 - **Not yet:** speed where the guest's one processor is the limit (game test 1 and the CPU
   tests reach 48 to 83 percent of the card), Call of Duty 2 (its demo stops at start-up:
-  "Video card or driver doesn't support alpha blending"), shader model 3.0, wireframe drawing,
-  and desktops that need more than 8 MB of video memory (1920x1080 at 32 bits).
+  "Video card or driver doesn't support alpha blending", #453), shader model 3.0, wireframe
+  drawing, and desktops that need more than 8 MB of video memory (1920x1080 at 32 bits).
 
 Everything in detail, and how to install it: [docs/win2k/install.md](docs/win2k/install.md).
 
