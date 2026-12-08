@@ -100,7 +100,7 @@ qemu-system-x86_64 \
   -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
   -drive if=pflash,format=raw,file=snowleopard-vars.fd \
   -fw_cfg name=opt/ovmf/X-PciMmio64Mb,string=0 \
-  -device virtio-vga-gl,ioeventfd=on -display sdl,gl=on \
+  -device virtio-vga-gl -display sdl,gl=on \
   -device ich9-usb-ehci1,id=ehci -device usb-kbd,bus=ehci.0 -device usb-tablet,bus=ehci.0 \
   -drive file=opencore.qcow2,if=none,id=oc,format=qcow2 -device ide-hd,bus=ide.0,drive=oc,bootindex=0 \
   -drive file=snowleopard.qcow2,if=none,id=sl,format=qcow2 -device ide-hd,bus=ide.1,drive=sl \
@@ -108,12 +108,11 @@ qemu-system-x86_64 \
   -netdev user,id=net0 -device e1000,netdev=net0
 ```
 
-`ioeventfd=on` on the display device lets a notification from the guest return at once instead
-of waiting for QEMU; the device's default is off. It is in every QEMU line we recommend: with
-our Windows drivers on the same device it is worth 5 to 7% in 3DMark03's CPU tests on XP and
-about 2% on Windows 98 (KVM). Under Snow Leopard its gain is not measured. Proxmox's
-`vga: virtio-gl` and UTM's display card choice leave it off; on Proxmox the line
-`args: -global virtio-vga-gl.ioeventfd=on` in the VM's configuration sets it.
+Leave `ioeventfd` off (the device's default) for Snow Leopard. On Snow Leopard, `ioeventfd=on` on
+the display device stalled a guest processor long enough to panic the guest on two hosts (a
+Proxmox host and a Windows 11 host through WSL2, December 2026), even with `slto_us`. Every Snow
+Leopard number in this repository was measured with it off. The Windows guests' guides recommend
+it for those guests. Details: [KI-22](known-issues.md).
 
 `-display gtk,gl=on` works too, but with display scaling above 100% (WSLg on a 4K screen, for
 example) its pointer lands away from where you click. Proxmox uses `-display egl-headless,gl=core`
