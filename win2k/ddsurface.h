@@ -12,8 +12,8 @@
 #define RB2K_MODE_PRIMARY_IN_MEMORY 0x1
 /* Offscreen surfaces, render targets and depth buffers may be larger than the screen: Direct3D 9
  * programs make 2048x2048 render target textures (3DMark05's shadow maps). Readback staging keeps
- * the screen's size (its attach request fits one queue packet), so those larger than the screen
- * are drawn into and sampled but cannot be locked. */
+ * the screen's size (its attach request fits one queue packet); those larger than the screen are
+ * read and written through it in bands of rows (rb_gpu_transfer_image, issue 272). */
 #define RB2K_DD_TARGET_SIDE 2048UL
 /* Host images at once: render targets (a full-screen chain takes two),
  * depth buffers and render target textures (3DMark 2001 SE alone makes more
@@ -51,6 +51,7 @@
 #define RB2K_DD_TL_PACKED 4096          /* RippleTlPacked: transformed vertices are repacked field by field as before (measuring) */
 #define RB2K_DD_FF_HOST 8192            /* object-space fixed-function draws on host buffers (transform 4); RippleD3D8FfHost=0 turns it off */
 #define RB2K_DD_XF_HOST 16384           /* and transformed-vertex draws too (field 0 FLOAT4); RippleD3D8XfHost=0 turns it off */
+#define RB2K_DD_OCCLUSION 32768         /* Direct3D 9 occlusion queries (IOCTL_RB2K_D9_QUERIES); RippleD3D9Occlusion=0 turns it off */
 #define RB2K_DD_IOCTL(n) CTL_CODE(FILE_DEVICE_VIDEO,n,METHOD_BUFFERED,FILE_ANY_ACCESS)
 #define IOCTL_RB2K_DD_QUERY   RB2K_DD_IOCTL(0x901)
 #define IOCTL_RB2K_DD_CREATE  RB2K_DD_IOCTL(0x902)
@@ -60,6 +61,9 @@
 #define IOCTL_RB2K_DD_DESTROY RB2K_DD_IOCTL(0x906)
 #define IOCTL_RB2K_DD_COPY    RB2K_DD_IOCTL(0x907)
 #define IOCTL_RB2K_DD_PRESENT RB2K_DD_IOCTL(0x908)
+/* As a present, into the page it names, now: neither paced nor shown (a lock of a full-screen
+ * chain's surface wants what Direct3D drew into its image; issue 327). */
+#define IOCTL_RB2K_DD_PAGE_COPY RB2K_DD_IOCTL(0x930)
 #define IOCTL_RB2K_DD_UNIFORM RB2K_DD_IOCTL(0x909)
 #define IOCTL_RB2K_DD_FLIP_INFO RB2K_DD_IOCTL(0x90a)
 #define IOCTL_RB2K_DD_FLIP      RB2K_DD_IOCTL(0x90b)
@@ -211,6 +215,21 @@ typedef struct { ULONG bytes, kind; } RB2K_D8_BUFFER_CREATE;
 #define RB2K_D8_BUFFER_STREAM 0x100UL
 #define RB2K_D8_UPLOAD 0x40000000UL
 typedef struct { ULONG target, buffer, offset, bytes; } RB2K_D8_UPLOAD_HEADER;
+/* ---- Direct3D 9 occlusion queries ----
+ * The miniport has RB2K_D9_QUERIES query slots, shared by all display driver contexts. A query
+ * record in the draw queue (count word with both RB2K_D8_RECORD and RB2K_D8_UPLOAD set) holds an
+ * RB2K_D9_QUERY_OP: BEGIN starts counting the samples that pass for the target's draws after it,
+ * END stops it and asks the host for the count. The host writes the count into guest memory when
+ * its GPU has it, before it answers the next fence; QUERIES (input: a ULONG, nonzero to send the
+ * open frame's end with a fence when an ended query waits for one) answers an
+ * RB2K_D9_QUERY_RESULTS: a bit for each slot whose count is known, and the counts. A slot's
+ * count is known until its next BEGIN. */
+#define RB2K_D9_QUERIES 64
+#define RB2K_D9_QUERY_RECORD (RB2K_D8_RECORD | RB2K_D8_UPLOAD)
+enum { RB2K_D9_QUERY_BEGIN = 1, RB2K_D9_QUERY_END = 2 };
+typedef struct { ULONG target, op, slot; } RB2K_D9_QUERY_OP;
+#define IOCTL_RB2K_D9_QUERIES RB2K_DD_IOCTL(0x929)
+typedef struct { ULONG known[RB2K_D9_QUERIES / 32], counts[RB2K_D9_QUERIES]; } RB2K_D9_QUERY_RESULTS;
 #define RB2K_D8_ELEMENTS 16
 /* An element word: the declaration type (0..7: FLOAT1..FLOAT4, D3DCOLOR, UBYTE4, SHORT2, SHORT4),
  * the stream, and the byte offset in the stream's vertex (RB_VS_ELEMENT in d3d8_ps.h). */
@@ -362,6 +381,7 @@ typedef struct {
     ULONG hostFills, readbacks, uploads, hostCopies;
     ULONG presents, presentReadbacks, presentBytes;
     ULONG gpuSurfaces;      /* host-surface and native D3D7 capability bits */
+    ULONG textureBudget, textureBytes;   /* host textures: the most bytes (RippleTextureMB) and those in use */
 } RB2K_DD_CAPS;
 typedef struct { ULONG width, height; } RB2K_DD_CREATE;
 typedef struct { ULONG id, color; } RB2K_DD_FILL;

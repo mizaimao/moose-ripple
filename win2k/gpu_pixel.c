@@ -749,16 +749,21 @@ BOOLEAN rb_gpu_transfer_image(RB2K_GPU *gpu, RB2K_GPU_RESULT *result,
                               const RB2K_IMAGE *image, PVOID pixels, BOOLEAN readback)
 {
     ULONG rowBytes = image->width * (image->depth16 ? sizeof(USHORT) : sizeof(ULONG));
-    ULONG bytes = rowBytes * image->height;
-    ULONG offset;
-    if (!transfer_box(gpu, result, image->id, image->id, 0, 0, image->width, image->height,
-                      readback ? NULL : pixels, rowBytes, rowBytes, FALSE, 0)) return FALSE;
-    if (readback) {
-        for (offset = 0; offset < bytes; offset += RB2K_SEGMENT_BYTES) {
-            ULONG length = bytes - offset;
-            if (length > RB2K_SEGMENT_BYTES) length = RB2K_SEGMENT_BYTES;
-            VideoPortMoveMemory((PUCHAR)pixels + offset,
-                                gpu->staging[offset / RB2K_SEGMENT_BYTES].data, length);
+    /* Staging holds a screen (RB2K_DD_MAX_BYTES); a larger image (a 2048x2048 target, issue 272)
+     * goes in bands of rows, each through the whole staging. */
+    ULONG band = RB2K_DD_MAX_BYTES / rowBytes, top, offset;
+    for (top = 0; top < image->height; top += band) {
+        ULONG rows = image->height - top < band ? image->height - top : band;
+        ULONG bytes = rowBytes * rows;
+        PUCHAR at = (PUCHAR)pixels + top * rowBytes;
+        if (!transfer_box(gpu, result, image->id, image->id, 0, top, image->width, rows,
+                          readback ? NULL : at, rowBytes, rowBytes, FALSE, 0)) return FALSE;
+        if (readback) {
+            for (offset = 0; offset < bytes; offset += RB2K_SEGMENT_BYTES) {
+                ULONG length = bytes - offset;
+                if (length > RB2K_SEGMENT_BYTES) length = RB2K_SEGMENT_BYTES;
+                VideoPortMoveMemory(at + offset, gpu->staging[offset / RB2K_SEGMENT_BYTES].data, length);
+            }
         }
     }
     return TRUE;
@@ -1074,6 +1079,8 @@ BOOLEAN rb_gpu_image_attach(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_IMAGE *
 }
 
 /* The image is going: the next image in its slot has a new context. */
+static void query_image_forget(RB2K_GPU *gpu, const RB2K_IMAGE *image, ULONG slot);
+
 void rb_gpu_slot_forget(RB2K_GPU *gpu, const RB2K_IMAGE *image)
 {
     ULONG slot = image_slot(gpu, image), i, bit = ~(1UL << (slot & 31));
@@ -1082,6 +1089,7 @@ void rb_gpu_slot_forget(RB2K_GPU *gpu, const RB2K_IMAGE *image)
     for (i = 0; i < RB2K_D8_BUFFERS; ++i) gpu->buffers[i].attached[slot / 32] &= bit;
     for (i = 0; i < RB2K_D8_KEPT; ++i) gpu->kept[i].buffer.attached[slot / 32] &= bit;
     for (i = 0; i < RB2K_DD_SLOTS; ++i) gpu->images[i].sampledBy[slot / 32] &= bit;
+    query_image_forget(gpu, image, slot);
 }
 
 /* Earlier draws in the open frame must reach the host before new texels. */
@@ -1209,6 +1217,193 @@ BOOLEAN rb_gpu_buffer_free(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_BUFFER *
 /* The transport is going away or every context was destroyed. */
 void rb_gpu_buffer_forget(RB2K_GPU *gpu)
 {
+    rb_gpu_query_forget(gpu, FALSE);
     VideoPortZeroMemory(gpu->buffers, sizeof(gpu->buffers));
     VideoPortZeroMemory(gpu->kept, sizeof(gpu->kept));
+}
+
+/* ---- Direct3D 9 occlusion queries (RB2K_D9_QUERIES) ----
+ * A slot's query object lives in each colour context that begins it, at QueryBase plus the slot,
+ * and counts into the slot's buffer resource. GET_QUERY_RESULT puts the query on the renderer's
+ * waiting list; the renderer writes the answer into the resource's backing (queryDma) when its
+ * GPU has it, checking the waiting queries before it answers a fence. An answer is taken only
+ * once a fence sent after the END has been answered: an older query of the slot that was still
+ * waiting can write its answer until the host runs the slot's next BEGIN, never after that. */
+enum { QueryBase = 0x40000, QueryBytes = 16, PipeQueryOcclusionCounter = 0 };
+
+static BOOLEAN query_resource(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG slot)
+{
+    RB2K_QUERY *q = &gpu->queries[slot];
+    PIXEL_REQUEST request;
+    struct { struct virtio_gpu_resource_attach_backing header; struct virtio_gpu_mem_entry entry; } backing;
+    RB2K_DMA_SEGMENT *dma = &gpu->queryDma;
+    ULONG id;
+    if (q->resource) return TRUE;
+    result->stage = RB2K_STAGE_RESOURCE;
+    if (!dma->data) {
+        dma->data = VideoPortGetCommonBuffer(gpu->extension, 4096, 4096, &dma->bus, &dma->allocated, TRUE);
+        if (dma->data && dma->allocated < RB2K_D9_QUERIES * QueryBytes) {
+            VideoPortFreeCommonBuffer(gpu->extension, dma->allocated, dma->data, dma->bus, TRUE);
+            dma->data = NULL;
+        }
+        if (!dma->data) {
+            result->status = ERROR_NOT_ENOUGH_MEMORY;
+            return FALSE;
+        }
+        VideoPortZeroMemory(dma->data, RB2K_D9_QUERIES * QueryBytes);
+    }
+    if (gpu->nextId == 0xffffffffUL) {
+        result->status = ERROR_NO_MORE_ITEMS;
+        return FALSE;
+    }
+    id = ++gpu->nextId;
+    begin_request(&request, VIRTIO_GPU_CMD_RESOURCE_CREATE_3D, 0);
+    request.resource.resource_id = id;
+    request.resource.target = PipeBuffer;
+    request.resource.format = VIRGL_FORMAT_R8_UNORM;
+    request.resource.bind = VIRGL_BIND_CUSTOM;   /* kept in host memory, as a query's result must be */
+    request.resource.width = QueryBytes;
+    request.resource.height = 1;
+    request.resource.depth = 1;
+    request.resource.array_size = 1;
+    if (!send_request(gpu, result, &request, sizeof(request.resource), RB2K_STAGE_RESOURCE)) return FALSE;
+    VideoPortZeroMemory(&backing, sizeof(backing));
+    backing.header.hdr.type = VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING;
+    backing.header.resource_id = id;
+    backing.header.nr_entries = 1;
+    backing.entry.addr = dma->bus.QuadPart + slot * QueryBytes;
+    backing.entry.length = QueryBytes;
+    if (!send_request(gpu, result, &backing, sizeof(backing), RB2K_STAGE_BACKING)) {
+        RB2K_GPU_RESULT cleanup;
+        begin_request(&request, VIRTIO_GPU_CMD_RESOURCE_UNREF, 0);
+        request.unref.resource_id = id;
+        send_request(gpu, &cleanup, &request, sizeof(request.unref), RB2K_STAGE_CLEANUP);
+        return FALSE;
+    }
+    q->resource = id;
+    return TRUE;
+}
+
+/* A begun query ends in the context it began in, and its count is asked for. */
+static BOOLEAN query_end(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, ULONG slot)
+{
+    RB2K_QUERY *q = &gpu->queries[slot];
+    ULONG *w = rb_gpu_frame_reserve(gpu, result, q->image, 5);
+    if (!w) return FALSE;
+    w[0] = VIRGL_CMD0(VIRGL_CCMD_END_QUERY, 0, 1);
+    w[1] = QueryBase + slot;
+    w[2] = VIRGL_CMD0(VIRGL_CCMD_GET_QUERY_RESULT, 0, 2);
+    w[3] = QueryBase + slot;
+    w[4] = 0;
+    *(volatile ULONG *)(gpu->queryDma.data + slot * QueryBytes) = VIRGL_QUERY_STATE_WAIT_HOST;
+    if (q->image->d7.queryActive == slot + 1) q->image->d7.queryActive = 0;
+    q->state = RB2K_QUERY_ENDED;
+    q->after = gpu->fence + 1;
+    return TRUE;
+}
+
+/* A query record of the draw queue: BEGIN in image's context, END in the context it began in.
+ * OpenGL counts one query at a time in a context: a BEGIN while another query of the context
+ * counts ends that one first (its count then covers the draws so far), and a BEGIN of a query
+ * still counting ends it before it starts again. */
+BOOLEAN rb_gpu_query(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_IMAGE *image, ULONG op, ULONG slot)
+{
+    RB2K_QUERY *q = &gpu->queries[slot];
+    ULONG bit = 1UL << (slot & 31), *w;
+    BOOLEAN made;
+    if (op == RB2K_D9_QUERY_END) return q->state != RB2K_QUERY_BEGUN || !q->image || query_end(gpu, result, slot);
+    if (q->state == RB2K_QUERY_BEGUN && q->image && !query_end(gpu, result, slot)) return FALSE;
+    if (image->d7.queryActive && !query_end(gpu, result, image->d7.queryActive - 1)) return FALSE;
+    made = (image->d7.queryMade[slot / 32] & bit) != 0;
+    if (!query_resource(gpu, result, slot) || !attach_once(gpu, result, q->attached, q->resource, image)) return FALSE;
+    w = rb_gpu_frame_reserve(gpu, result, image, (made ? 0 : 1 + VIRGL_OBJ_QUERY_SIZE) + 2);
+    if (!w) return FALSE;
+    if (!made) {
+        *w++ = VIRGL_CMD0(VIRGL_CCMD_CREATE_OBJECT, VIRGL_OBJECT_QUERY, VIRGL_OBJ_QUERY_SIZE);
+        *w++ = QueryBase + slot;
+        *w++ = VIRGL_OBJ_QUERY_TYPE(PipeQueryOcclusionCounter) | VIRGL_OBJ_QUERY_INDEX(0);
+        *w++ = 0;
+        *w++ = q->resource;
+        image->d7.queryMade[slot / 32] |= bit;
+    }
+    w[0] = VIRGL_CMD0(VIRGL_CCMD_BEGIN_QUERY, 0, 1);
+    w[1] = QueryBase + slot;
+    q->image = image;
+    q->state = RB2K_QUERY_BEGUN;
+    image->d7.queryActive = slot + 1;
+    return TRUE;
+}
+
+/* The counts the host has written; with flush, the open frame ends with a fence (or a fenced
+ * packet of its own is sent) when an ended query waits for a fence not yet sent. */
+VP_STATUS rb_gpu_queries(RB2K_GPU *gpu, BOOLEAN flush, RB2K_D9_QUERY_RESULTS *out)
+{
+    RB2K_GPU_RESULT result;
+    RB2K_IMAGE *unsent = NULL;
+    VP_STATUS status;
+    ULONG i;
+    VideoPortZeroMemory(out, sizeof(*out));
+    if (!gpu->ready) return ERROR_NOT_READY;
+    status = rb_gpu_poll_scenes(gpu);
+    if (status) return status;
+    for (i = 0; i < RB2K_D9_QUERIES; ++i) {
+        RB2K_QUERY *q = &gpu->queries[i];
+        if (q->state == RB2K_QUERY_ENDED && gpu->fenceDone >= q->after) {
+            volatile ULONG *answer = (volatile ULONG *)(gpu->queryDma.data + i * QueryBytes);
+            if (answer[0] == VIRGL_QUERY_STATE_DONE) {
+                q->count = answer[3] ? 0xffffffffUL : answer[2];   /* the 64-bit count, saturated */
+                q->state = RB2K_QUERY_KNOWN;
+            } else {
+                q->after = gpu->fence + 1;   /* not yet written: wait for one more fence */
+            }
+        }
+        if (q->state == RB2K_QUERY_ENDED && q->after > gpu->fence && q->image) unsent = q->image;
+        if (q->state == RB2K_QUERY_KNOWN) {
+            out->known[i / 32] |= 1UL << (i & 31);
+            out->counts[i] = q->count;
+        }
+    }
+    if (flush && unsent) {
+        if (!gpu->d7Frame.target) {
+            ULONG *w = rb_gpu_frame_reserve(gpu, &result, unsent, 1);
+            if (!w) return result.status;
+            *w = VIRGL_CMD0(VIRGL_CCMD_NOP, 0, 0);
+        }
+        if (!rb_gpu_frame_flush(gpu, &result)) return result.status;
+    }
+    return NO_ERROR;
+}
+
+/* The image's context is going: what its queries counted so far is lost, so a query begun
+ * there is answered as visible (the image's pixels), which keeps whatever it guards drawn. */
+static void query_image_forget(RB2K_GPU *gpu, const RB2K_IMAGE *image, ULONG slot)
+{
+    ULONG i, bit = ~(1UL << (slot & 31));
+    for (i = 0; i < RB2K_D9_QUERIES; ++i) {
+        RB2K_QUERY *q = &gpu->queries[i];
+        q->attached[slot / 32] &= bit;
+        if (q->image != image) continue;
+        if (q->state == RB2K_QUERY_BEGUN || q->state == RB2K_QUERY_ENDED) {
+            q->count = image->width * image->height;
+            q->state = RB2K_QUERY_KNOWN;
+        }
+        q->image = NULL;
+    }
+}
+
+/* Every query resource goes (the host forgets them with the transport, or they are freed). */
+void rb_gpu_query_forget(RB2K_GPU *gpu, BOOLEAN free)
+{
+    ULONG i;
+    for (i = 0; i < RB2K_D9_QUERIES; ++i) {
+        RB2K_QUERY *q = &gpu->queries[i];
+        if (free && q->resource && gpu->ready) {
+            PIXEL_REQUEST request;
+            RB2K_GPU_RESULT result;
+            begin_request(&request, VIRTIO_GPU_CMD_RESOURCE_UNREF, 0);
+            request.unref.resource_id = q->resource;
+            send_request(gpu, &result, &request, sizeof(request.unref), RB2K_STAGE_CLEANUP);
+        }
+        VideoPortZeroMemory(q, sizeof(*q));
+    }
 }

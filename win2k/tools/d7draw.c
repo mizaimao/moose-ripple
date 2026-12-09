@@ -148,19 +148,45 @@ static int report(void)
     printf("D7REG no_memory_caps=%08lx caps2=%08lx format=%08lx transform_flags=%08lx\n", s.noMemoryCaps,
            s.noMemoryCaps2, s.noMemoryFormat, s.transformFlags);
     {
+        ULONG k;
+        printf("D7REG short_chains=%lu\n", s.sizeStops);
+        for (k = 0; k < 16 && k < s.sizeStops; ++k) {
+            ULONG j;
+            printf("D7REG short_chain-%lu top=%lux%lu stop=%lu levels=%lu fourcc=%08lx caps=%08lx:", k,
+                   s.sizeStopLog[k][0] >> 16, s.sizeStopLog[k][0] & 0xffff, s.sizeStopLog[k][1] >> 16,
+                   s.sizeStopLog[k][1] & 0xffff, s.sizeStopLog[k][2], s.sizeStopChain[k][15]);
+            for (j = 0; j < 15 && s.sizeStopChain[k][j]; ++j)
+                printf(" %lux%lu", s.sizeStopChain[k][j] >> 16, s.sizeStopChain[k][j] & 0xffff);
+            printf("\n");
+        }
+    }
+    printf("D7REG no_memory known=%lu sublevel=%lu other=%lu size_stop top=%lux%lu level=%lu want=%lux%lu got=%lux%lu "
+           "format=%08lx fourcc=%08lx\n", s.noMemoryKnown, s.noMemorySublevel, s.noMemoryOther, s.sizeStop[0] >> 16,
+           s.sizeStop[0] & 0xffff, s.sizeStop[1], s.sizeStop[2] >> 16, s.sizeStop[2] & 0xffff, s.sizeStop[3] >> 16,
+           s.sizeStop[3] & 0xffff, s.sizeStop[4], s.sizeStop[5]);
+    {
         int k;
         printf("D7FLIP flips=%lu presents=%lu fronts=%lu backs=%lu chain_blts=%lu targets=%lu target_failures=%lu\n",
                s.flips, s.flipPresents, s.chainFronts, s.chainBacks, s.chainBlts, s.targets, s.targetFailures);
         for (k = 0; k < 8 && k < (int)s.flips; ++k) {
             const ULONG *l = s.flipLog[(s.flips - 1 - k) & 7];
-            printf("D7FLIP log-%d curr=%08lx targ=%08lx shown=%lx drawn=%lx hr=%08lx\n", k, l[0], l[1], l[2], l[3], l[4]);
+            printf("D7FLIP log-%d curr=%08lx targ=%08lx shown=%lx drawn=%lx hr=%08lx curr_obj=%08lx targ_obj=%08lx clears=%lu\n", k,
+                   l[0], l[1], l[2], l[3], l[4], l[5], l[6], l[7]);
         }
         for (k = 0; k < 8 && k < (int)s.locks; ++k) {
             const ULONG *l = s.lockLog[(s.locks - 1 - k) & 7];
-            printf("D7LOCK log-%d caps=%08lx size=%lux%lu vidmem=%08lx data=%08lx hr=%08lx\n", k, l[0], l[1] >> 16,
-                   l[1] & 0xffff, l[2], l[3], l[4]);
+            printf("D7LOCK log-%d caps=%08lx size=%lux%lu vidmem=%08lx data=%08lx hr=%08lx obj=%08lx image=%lx%s%s "
+                   "chain_target=%lx clears=%lu\n", k, l[0], l[1] >> 16, l[1] & 0xffff, l[2], l[3], l[4], l[5], l[6] & 0xffff,
+                   l[6] & 0x10000 ? " flip_back" : "", l[6] & 0x20000 ? " flip_front" : "", l[6] >> 20, l[7]);
         }
-        printf("D7LOCK count=%lu\n", s.locks);
+        printf("D7LOCK count=%lu drawn_locks=%lu drawn_writes=%lu\n", s.locks, s.drawnLocks, s.drawnWrites);
+        for (k = 0; k < 48 && k < (int)s.chainEvents; ++k) {
+            static const char *kinds[] = { "?", "flip", "lock", "target", "registered", "copied", "lockdone", "unlock", "blt" };
+            const ULONG *e = s.chainLog[k];
+            ULONG kind = e[0] >> 24;
+            printf("D7CHAIN %2d %-10s clears=%lu local=%08lx global=%08lx more=%08lx image_page=%08lx\n", k,
+                   kinds[kind < 9 ? kind : 0], e[0] & 0xffffff, e[1], e[2], e[3], e[4]);
+        }
         for (k = 0; k < 8 && k < (int)s.creates; ++k) {
             const ULONG *l = s.createLog[(s.creates - 1 - k) & 7];
             printf("D7CREATE log-%d caps=%08lx size=%lux%lu count=%lu slots=%lu end=%lu hr=%08lx\n", k, l[0], l[1] >> 16,
@@ -169,6 +195,8 @@ static int report(void)
         printf("D9DDI unresolved=%lu ignored scissor=%lu targets=%lu blt=%lu fill=%lu query=%lu constants=%lu "
                "frequency=%lu mips=%lu\n", s.d9Unresolved, s.d9Ignored[0], s.d9Ignored[1], s.d9Ignored[2],
                s.d9Ignored[3], s.d9Ignored[4], s.d9Ignored[5], s.d9Ignored[6], s.d9Ignored[7]);
+        printf("D9OCC made=%lu begun=%lu counted=%lu visible=%lu polls=%lu fences=%lu\n", s.occlusion[0],
+               s.occlusion[1], s.occlusion[2], s.occlusion[3], s.occlusion[4], s.occlusion[5]);
         printf("D7LWMIP draws=%lu last=%lux%lu format=%lu handle=%lu lower=%lu blts_one_level=%lu blts_size=%lu "
                "blts_other=%lu last_src=%lux%lu\n", s.lwDraws, s.lwSize >> 16, s.lwSize & 0xffff, s.lwFormat, s.lwHandle,
                s.lwLower, s.lwBltOneLevel, s.lwBltSize, s.lwBltOther, s.lwBltSrcSize >> 16, s.lwBltSrcSize & 0xffff);

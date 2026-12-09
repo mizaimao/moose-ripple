@@ -151,6 +151,46 @@ static void check_readbacks(IDirect3DDevice9 *device, IDirect3DSurface9 *front, 
     while (cursorCalls--) ShowCursor(TRUE);
 }
 
+/* Four frames, each cleared to its own colour and read from the back buffer before it is
+ * presented: the read must give that frame's colour (issue 327). */
+static void back_buffer_frames(IDirect3DDevice9 *device, const D3DDISPLAYMODE *mode, D3DFORMAT back, const char *name)
+{
+    static const DWORD colors[4] = { 0xff208040, 0xff803060, 0xff40a0c0, 0xffc0c020 };
+    int frame;
+    /* The pointer's tip on the screen centre, where the reads look (it must not be in the frame;
+     * issue 272). */
+    SetCursorPos(mode->Width / 2, mode->Height / 2);
+    Sleep(100);
+    for (frame = 0; frame < 4; ++frame) {
+        IDirect3DSurface9 *target = NULL, *copy = NULL;
+        D3DLOCKED_RECT r;
+        DWORD got = 0, centre = 0;
+        HRESULT hr = IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, colors[frame], 1.0f, 0);
+        if (SUCCEEDED(hr)) hr = IDirect3DDevice9_GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &target);
+        if (SUCCEEDED(hr)) hr = IDirect3DDevice9_CreateOffscreenPlainSurface(device, mode->Width, mode->Height,
+                                                                             back, D3DPOOL_SYSTEMMEM, &copy, NULL);
+        if (SUCCEEDED(hr)) hr = IDirect3DDevice9_GetRenderTargetData(device, target, copy);
+        if (SUCCEEDED(hr)) hr = IDirect3DSurface9_LockRect(copy, &r, NULL, D3DLOCK_READONLY);
+        if (SUCCEEDED(hr)) {
+            /* The centre (the pointer's tip), and a pixel inside the arrow (centre=). */
+            got = ((const DWORD *)((const BYTE *)r.pBits + (mode->Height / 2) * r.Pitch))[mode->Width / 2] & 0xffffff;
+            centre = ((const DWORD *)((const BYTE *)r.pBits + (mode->Height / 2 + 6) * r.Pitch))[mode->Width / 2 + 2] &
+                     0xffffff;
+            IDirect3DSurface9_UnlockRect(copy);
+        }
+        printf("D9FS case=%s back_buffer_frame=%d hr=%08lx got=%06lx centre=%06lx want=%06lx %s\n", name, frame,
+               (unsigned long)hr, (unsigned long)got, (unsigned long)centre, (unsigned long)(colors[frame] & 0xffffff),
+               SUCCEEDED(hr) && near_rgb(got, colors[frame] & 0xffffff) && near_rgb(centre, colors[frame] & 0xffffff) ?
+               "ok" : "WRONG");
+        if (SUCCEEDED(hr) && near_rgb(got, colors[frame] & 0xffffff) && near_rgb(centre, colors[frame] & 0xffffff))
+            ++passes;
+        else ++failures;
+        if (copy) IDirect3DSurface9_Release(copy);
+        if (target) IDirect3DSurface9_Release(target);
+        IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL);
+    }
+}
+
 static void run(IDirect3D9 *d3d, HWND window, D3DFORMAT back, const char *name, BOOL hold, BOOL buffers, BOOL readback)
 {
     D3DDISPLAYMODE mode;
@@ -266,15 +306,16 @@ static void run(IDirect3D9 *d3d, HWND window, D3DFORMAT back, const char *name, 
         if (SUCCEEDED(hr)) hr = IDirect3DDevice9_GetRenderTargetData(device, target, copy);
         if (SUCCEEDED(hr)) hr = IDirect3DSurface9_LockRect(copy, &r, NULL, D3DLOCK_READONLY);
         if (FAILED(hr)) {
-            printf("D9FS case=%s back_buffer_read hr=%08lx (not counted)\n", name, (unsigned long)hr);
+            printf("D9FS case=%s back_buffer_read hr=%08lx WRONG\n", name, (unsigned long)hr);
+            ++failures;
         } else {
             const DWORD *row = (const DWORD *)((const BYTE *)r.pBits + (mode.Height / 2) * r.Pitch);
             DWORD left = row[mode.Width / 4] & 0xffffff, right = row[mode.Width * 3 / 4] & 0xffffff;
             BOOL ok = near_rgb(left, 0x0000ff) && near_rgb(right, want);
-            /* Not counted (issue 327): the driver gives a full-screen back buffer's page as it is, and what
-             * Direct3D drew reaches the page only when the frame is shown. */
+            /* Issue 327: what Direct3D drew, before it is shown. */
             printf("D9FS case=%s back_buffer_read left=%06lx right=%06lx want=%06lx %s\n", name, (unsigned long)left,
-                   (unsigned long)right, (unsigned long)want, ok ? "ok" : "STALE (not counted)");
+                   (unsigned long)right, (unsigned long)want, ok ? "ok" : "WRONG");
+            if (ok) ++passes; else ++failures;
             IDirect3DSurface9_UnlockRect(copy);
         }
         if (copy) IDirect3DSurface9_Release(copy);
@@ -297,6 +338,7 @@ static void run(IDirect3D9 *d3d, HWND window, D3DFORMAT back, const char *name, 
         }
     }
     if (readback && front) check_readbacks(device, front, &mode, name);
+    back_buffer_frames(device, &mode, back, name);
     if (front) IDirect3DSurface9_Release(front);
     if (hold) { printf("D9FS case=%s holding\n", name); Sleep(10000); }
     IDirect3DDevice9_Release(device);

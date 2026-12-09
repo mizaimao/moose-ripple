@@ -84,6 +84,7 @@ static VP_STATUS handle_cursor(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
         status = rb_cursor_restore(gpu);
         if (status) { rb_cursor_forget(gpu); ++stats->failed; return status; }
         ++stats->accepted[saved->kind];
+        if (saved->inverts) ++stats->inverted;
         stats->width = saved->width; stats->height = saved->height;
         stats->hotX = saved->hotX; stats->hotY = saved->hotY;
         hash = 2166136261UL;
@@ -97,7 +98,6 @@ static VP_STATUS handle_cursor(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
     else if (packet->InputBufferLength != sizeof(*r)) return ERROR_INVALID_PARAMETER;
     if (r->op == RB2K_CURSOR_DROP) {
         if (r->kind != RB2K_CURSOR_TRANSPARENT) ++stats->declined;
-        if (r->kind == RB2K_CURSOR_INVERT) ++stats->inverted;
         if (gpu->cursorValid && saved->owner != r->owner) return NO_ERROR;
         gpu->cursorValid = FALSE;
         status = position(gpu, TRUE);

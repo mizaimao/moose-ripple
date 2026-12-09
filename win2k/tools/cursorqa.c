@@ -11,25 +11,34 @@ static LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcA(w, msg, wp, lp);
 }
 
+/* The driver's 64x64 image of the shape: an inverting pixel (13,17) is drawn black, and the
+ * transparent pixels around it white. */
 static HCURSOR pointer(HINSTANCE inst, BOOL invert, ULONG *hash)
 {
+    static ULONG image[64*64];
     BYTE andMask[128], xorMask[128];
     ULONG h = 2166136261UL;
-    int x, y;
+    int x, y, i;
     ZeroMemory(andMask, sizeof(andMask));
     ZeroMemory(xorMask, sizeof(xorMask));
-    for (y = 0; y < 64; ++y) for (x = 0; x < 64; ++x) {
+    ZeroMemory(image, sizeof(image));
+    for (y = 0; y < 32; ++y) for (x = 0; x < 32; ++x) {
+        int n = y*4 + x/8;
+        BYTE bit = (BYTE)(0x80 >> (x & 7));
         ULONG pixel = 0;
-        if (x < 32 && y < 32) {
-            int n = y*4 + x/8;
-            BYTE bit = (BYTE)(0x80 >> (x & 7));
-            if (x == y) { xorMask[n] |= bit; pixel = 0xffffffffUL; }
-            else if (x == 0 || y == 31) pixel = 0xff000000UL;
-            else andMask[n] |= bit;
-            if (invert && x == 13 && y == 17) xorMask[n] |= bit;
-        }
-        h = (h ^ pixel) * 16777619UL;
+        if (x == y) { xorMask[n] |= bit; pixel = 0xffffffffUL; }
+        else if (x == 0 || y == 31) pixel = 0xff000000UL;
+        else andMask[n] |= bit;
+        if (invert && x == 13 && y == 17) xorMask[n] |= bit;
+        image[y*64+x] = pixel;
     }
+    if (invert) {
+        int nx, ny;
+        image[17*64+13] = 0xff000000UL;
+        for (ny = 16; ny <= 18; ++ny) for (nx = 12; nx <= 14; ++nx)
+            if (!image[ny*64+nx]) image[ny*64+nx] = 0xffffffffUL;
+    }
+    for (i = 0; i < 64*64; ++i) h = (h ^ image[i]) * 16777619UL;
     *hash = h;
     return CreateCursor(inst, 7, 9, 32, 32, andMask, xorMask);
 }
@@ -126,7 +135,76 @@ static BOOL check_alpha(HDC dc, HCURSOR previous)
     return ok && hashes[0] != hashes[1] && hashes[0] == hashes[2];
 }
 
-int main(void)
+/* "shapes": Windows' own pointers on the desktop, each held for a while so that the host can
+ * take its picture (CURSORQA SHAPE lines say when and where): the arrow, the I-beam, the
+ * hourglass and an animated one from the Cursors folder. Each must go to the cursor queue
+ * (accepted, not declined) with its own image, and the animated one must keep changing. */
+static int shapes(HDC dc)
+{
+    static const struct { const char *name; LPCSTR id; } system[] = {
+        { "arrow", IDC_ARROW }, { "ibeam", IDC_IBEAM }, { "wait", IDC_WAIT }, { "appstarting", IDC_APPSTARTING } };
+    static const char *animated[] = { "hourglas.ani", "busy_l.ani", "busy_m.ani", "aero_busy.ani", "stopwtch.ani" };
+    RB2K_CURSOR_STATS s, t;
+    char path[MAX_PATH];
+    ULONG accepted, hashes[8], i, n = 0;
+    int ok = 1, k;
+    POINT p = {340, 320}, at;
+    SetCursorPos(p.x, p.y);
+    for (i = 0; i < sizeof(system) / sizeof(system[0]); ++i) {
+        HCURSOR c = LoadCursorA(NULL, system[i].id);
+        if (!c || !snapshot(dc, &s)) { ok = 0; continue; }
+        accepted = s.accepted[0] + s.accepted[1] + s.accepted[2];
+        active = c; SetCursor(c);
+        SetCursorPos(p.x + (LONG)i * 40, p.y); Sleep(300);
+        if (!snapshot(dc, &t)) { ok = 0; continue; }
+        GetCursorPos(&at);
+        printf("CURSORQA SHAPE %s at=%ld,%ld visible=%lu accepted_delta=%lu declined_delta=%lu inverted_delta=%lu size=%lux%lu "
+               "hot=%lu,%lu x=%ld y=%ld hash=%08lx\n", system[i].name, at.x, at.y, t.visible,
+               t.accepted[0] + t.accepted[1] + t.accepted[2] - accepted, t.declined - s.declined,
+               t.inverted - s.inverted, t.width, t.height, t.hotX, t.hotY, t.x, t.y, t.hash);
+        ok &= t.visible && t.declined == s.declined && t.x == p.x + (LONG)i * 40 && t.y == p.y;
+        hashes[n++] = t.hash;
+        Sleep(5000);   /* the picture */
+    }
+    /* The arrow, I-beam and hourglass differ; app-starting is animated (an arrow with an hourglass
+     * that turns), and a frame of it may match another shape when its snapshot is taken. */
+    for (i = 0; i < n && i < 3; ++i) for (k = 0; k < (int)i; ++k) if (hashes[i] == hashes[k]) ok = 0;
+    /* An animated pointer: its frames come as new shapes. */
+    for (i = 0; i < sizeof(animated) / sizeof(animated[0]); ++i) {
+        HCURSOR c;
+        ULONG frames = 0, last;
+        GetWindowsDirectoryA(path, sizeof(path));
+        lstrcatA(path, "\\Cursors\\");
+        lstrcatA(path, animated[i]);
+        c = LoadCursorFromFileA(path);
+        if (!c) continue;
+        if (!snapshot(dc, &s)) { ok = 0; break; }
+        active = c; SetCursor(c); SetCursorPos(p.x + 200, p.y);
+        Sleep(100);
+        snapshot(dc, &t); last = t.hash;
+        for (k = 0; k < 40; ++k) {   /* 4 s */
+            Sleep(100);
+            if (!snapshot(dc, &t)) break;
+            if (t.hash != last) { ++frames; last = t.hash; }
+            if (k == 5 || k == 15 || k == 25) {
+                GetCursorPos(&at);
+                printf("CURSORQA SHAPE animated-%d %s at=%ld,%ld visible=%lu x=%ld y=%ld hash=%08lx\n", k / 10,
+                       animated[i], at.x, at.y, t.visible, t.x, t.y, t.hash);
+            }
+        }
+        printf("CURSORQA animated %s frames_changed=%lu accepted_delta=%lu declined_delta=%lu visible=%lu\n",
+               animated[i], frames, t.accepted[0] + t.accepted[1] + t.accepted[2] -
+               (s.accepted[0] + s.accepted[1] + s.accepted[2]), t.declined - s.declined, t.visible);
+        ok &= t.visible && frames >= 3 && t.declined == s.declined;
+        DestroyCursor(c);
+        break;
+    }
+    if (i == sizeof(animated) / sizeof(animated[0])) { printf("CURSORQA animated none found\n"); ok = 0; }
+    printf("CURSORQA shapes %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+int main(int argc, char **argv)
 {
     WNDCLASSA wc = {0};
     RB2K_CURSOR_STATS first, s;
@@ -137,10 +215,10 @@ int main(void)
     RECT client;
     POINT saved, p = {70,70};
     HBRUSH brush;
-    ULONG hash, unused, moves, hides;
+    ULONG hash, invertHash, moves, hides;
     int count = 0, ok = 1;
     shape = pointer(inst, FALSE, &hash);
-    invert = pointer(inst, TRUE, &unused);
+    invert = pointer(inst, TRUE, &invertHash);
     wc.lpfnWndProc = procedure; wc.hInstance = inst; wc.lpszClassName = "RipplePointerQA";
     if (!shape || !invert || !RegisterClassA(&wc)) return 1;
     GetCursorPos(&saved);
@@ -151,6 +229,25 @@ int main(void)
     SetForegroundWindow(window);
     dc = GetDC(window);
     if (!dc || !snapshot(dc, &first)) return 1;
+    setvbuf(stdout, NULL, _IONBF, 0);
+    /* With the hardware pointer off this still shows the shapes (GDI draws them into the
+     * frame), for pictures to compare. */
+    if (argc > 1 && !lstrcmpiA(argv[1], "shapes")) {
+        printf("CURSORQA shapes hardware=%lu\n", first.enabled);
+        int rc;
+        /* The pointer stays over this window, which hands it the shape under test. */
+        RECT all;
+        MoveWindow(window, 300, 250, 400, 150, TRUE);
+        GetClientRect(window, &all);
+        brush = CreateSolidBrush(RGB(29,167,91));
+        FillRect(dc, &all, brush); DeleteObject(brush);
+        do { ++count; } while (ShowCursor(TRUE) < 0 && count < 32);
+        rc = shapes(dc);
+        while (count-- > 0) ShowCursor(FALSE);
+        SetCursorPos(saved.x, saved.y);
+        ReleaseDC(window, dc); DestroyWindow(window);
+        return rc;
+    }
     if (!first.enabled) { puts("CURSORQA hardware option off"); return 0; }
     GetClientRect(window, &client);
     brush = CreateSolidBrush(RGB(29,167,91));
@@ -177,9 +274,10 @@ int main(void)
     ok &= !s.visible && s.hides > hides;
     active = invert; SetCursor(active); Sleep(80);
     if (!snapshot(dc,&s)) return 1;
-    printf("CURSORQA invert visible=%lu decline_delta=%lu invert_delta=%lu\n",s.visible,
-           s.declined-first.declined,s.inverted-first.inverted);
-    ok &= !s.visible && s.inverted > first.inverted;
+    /* No longer declined to GDI's pointer in the frame: drawn black with a white edge. */
+    printf("CURSORQA invert visible=%lu decline_delta=%lu invert_delta=%lu hash=%08lx expected=%08lx\n",s.visible,
+           s.declined-first.declined,s.inverted-first.inverted,s.hash,invertHash);
+    ok &= s.visible && s.inverted > first.inverted && s.declined == first.declined && s.hash == invertHash;
     ok &= check_alpha(dc, invert);
     active = shape; SetCursor(active); Sleep(80);
     if (!snapshot(dc,&s)) return 1;

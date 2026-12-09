@@ -826,6 +826,10 @@ VP_STATUS rb_gpu_stop(RB2K_GPU *gpu)
             VideoPortFreeCommonBuffer(gpu->extension, gpu->asyncDma.allocated, gpu->asyncDma.data, gpu->asyncDma.bus, TRUE);
             gpu->asyncDma.data = NULL;
         }
+        if (gpu->queryDma.data) {
+            VideoPortFreeCommonBuffer(gpu->extension, gpu->queryDma.allocated, gpu->queryDma.data, gpu->queryDma.bus, TRUE);
+            gpu->queryDma.data = NULL;
+        }
     }
     if (!cleanup && gpu->dma) {
         VideoPortFreeCommonBuffer(gpu->extension, gpu->allocated, gpu->dma, gpu->bus, TRUE);

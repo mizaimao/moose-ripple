@@ -45,6 +45,8 @@ typedef struct {
      * entries, the next one replaced at ffNext. */
     ULONG ffKeys[RB2K_D7_FF_KEYS][1 + RB2K_D8_FF_FIELDS], ffUsed, ffNext;
     ULONG stencilRef;                   /* the reference value sent, plus 0x100 once sent */
+    ULONG queryMade[RB2K_D9_QUERIES / 32];   /* occlusion query objects made in this context, a bit a slot */
+    ULONG queryActive;                  /* the occlusion query counting in this context: its slot plus one */
 } RB2K_D7_STATE;
 
 /* Attachment to the colour contexts of images, one bit per slot of
@@ -73,6 +75,17 @@ typedef struct {
     ULONG depth;                                /* a volume's slices; 1 otherwise */
     ULONG attached[RB2K_SLOT_WORDS];    /* the colour contexts it is attached to, a bit per image slot */
 } RB2K_TEXTURE;
+/* A Direct3D 9 occlusion query slot (RB2K_D9_QUERIES). The host writes its answer, a
+ * virgl_host_query_state, into the slot's 16 bytes of queryDma, the backing of resource. */
+enum { RB2K_QUERY_IDLE, RB2K_QUERY_BEGUN, RB2K_QUERY_ENDED, RB2K_QUERY_KNOWN };
+typedef struct {
+    ULONG resource;                     /* a 16-byte VIRGL_BIND_CUSTOM buffer; 0 until made */
+    ULONG attached[RB2K_SLOT_WORDS]; /* the colour contexts it is attached to, a bit per image slot */
+    struct RB2K_IMAGE *image;           /* the context the query was begun in */
+    ULONG state;                        /* RB2K_QUERY_* */
+    ULONG after;                        /* ENDED: the count is the host's once a fence from this one on is answered */
+    ULONG count;                        /* KNOWN: the samples that passed */
+} RB2K_QUERY;
 /* A vertex or index buffer of a Direct3D 8 or 9 program: a host buffer resource, attached like
  * a texture to each colour context that draws from it. handle is what the display driver
  * names it by (RB2K_D8_BUFFER_SLOT), id the host resource. */
@@ -224,6 +237,7 @@ typedef struct {
     BOOLEAN tlPacked;        /* RippleTlPacked: passed on to the display driver (RB2K_DD_TL_PACKED) */
     BOOLEAN ffHost;          /* RippleD3D8FfHost (on unless 0): passed on as RB2K_DD_FF_HOST */
     BOOLEAN xfHost;          /* RippleD3D8XfHost (on unless 0): passed on as RB2K_DD_XF_HOST */
+    BOOLEAN occlusion;       /* RippleD3D9Occlusion (on unless 0): passed on as RB2K_DD_OCCLUSION */
     BOOLEAN noDirectUploads; /* RippleD3D7DirectUploads=0: IOCTL_RB2K_D8_BUFFER_DIRECT is refused */
     BOOLEAN earlyIdleOnly;   /* RippleD3D7EarlyIdleOnly: no early packet while a frame's end is in flight */
     BOOLEAN depthMoveWait;   /* RippleDepthMoveWait: a depth buffer leaving a target waits for that target's frame */
@@ -264,6 +278,8 @@ typedef struct {
     RB2K_BUFFER buffers[RB2K_D8_BUFFERS];
     RB2K_KEPT_BUFFER kept[RB2K_D8_KEPT];
     ULONG fenceDone;        /* the newest fenced packet answered */
+    RB2K_QUERY queries[RB2K_D9_QUERIES];
+    RB2K_DMA_SEGMENT queryDma;      /* the host's answers to the queries, 16 bytes a slot */
     BOOLEAN noKeptBuffers;  /* RippleD3D8KeepArenas=0: every freed arena's host buffer goes */
     ULONG bufferSerial, bufferNext;
     ULONG programSerial, programNext;
@@ -419,6 +435,9 @@ BOOLEAN rb_gpu_buffer_create(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_BUFFER
 BOOLEAN rb_gpu_buffer_attach(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_BUFFER *buffer, const RB2K_IMAGE *image);
 BOOLEAN rb_gpu_buffer_free(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_BUFFER *buffer, BOOLEAN flush);
 void rb_gpu_buffer_forget(RB2K_GPU *gpu);
+BOOLEAN rb_gpu_query(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_IMAGE *image, ULONG op, ULONG slot);
+VP_STATUS rb_gpu_queries(RB2K_GPU *gpu, BOOLEAN flush, RB2K_D9_QUERY_RESULTS *out);
+void rb_gpu_query_forget(RB2K_GPU *gpu, BOOLEAN free);
 BOOLEAN rb_gpu_buffer_write(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_IMAGE *image, RB2K_BUFFER *buffer,
                             ULONG offset, ULONG bytes, const UCHAR *data);
 BOOLEAN rb_gpu_prepare_target(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_IMAGE *image);

@@ -26,7 +26,7 @@
 #define D3DERR_TOOMANYOPERATIONS MAKE_DDHRESULT(2077)
 #endif
 
-enum { MaxContexts = 16, MaxCommandBytes = 1 << 20, TextureStages = 8, MaxTextures = 1024, MaxLights = 32,
+enum { MaxContexts = 16, MaxCommandBytes = 1 << 20, TextureStages = 8, MaxTextures = 4096, MaxLights = 32,
        MaxBuffers = 4096, MaxShaders = 512, MaxVertexShaders = 512 };
 /* Shader model 2 has sixteen samplers: textures and sampler states are kept for all of them; the
  * fixed-function stages are the first TextureStages. */
@@ -45,7 +45,13 @@ typedef struct {
  * samples and reads, and its miniport programs, one per fog setting
  * (program zero when it could not be translated). */
 enum { ShaderVariants = 4 };
-enum { TlLayouts = 12 };    /* vertex layouts of transformed draws with a program of their own (tl_layout_program) */
+enum { TlLayouts = 12 };
+/* Direct3D 9 occlusion queries a context has made, each with a miniport slot (RB2K_D9_QUERIES
+ * shared by all contexts) or NoSlot; where each one is (Occ*). An occlusion query without a
+ * count from the host is answered with VisibleCount samples, so what it guards is drawn. */
+enum { MaxOcclusion = 64, NoSlot = 0xffffffffUL, VisibleCount = 0x10000000UL,
+       OccMade = 0, OccBegun, OccWaiting, OccVisible };
+enum { MaxEvents = 64 };     /* Direct3D 9 event queries issued and not yet answered, a context */    /* vertex layouts of transformed draws with a program of their own (tl_layout_program) */
 typedef struct {
     ULONG handle, samplers, coords, tokenCount, constants;   /* constants: 8, or 32 for shader model 2 */
     ULONG *tokens;
@@ -171,6 +177,12 @@ typedef struct {
     D8_STATEBLOCK *blocks;
     RB2K_D3D8_DRAW draw8;       /* the pixel shader batch being filled */
     D7_STAGE stages[SamplerStages];
+    /* Direct3D 9 event queries ended (D3DISSUE_END) and not yet answered: their numbers. */
+    ULONG eventCount, events[MaxEvents];
+    /* Direct3D 9 occlusion queries made: the runtime's number, the slot, the state; occPolls:
+     * polls since a waiting query was last answered. */
+    ULONG occCount, occPolls;
+    struct { ULONG handle, slot, state; } occ[MaxOcclusion];
 } D7_CONTEXT;
 /* A system-memory texture registered through CreateSurfaceEx. The address
  * belongs to the owning process, which is current during its callbacks. */
@@ -265,6 +277,7 @@ static struct { ULONG count, reasons[RbPsReasons + 2], detail, elements, bytes, 
 static void release_shaders(D7_CONTEXT *c);
 static void release_arenas(D7_CONTEXT *c);
 static void d9_release(D7_CONTEXT *c);
+static void d9_queries_release(D7_CONTEXT *c);
 static void release_blocks(D7_CONTEXT *c);
 static void stencil_state(const D7_CONTEXT *c, const DD_SLOT *z, ULONG *stencil, ULONG *ref);
 static HSEMAPHORE registry;
@@ -285,8 +298,14 @@ static BYTE *indexScratch;      /* indices copied out of the process before use 
 static RB2K_D3D8_PROGRAM *programScratch;   /* a translated pixel shader on its way */
 static ULONG indexScratchCount;   /* bytes */
 static D7_CONTEXT contexts[MaxContexts];
+static void d9_queries_lost(DISPLAY *d);
 static ULONG lastContext;
 static D7_TEXTURE *textures;
+/* Where find_texture last found a handle, by (handle, local): a hit is checked against the record,
+ * so a stale entry only costs the scan. Call of Duty 2 registers more than 1024 textures (#453),
+ * too many to scan the table for every draw. */
+enum { TextureCacheSize = 4096 };
+static USHORT *textureCache;
 static ULONG textureEpoch = 1;
 /* Advanced after each queued draw: textures a draw chooses carry the same stamp. */
 static ULONG useClock = 1;
@@ -302,6 +321,7 @@ void rb_d7_init(void)
     cycles();   /* the first time stamp, so that a report measures the rate over a long time */
     if (!registry) registry = EngCreateSemaphore();
     if (!textures) textures = EngAllocMem(FL_ZERO_MEMORY, MaxTextures * sizeof(*textures), 't7bR');
+    if (!textureCache) textureCache = EngAllocMem(FL_ZERO_MEMORY, TextureCacheSize * sizeof(*textureCache), 'c7bR');
     if (!buffers) buffers = EngAllocMem(FL_ZERO_MEMORY, MaxBuffers * sizeof(*buffers), 'b8bR');
     if (!bufferWrites) bufferWrites = EngAllocMem(FL_ZERO_MEMORY, MaxBuffers * sizeof(*bufferWrites), 'w8bR');
     if (!programScratch) programScratch = EngAllocMem(0, sizeof(*programScratch), 's8bR');
@@ -400,6 +420,7 @@ static ULONG flush_draws(ULONG reason)
         ULONG i;
         ++d->d7draw.drawFailures;
         d->d7draw.lastDrawError = error;
+        d9_queries_lost(d);   /* and the host's occlusion counts */
         /* A transport reset releases the host textures: upload them again. */
         for (i = 0; textures && i < MaxTextures; ++i)
             if (textures[i].display == d) textures[i].host = 0;
@@ -520,9 +541,17 @@ void rb_d7_disable(DISPLAY *d)
 
 static D7_TEXTURE *find_texture(PDD_DIRECTDRAW_LOCAL local, ULONG handle)
 {
-    ULONG i;
-    for (i = 0; textures && handle && i < MaxTextures; ++i)
-        if (textures[i].handle == handle && textures[i].local == local) return &textures[i];
+    ULONG i, key = (handle ^ (ULONG)local >> 4) & (TextureCacheSize - 1);
+    if (!textures || !handle) return NULL;
+    if (textureCache) {
+        i = textureCache[key];
+        if (i < MaxTextures && textures[i].handle == handle && textures[i].local == local) return &textures[i];
+    }
+    for (i = 0; i < MaxTextures; ++i)
+        if (textures[i].handle == handle && textures[i].local == local) {
+            if (textureCache) textureCache[key] = (USHORT)i;
+            return &textures[i];
+        }
     return NULL;
 }
 
@@ -619,6 +648,41 @@ static int cube_face(PDD_SURFACE_LOCAL s)
     return -1;
 }
 
+static ULONG level_side(ULONG size, ULONG level);
+
+/* A system-memory DXT texture that a Direct3D 9 runtime describes by its bytes: each surface's
+ * width is the bytes of one row of 4x4 blocks and its height the rows of blocks (a 64x4 DXT1 is
+ * 128x1). Its texel pitch would be less than a row of its blocks. */
+static BOOL described_by_bytes(const D7_TEXTURE *t)
+{
+    return t->blocks && compressed(t->format) && t->pitch < rb_d7_row_bytes(t->format, t->width);
+}
+
+/* The size a level's surface carries, worked out from the top's size and the level: half the
+ * level above, at least 1; for a texture described by bytes, the bytes and block rows of that
+ * level (the top of a DXT texture is a whole number of blocks, so its texel size follows). The
+ * smallest levels of such a texture are all one block, so only the sizes tell them apart. */
+static void level_surface_size(const D7_TEXTURE *t, ULONG level, ULONG *width, ULONG *height)
+{
+    if (described_by_bytes(t)) {
+        ULONG block = rb_d7_row_bytes(t->format, 4);
+        ULONG w = level_side(t->width / block * 4, level), h = level_side(t->height * 4, level);
+        *width = rb_d7_row_bytes(t->format, w);
+        *height = rb_d7_rows(t->format, h);
+    } else {
+        *width = level_side(t->width, level);
+        *height = level_side(t->height, level);
+    }
+}
+
+/* Whether a texture has every level down to 1x1. */
+static BOOL full_chain(const D7_TEXTURE *t)
+{
+    ULONG w = t->width, h = t->height;
+    if (described_by_bytes(t)) { w = t->width / rb_d7_row_bytes(t->format, 4) * 4; h = t->height * 4; }
+    return !(w >> t->levels || h >> t->levels);
+}
+
 /* The levels of one face below its top surface: each is attached to the
  * one above and is half its size (a cube's top face also holds the other
  * faces, so only mipmap sublevels count there). Returns the level count;
@@ -633,6 +697,7 @@ static ULONG face_levels(D7_TEXTURE *t, ULONG face, PDD_SURFACE_LOCAL top, BOOL 
     while (t->mipmaps && levels < RB2K_D7_LEVELS) {
         PDD_ATTACHLIST a;
         PDD_SURFACE_GLOBAL mg;
+        ULONG want, wantHeight;
         PDD_SURFACE_LOCAL n = NULL;
         if (!m->lpAttachList) { *stop = 0; break; }
         for (a = m->lpAttachList; a && !n; a = a->lpLink) {
@@ -645,8 +710,17 @@ static ULONG face_levels(D7_TEXTURE *t, ULONG face, PDD_SURFACE_LOCAL top, BOOL 
         if (!(m = n)) { *stop = 1; break; }
         if (!(m->ddsCaps.dwCaps & DDSCAPS_MIPMAP)) { *stop = 2; break; }
         mg = m->lpGbl;
-        if (!mg || mg->wWidth != max(1, t->width >> levels) || mg->wHeight != max(1, t->height >> levels)) {
+        level_surface_size(t, levels, &want, &wantHeight);
+        if (!mg || mg->wWidth != want || mg->wHeight != wantHeight) {
+            ULONG *z = t->display->d7draw.sizeStop;
+            const DDPIXELFORMAT *f = &top->lpGbl->ddpfSurface;
             *stop = 3;
+            z[0] = t->width << 16 | t->height;
+            z[1] = levels;
+            z[2] = want << 16 | wantHeight;
+            z[3] = mg ? (ULONG)mg->wWidth << 16 | mg->wHeight : 0;
+            z[4] = f->dwFlags;
+            z[5] = f->dwFlags & DDPF_FOURCC ? f->dwFourCC : 0;
             break;
         }
         if (!mg->fpVidMem || mg->lPitch <= 0) { *stop = 4; break; }
@@ -655,6 +729,14 @@ static ULONG face_levels(D7_TEXTURE *t, ULONG face, PDD_SURFACE_LOCAL top, BOOL 
         ++levels;
     }
     return levels;
+}
+
+/* A draw's cull word for the miniport: the culling, and above it how triangles are filled
+ * (0 solid, 1 wireframe as lines, 2 as points at the vertices). */
+static ULONG cull_fill(const D7_CONTEXT *c)
+{
+    ULONG cull = c->cull >= D3DCULL_NONE && c->cull <= D3DCULL_CCW ? c->cull : D3DCULL_NONE;
+    return cull | (c->fill == D3DFILL_WIREFRAME ? 1 : c->fill == D3DFILL_POINT ? 2 : 0) << 4;
 }
 
 static void register_texture(DISPLAY *d, PDD_DIRECTDRAW_LOCAL local, PDD_SURFACE_LOCAL l)
@@ -667,6 +749,9 @@ static void register_texture(DISPLAY *d, PDD_DIRECTDRAW_LOCAL local, PDD_SURFACE
     if (t) release_texture(t, TRUE);
     if (!g->fpVidMem) {
         ++d->d7draw.regNoMemory;
+        if (t) ++d->d7draw.noMemoryKnown;
+        else if (l->lpSurfMore && (l->lpSurfMore->ddsCapsEx.dwCaps2 & DDSCAPS2_MIPMAPSUBLEVEL)) ++d->d7draw.noMemorySublevel;
+        else ++d->d7draw.noMemoryOther;
         d->d7draw.noMemoryCaps = l->ddsCaps.dwCaps;
         d->d7draw.noMemoryCaps2 = l->lpSurfMore ? l->lpSurfMore->ddsCapsEx.dwCaps2 : 0;
         d->d7draw.noMemoryFormat = g->ddpfSurface.dwFlags;
@@ -787,8 +872,25 @@ static void register_texture(DISPLAY *d, PDD_DIRECTDRAW_LOCAL local, PDD_SURFACE
             ++d->d7draw.volumeTextures;
         }
         t->levels = face_levels(t, 0, l, FALSE, &stop);
+        if (t->mipmaps && compressed(t->format) && stop < 5 && !full_chain(t)) {
+            /* For d7draw: the first sixteen compressed chains that stop early, with the sizes the
+             * runtime gave each surface along the chain (first attachments from the top). */
+            if (d->d7draw.sizeStops < 16) {
+                ULONG *e = d->d7draw.sizeStopLog[d->d7draw.sizeStops], *c = d->d7draw.sizeStopChain[d->d7draw.sizeStops], j;
+                PDD_SURFACE_LOCAL w = l;
+                e[0] = t->width << 16 | t->height;
+                e[1] = stop << 16 | t->levels;
+                e[2] = g->ddpfSurface.dwFlags & DDPF_FOURCC ? g->ddpfSurface.dwFourCC : 0;
+                for (j = 0; w && j < 15; ++j) {
+                    c[j] = w->lpGbl ? (ULONG)w->lpGbl->wWidth << 16 | w->lpGbl->wHeight : 0xffffffffUL;
+                    w = w->lpAttachList ? w->lpAttachList->lpAttached : NULL;
+                }
+                c[15] = l->ddsCaps.dwCaps;
+            }
+            ++d->d7draw.sizeStops;
+        }
         if (t->mipmaps) {
-            if (stop < 5 && (t->width >> t->levels || t->height >> t->levels)) ++d->d7draw.mipStops[stop];
+            if (stop < 5 && !full_chain(t)) ++d->d7draw.mipStops[stop];
             else ++d->d7draw.mipChains;
         }
     }
@@ -1102,6 +1204,7 @@ static DWORD APIENTRY register_surface(PDD_CREATESURFACEEXDATA a)
     else {
         slot->local = a->lpDDLcl;
         slot->d3dHandle = l->lpSurfMore->dwSurfaceHandle;
+        if (slot->chain) rb_dd_chain_event(d, 4, l, l->lpGbl, slot->d3dHandle);
         if (slot->chain) {
             /* Direct3D registers only the front of a full-screen chain; the
              * back buffer hangs off it and has a handle of its own. */
@@ -1113,6 +1216,7 @@ static DWORD APIENTRY register_surface(PDD_CREATESURFACEEXDATA a)
                     (bs->local && bs->local != a->lpDDLcl)) continue;
                 bs->local = a->lpDDLcl;
                 bs->d3dHandle = b->lpSurfMore->dwSurfaceHandle;
+                rb_dd_chain_event(d, 4, b, b->lpGbl, bs->d3dHandle);
                 ++d->d7draw.chainBacks;
             }
         }
@@ -1145,6 +1249,7 @@ static DWORD APIENTRY destroy_local(PDD_DESTROYDDLOCALDATA a)
             release_arenas(&contexts[i]);
             release_shaders(&contexts[i]);
             d9_release(&contexts[i]);
+            d9_queries_release(&contexts[i]);
             RtlZeroMemory(&contexts[i], sizeof(contexts[i]));
         }
     }
@@ -1231,6 +1336,7 @@ static DWORD APIENTRY create_context(LPD3DNTHAL_CONTEXTCREATEDATA a)
             c->local = local;
             c->owner = s->owner;
             c->target = s->id;
+            rb_dd_note_target(c->display, c->target);
             c->depth = z ? z->id : 0;
             c->zEnable = z ? D3DZB_TRUE : D3DZB_FALSE;
             c->zWrite = TRUE;
@@ -1288,6 +1394,7 @@ static DWORD APIENTRY destroy_context(LPD3DNTHAL_CONTEXTDESTROYDATA a)
         release_arenas(c);
         release_shaders(c);
         d9_release(c);
+        d9_queries_release(c);
         RtlZeroMemory(c, sizeof(*c));
         EngReleaseSemaphore(d->ddLock);
     }
@@ -2419,7 +2526,6 @@ static HRESULT triangles(D7_CONTEXT *c, LPD3DNTHAL_DRAWPRIMITIVES2DATA a, ULONG 
     if (FAILED(hr)) return hr;
     if (hr != DD_OK) return DD_OK;      /* left out: see render_surfaces */
     if (!p->primitives) return DD_OK;
-    if (c->fill != D3DFILL_SOLID) { skip(c, RB2K_D7_SKIP_FILL, p->primitives); return DD_OK; }
     /* Direct3D 8 stages beyond these two (a third stage, bump mapping) go to the
      * stage program of the shader path. */
     /* So do the stages with a cube map or a volume, the points whose sizes the vertex shader
@@ -2535,7 +2641,7 @@ static HRESULT triangles(D7_CONTEXT *c, LPD3DNTHAL_DRAWPRIMITIVES2DATA a, ULONG 
         c->dstBlend >= D3DBLEND_ZERO && c->dstBlend <= D3DBLEND_BOTHINVSRCALPHA)
         draw->blend = RB2K_D7_ON | (c->srcBlend << 8) | c->dstBlend | (s->alpha ? RB2K_BLEND_DEST_ALPHA : 0);
     draw->blend |= no_write(c);
-    draw->cull = c->cull >= D3DCULL_NONE && c->cull <= D3DCULL_CCW ? c->cull : D3DCULL_NONE;
+    draw->cull = cull_fill(c);
     draw->specular = c->specular ? 1 : 0;
     draw->factor = c->factor;
     draw->sampler = (st->addressU >= 1 && st->addressU <= 4 ? st->addressU : 1) |
@@ -3163,7 +3269,7 @@ static BOOL pixel_states(D7_CONTEXT *c, RB2K_D3D8_DRAW *draw, const D8_SHADER *s
         c->dstBlend >= D3DBLEND_ZERO && c->dstBlend <= D3DBLEND_BOTHINVSRCALPHA)
         draw->blend = RB2K_D7_ON | (c->srcBlend << 8) | c->dstBlend | (s->alpha ? RB2K_BLEND_DEST_ALPHA : 0);
     draw->blend |= no_write(c);
-    draw->cull = c->cull >= D3DCULL_NONE && c->cull <= D3DCULL_CCW ? c->cull : D3DCULL_NONE;
+    draw->cull = cull_fill(c);
     draw->program = program;
     draw->fog = fog;
     draw->fogColor = c->fogColor;
@@ -3275,7 +3381,6 @@ static HRESULT shader_triangles(D7_CONTEXT *c, const PRIMS *p)
     if (FAILED(hr)) return hr;
     if (hr != DD_OK) return DD_OK;      /* left out: see render_surfaces */
     if (!p->primitives) return DD_OK;
-    if (c->fill != D3DFILL_SOLID) { skip(c, RB2K_D7_SKIP_FILL, p->primitives); return DD_OK; }
     position = fvf & D3DFVF_POSITION_MASK;
     objectSpace = position != D3DFVF_XYZRHW;
     /* Fog as for the fixed-function draws (fog_draw). */
@@ -3553,7 +3658,6 @@ static HRESULT program_triangles(D7_CONTEXT *c, const PRIMS *p)
     if (FAILED(hr)) return hr;
     if (hr != DD_OK) return DD_OK;      /* left out: see render_surfaces */
     if (!p->primitives) return DD_OK;
-    if (c->fill != D3DFILL_SOLID) { skip(c, RB2K_D7_SKIP_FILL, p->primitives); return DD_OK; }
     if (c->fog) {
         if (c->fogTable >= D3DFOG_EXP && c->fogTable <= D3DFOG_LINEAR)
             fog = RB2K_D7_FOG_TABLE | c->fogTable << RB2K_D7_FOG_MODE_SHIFT | (c->wNear != c->wFar ? RB2K_D7_FOG_W : 0);
@@ -4008,6 +4112,174 @@ static HRESULT part_clear(D7_CONTEXT *c, const DD_SLOT *s, const DD_SLOT *z, ULO
                           ULONG depthBits, ULONG stencil, LONG x0, LONG y0, LONG x1, LONG y1);
 
 /* COLORFILL: a target or a plain surface filled with a D3DCOLOR, as a clear of it. */
+/* Direct3D 9 queries: the event and the occlusion query (RbGdi2Query). An event is answered
+ * "done" at the end of the command buffer that ends it: the commands before it have been
+ * handed to the host by then, which keeps their order with everything that follows. An
+ * occlusion query's BEGIN and END go into the draw queue in order with the draws (a query
+ * record) and its count is answered once the host has written it (d9_responses). */
+static ULONG occSlots[RB2K_D9_QUERIES / 32];   /* the miniport's slots in use */
+
+static ULONG occ_find(D7_CONTEXT *c, ULONG handle)
+{
+    ULONG i;
+    for (i = 0; i < c->occCount && c->occ[i].handle != handle; ++i) ;
+    return i;
+}
+
+static void occ_free(D7_CONTEXT *c, ULONG i)
+{
+    ULONG slot = c->occ[i].slot;
+    if (slot != NoSlot) occSlots[slot / 32] &= ~(1UL << (slot & 31));
+    c->occ[i] = c->occ[--c->occCount];
+}
+
+/* A BEGIN or END record into the draw queue for the current render target. */
+static BOOL occ_record(D7_CONTEXT *c, ULONG op, ULONG slot)
+{
+    RB2K_D9_QUERY_OP *q;
+    if (!c->target || FAILED(make_draw_room(c->display, c->target, sizeof(*q)))) return FALSE;
+    *(ULONG *)(drawQueue + drawQueueBytes) = sizeof(*q) | RB2K_D9_QUERY_RECORD;
+    q = (RB2K_D9_QUERY_OP *)(drawQueue + drawQueueBytes + sizeof(ULONG));
+    q->target = c->target;
+    q->op = op;
+    q->slot = slot;
+    drawQueueBytes += sizeof(ULONG) + sizeof(*q);
+    c->queued = TRUE;
+    return TRUE;
+}
+
+static void d9_query(D7_CONTEXT *c, ULONG op, const ULONG *q)
+{
+    ULONG *occStats = c->display->d7draw.occlusion, i, o = occ_find(c, q[0]);
+    if (op == RbDp2CreateQuery) {
+        if (q[1] == 9 && c->display->occlusion && o == c->occCount && c->occCount < MaxOcclusion) {
+            ULONG slot;   /* D3DQUERYTYPE_OCCLUSION */
+            for (slot = 0; slot < RB2K_D9_QUERIES && (occSlots[slot / 32] & (1UL << (slot & 31))); ++slot) ;
+            if (slot < RB2K_D9_QUERIES) occSlots[slot / 32] |= 1UL << (slot & 31);
+            else slot = NoSlot;
+            c->occ[c->occCount].handle = q[0];
+            c->occ[c->occCount].slot = slot;
+            c->occ[c->occCount++].state = OccMade;
+            ++occStats[RB2K_D9_OCC_MADE];
+        } else if (q[1] != 8) ++c->display->d7draw.d9Ignored[RB2K_D9_IGNORED_QUERY];   /* not D3DQUERYTYPE_EVENT */
+        return;
+    }
+    if (o < c->occCount) {
+        if (op == RbDp2DeleteQuery) occ_free(c, o);
+        else if (q[1] & 2) {   /* D3DISSUE_BEGIN */
+            BOOL begun = c->occ[o].slot != NoSlot && occ_record(c, RB2K_D9_QUERY_BEGIN, c->occ[o].slot);
+            c->occ[o].state = begun ? OccBegun : OccVisible;
+            if (begun) ++occStats[RB2K_D9_OCC_BEGUN];
+        } else if (q[1] & 1)   /* D3DISSUE_END */
+            c->occ[o].state = c->occ[o].state == OccBegun && occ_record(c, RB2K_D9_QUERY_END, c->occ[o].slot) ?
+                OccWaiting : OccVisible;
+        return;
+    }
+    for (i = 0; i < c->eventCount && c->events[i] != q[0]; ++i) ;
+    if (op == RbDp2DeleteQuery) {
+        if (i < c->eventCount) c->events[i] = c->events[--c->eventCount];
+    } else if ((q[1] & 1) && i == c->eventCount) {   /* D3DISSUE_END */
+        if (c->eventCount < MaxEvents) c->events[c->eventCount++] = q[0];
+        else ++c->display->d7draw.d9Ignored[RB2K_D9_IGNORED_QUERY];
+    }
+}
+
+/* A context goes: its occlusion queries give their slots back. */
+static void d9_queries_release(D7_CONTEXT *c)
+{
+    while (c->occCount) occ_free(c, c->occCount - 1);
+    c->eventCount = 0;
+}
+
+/* The host's counts are lost (a transport reset): waiting queries are answered as visible. */
+static void d9_queries_lost(DISPLAY *d)
+{
+    ULONG i, k;
+    for (i = 0; i < MaxContexts; ++i)
+        for (k = 0; contexts[i].display == d && k < contexts[i].occCount; ++k)
+            if (contexts[i].occ[k].state == OccBegun || contexts[i].occ[k].state == OccWaiting)
+                contexts[i].occ[k].state = OccVisible;
+}
+
+/* The answers go over the command buffer (D3DDP2OP_RESPONSEQUERY: each query's number, the size
+ * of its data and the data), with D3DDP2OP_RESPONSECONTINUE after them when not all fit: the
+ * runtime then sends an empty command buffer for the rest. Ended events are answered TRUE; an
+ * occlusion query with its count once the miniport has it, or as visible. The miniport is
+ * asked to send a fence for a waiting count when the runtime polls with an empty command
+ * buffer or after a few polls without an answer. Returns the bytes written, for dwErrorOffset. */
+static ULONG d9_responses(D7_CONTEXT *c, LPD3DNTHAL_DRAWPRIMITIVES2DATA a)
+{
+    enum { MaxAnswers = MaxEvents + MaxOcclusion };
+    ULONG *occStats = c->display->d7draw.occlusion;
+    ULONG ids[MaxAnswers], values[MaxAnswers], from[MaxAnswers], n = 0, i, events, waiting = 0;
+    RB2K_D9_QUERY_RESULTS r;
+    PDD_SURFACE_GLOBAL g;
+    ULONG address, room, k, *w;
+    for (i = 0; i < c->eventCount; ++i) {
+        ids[n] = c->events[i];
+        values[n] = TRUE;
+        from[n++] = i;
+    }
+    events = n;
+    for (i = 0; i < c->occCount; ++i) waiting += c->occ[i].state == OccWaiting;
+    RtlZeroMemory(&r, sizeof(r));
+    if (waiting) {
+        ULONG flush = !a->dwCommandLength || c->occPolls >= 4, written;
+        ++occStats[RB2K_D9_OCC_POLLS];
+        if (flush) ++occStats[RB2K_D9_OCC_FENCES];
+        if (miniport(c->display, IOCTL_RB2K_D9_QUERIES, &flush, sizeof(flush), &r, sizeof(r), &written) ||
+            written != sizeof(r)) {
+            d9_queries_lost(c->display);
+            RtlZeroMemory(&r, sizeof(r));
+        }
+        ++c->occPolls;
+    }
+    for (i = 0; i < c->occCount; ++i) {
+        ULONG slot = c->occ[i].slot;
+        if (c->occ[i].state == OccVisible) values[n] = VisibleCount;
+        else if (c->occ[i].state == OccWaiting && (r.known[slot / 32] & (1UL << (slot & 31)))) values[n] = r.counts[slot];
+        else continue;
+        ids[n] = c->occ[i].handle;
+        from[n++] = i;
+    }
+    if (!n || !a->lpDDCommands || !(a->lpDDCommands->ddsCaps.dwCaps & DDSCAPS_SYSTEMMEMORY) ||
+        !(g = a->lpDDCommands->lpGbl) || !g->fpVidMem || a->dwCommandOffset > g->dwLinearSize ||
+        a->dwCommandOffset > 0xffffffffUL - g->fpVidMem) return 0;
+    address = g->fpVidMem + a->dwCommandOffset;
+    room = g->dwLinearSize - a->dwCommandOffset;
+    if (room > 0xffffffffUL - address || room < 8 + 12 + 8) return 0;
+    k = (room - 8 - 8) / 12;
+    if (k > n) k = n;
+    room = 8 + 12 * k + (k < n ? 8 : 0);
+    w = (ULONG *)address;
+    __try {
+        EngProbeForReadAndWrite(w, room, 1);
+        w[0] = 88 | k << 16;   /* D3DDP2OP_RESPONSEQUERY, wStateCount */
+        w[1] = 8 + 12 * k;
+        for (i = 0; i < k; ++i) {
+            w[2 + 3 * i] = ids[i];
+            w[3 + 3 * i] = 4;
+            w[4 + 3 * i] = values[i];
+        }
+        if (k < n) {
+            w[2 + 3 * k] = 87;   /* D3DDP2OP_RESPONSECONTINUE */
+            w[3 + 3 * k] = 8;
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return 0; }
+    for (i = events; i < k; ++i) {
+        ULONG o = from[i];
+        if (c->occ[o].state == OccWaiting) {
+            ++occStats[RB2K_D9_OCC_COUNTED];
+            c->occPolls = 0;
+        } else ++occStats[RB2K_D9_OCC_VISIBLE];
+        c->occ[o].state = OccMade;
+    }
+    if (k > events) k = events;
+    c->eventCount -= k;
+    for (i = 0; i < c->eventCount; ++i) c->events[i] = c->events[k + i];
+    return room;
+}
+
 static void d9_fill(D7_CONTEXT *c, const RB_DP2_COLOR_FILL *f)
 {
     DD_SLOT *s = target(c, f->surface, TRUE);
@@ -6304,8 +6576,10 @@ static HRESULT commands(D7_CONTEXT *c, LPD3DNTHAL_DRAWPRIMITIVES2DATA a, ULONG s
                     z->width < s->width || z->height < s->height))) return DDERR_SURFACELOST;
                 if ((s->id != c->target || (z ? z->id : 0) != c->depth) && FAILED(finish_scene(c)))
                     return DDERR_SURFACELOST;
+                if (s->chain) rb_dd_chain_event(c->display, 3, s->local, s->global, set->hRenderTarget);
                 if (s->id != c->target) c->display->d7draw.targetLog[c->display->d7draw.targets++ & 7] = s->id;
                 c->target = s->id;
+                rb_dd_note_target(c->display, c->target);
                 c->depth = z ? z->id : 0;
             }
             break;
@@ -6567,6 +6841,7 @@ static HRESULT commands(D7_CONTEXT *c, LPD3DNTHAL_DRAWPRIMITIVES2DATA a, ULONG s
                     if (!s) ++c->display->d7draw.targetFailures;
                     if (!s || s->depth16) return DDERR_SURFACELOST;
                     targetId = s->id;
+                    if (s->chain) rb_dd_chain_event(c->display, 3, NULL, s->global, t->handle);
                     /* Setting a render target resets the scissor rectangle to all of it. */
                     c->scissor.left = c->scissor.top = 0;
                     c->scissor.right = s->width;
@@ -6580,6 +6855,7 @@ static HRESULT commands(D7_CONTEXT *c, LPD3DNTHAL_DRAWPRIMITIVES2DATA a, ULONG s
                 if ((targetId != c->target || depthId != c->depth) && FAILED(finish_scene(c))) return DDERR_SURFACELOST;
                 if (targetId != c->target) c->display->d7draw.targetLog[c->display->d7draw.targets++ & 7] = targetId;
                 c->target = targetId;
+                rb_dd_note_target(c->display, c->target);
                 c->depth = depthId;
             }
             break;
@@ -6619,13 +6895,19 @@ static HRESULT commands(D7_CONTEXT *c, LPD3DNTHAL_DRAWPRIMITIVES2DATA a, ULONG s
             for (; n; --n, ++f) d9_fill(c, f);
             break;
         }
-        case RbDp2CreateQuery: case RbDp2DeleteQuery: case RbDp2IssueQuery:
+        case RbDp2CreateQuery: case RbDp2DeleteQuery: case RbDp2IssueQuery: {
+            const ULONG *q = (const ULONG *)p;
+            ULONG words = h->bCommand == RbDp2DeleteQuery ? 1 : 2;
+            used = n * 4 * words;
+            if (used > remaining) return DDERR_INVALIDPARAMS;
+            for (; n; --n, q += words) d9_query(c, h->bCommand, q);
+            break;
+        }
         case RbDp2GenerateMipSubLevels: case RbDp2SetStreamSourceFreq:
-            used = n * (h->bCommand == RbDp2DeleteQuery ? 4 : 8);
+            used = n * 8;
             if (used > remaining) return DDERR_INVALIDPARAMS;
             c->display->d7draw.d9Ignored[h->bCommand == RbDp2GenerateMipSubLevels ? RB2K_D9_IGNORED_MIPS :
-                                         h->bCommand == RbDp2SetStreamSourceFreq ? RB2K_D9_IGNORED_FREQUENCY :
-                                         RB2K_D9_IGNORED_QUERY] += n;
+                                         RB2K_D9_IGNORED_FREQUENCY] += n;
             break;
         default:
             used = fixed_records(h->bCommand, n);
@@ -6713,8 +6995,8 @@ static DWORD APIENTRY dp2(LPD3DNTHAL_DRAWPRIMITIVES2DATA a)
             a->ddrval = DDERR_SURFACELOST;
         if (flush_draws(RbBatchReturn) && SUCCEEDED(a->ddrval)) a->ddrval = DDERR_GENERIC;
         /* A DirectX 9 runtime reads dwErrorOffset after success as the size of the driver's
-         * responses, which this driver does not write. */
-        if (SUCCEEDED(a->ddrval) && c->dx9Ddi) a->dwErrorOffset = 0;
+         * responses: the answers to ended events (d9_responses). */
+        if (SUCCEEDED(a->ddrval) && c->dx9Ddi) a->dwErrorOffset = d9_responses(c, a);
         if (FAILED(a->ddrval)) {
             c->display->d7.lastError = a->ddrval;
             ++c->display->d7draw.dp2Failures;
@@ -6909,6 +7191,10 @@ static void d8_caps(const DISPLAY *d, RB_D3DCAPS8 *c, const D3DNTHAL_D3DEXTENDED
      * D3DPRESENT_INTERVAL_IMMEDIATE from it, and no present here waits for the vertical blank.
      * 3DMark05 refuses hardware without that interval. */
     c->caps2 = RB_D3DCAPS2_CANRENDERWINDOWED | 0x00400000;
+    /* D3DCAPS3_ALPHA_FULLSCREEN_FLIP_OR_DISCARD: blending works the same in a full-screen
+     * swap chain (the host GPU blends every render target). Call of Duty 2 refuses to start
+     * without it ("doesn't support alpha blending", #453). */
+    c->caps3 = 0x00000020;
     c->presentationIntervals = RB_D3DPRESENT_INTERVAL_IMMEDIATE | RB_D3DPRESENT_INTERVAL_ONE;
     /* Not texturing from system memory: only video-memory textures are registered
      * and uploaded, so the runtime is to keep a video-memory copy of each. */
@@ -7043,10 +7329,17 @@ static BOOL d8_info(DISPLAY *d, PDD_GETDRIVERINFODATA a, const D3DNTHAL_D3DEXTEN
         break;
     }
     case RbGdi2QueryCount: {
-        /* The Direct3D 9 interface: no query types (the runtime then issues none). */
+        /* The Direct3D 9 interface: the event, and the occlusion query when the host counts (d9_query). */
         ULONG *count = (ULONG *)(h + 1);
         if (!d->d3d9Ddi || room < sizeof(*h) + sizeof(ULONG)) goto unavailable;
-        *count = 0;
+        *count = d->occlusion ? 2 : 1;
+        size = sizeof(*h) + sizeof(ULONG);
+        break;
+    }
+    case RbGdi2Query: {
+        ULONG *type = (ULONG *)(h + 1);   /* in: the index, out: the type */
+        if (!d->d3d9Ddi || room < sizeof(*h) + sizeof(ULONG) || *type > (d->occlusion ? 1UL : 0UL)) goto unavailable;
+        *type = *type ? 9 : 8;   /* D3DQUERYTYPE_OCCLUSION, D3DQUERYTYPE_EVENT */
         size = sizeof(*h) + sizeof(ULONG);
         break;
     }

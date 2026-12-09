@@ -33,6 +33,8 @@ static VP_STATUS query(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
     caps->presents = gpu->presents;
     caps->presentReadbacks = gpu->presentReadbacks;
     caps->presentBytes = gpu->presentBytes;
+    caps->textureBudget = gpu->textureBudget;
+    caps->textureBytes = gpu->textureBytes;
     /* The features switched on for this adapter. They use 32-bit pixels, so
      * the display driver offers them only in its 32-bit modes: during a mode
      * change it may ask before the miniport has set the new mode. */
@@ -49,7 +51,8 @@ static VP_STATUS query(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
                                  (gpu->drawsByCopy ? 0 : RB2K_DD_DRAWS_AT) |
                                  (gpu->tlPacked ? RB2K_DD_TL_PACKED : 0) |
                                  (gpu->d3d8 && gpu->vertexShaders && gpu->hostBuffers && gpu->ffHost ? RB2K_DD_FF_HOST : 0) |
-                                 (gpu->d3d8 && gpu->vertexShaders && gpu->hostBuffers && gpu->ffHost && gpu->xfHost ? RB2K_DD_XF_HOST : 0);
+                                 (gpu->d3d8 && gpu->vertexShaders && gpu->hostBuffers && gpu->ffHost && gpu->xfHost ? RB2K_DD_XF_HOST : 0) |
+                                 (gpu->d3d8 && gpu->vertexShaders && gpu->d3d9Ddi && gpu->occlusion ? RB2K_DD_OCCLUSION : 0);
     }
     packet->StatusBlock->Information = sizeof(*caps);
     return NO_ERROR;
@@ -662,6 +665,22 @@ static BOOLEAN upload_one(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_IMAGE *im
     return TRUE;
 }
 
+/* An occlusion query's BEGIN or END (RB2K_D9_QUERY_OP), in order with the draws around it. */
+static BOOLEAN query_one(RB2K_GPU *gpu, RB2K_GPU_RESULT *result, RB2K_IMAGE *image,
+                         const RB2K_D9_QUERY_OP *q, ULONG length, VP_STATUS *status)
+{
+    *status = ERROR_INVALID_PARAMETER;
+    if (!gpu->occlusion || length != sizeof(*q) || q->target != image->id || q->slot >= RB2K_D9_QUERIES ||
+        (q->op != RB2K_D9_QUERY_BEGIN && q->op != RB2K_D9_QUERY_END)) return refuse(gpu, RB2K_D7_SITE_RECORD, *status, 3);
+    *status = NO_ERROR;
+    if (!rb_gpu_query(gpu, result, image, q->op, q->slot)) {
+        refuse(gpu, RB2K_D7_SITE_COMMAND, result->status, result->stage);
+        *status = command_error(gpu, result);
+        return FALSE;
+    }
+    return TRUE;
+}
+
 /* Keep or forget the TGSI text of a vertex or pixel program. */
 static VP_STATUS program_request(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
 {
@@ -839,7 +858,8 @@ static VP_STATUS image_request(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
     if (!image) return ERROR_INVALID_HANDLE;
     /* The newest frame of a flip chain is shown, if it is held, before anything else touches
      * its image; after that the image no longer is that frame. */
-    if (gpu->newestValid && gpu->presentPending.source == id && packet->IoControlCode != IOCTL_RB2K_DD_PRESENT) {
+    if (gpu->newestValid && gpu->presentPending.source == id && packet->IoControlCode != IOCTL_RB2K_DD_PRESENT &&
+        packet->IoControlCode != IOCTL_RB2K_DD_PAGE_COPY) {
         VP_STATUS held = rb_gpu_present_catch_up(gpu);
         gpu->newestValid = FALSE;
         if (held && packet->IoControlCode != IOCTL_RB2K_DD_DESTROY) return held;
@@ -871,7 +891,7 @@ static VP_STATUS image_request(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
      * queue order, so it only queues the frame and does not wait for it. */
     /* Anything but a present may change an image the cached readback holds. */
     if (packet->IoControlCode != IOCTL_RB2K_DD_PRESENT) gpu->presentCache = 0;
-    if (packet->IoControlCode == IOCTL_RB2K_DD_PRESENT) {
+    if (packet->IoControlCode == IOCTL_RB2K_DD_PRESENT || packet->IoControlCode == IOCTL_RB2K_DD_PAGE_COPY) {
         if (!rb_gpu_order_image(gpu, &result, image)) return command_error(gpu, &result);
     } else if (packet->IoControlCode != IOCTL_RB2K_D3D7_CLEAR && packet->IoControlCode != IOCTL_RB2K_D3D7_DRAW &&
                packet->IoControlCode != IOCTL_RB2K_D3D7_DRAWS &&
@@ -903,7 +923,8 @@ static VP_STATUS image_request(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
                 kind = *(const ULONG *)p & (RB2K_D8_RECORD | RB2K_D8_UPLOAD);
                 length = *(const ULONG *)p & ~(RB2K_D8_RECORD | RB2K_D8_UPLOAD);
                 if (length > left - sizeof(ULONG) || length & 3) return ERROR_INVALID_PARAMETER;
-                if (kind == RB2K_D8_UPLOAD ? !upload_one(gpu, &result, image, (const RB2K_D8_UPLOAD_HEADER *)(p + sizeof(ULONG)), length, &status) :
+                if (kind == RB2K_D9_QUERY_RECORD ? !query_one(gpu, &result, image, (const RB2K_D9_QUERY_OP *)(p + sizeof(ULONG)), length, &status) :
+                    kind == RB2K_D8_UPLOAD ? !upload_one(gpu, &result, image, (const RB2K_D8_UPLOAD_HEADER *)(p + sizeof(ULONG)), length, &status) :
                     kind ? !draw_one8(gpu, &result, image, (const RB2K_D3D8_DRAW *)(p + sizeof(ULONG)), length, &status)
                          : !draw_one(gpu, &result, image, (const RB2K_D3D7_DRAW *)(p + sizeof(ULONG)), length, &status))
                     return status;
@@ -1055,6 +1076,17 @@ static VP_STATUS image_request(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
             shown = present(gpu, image, packet->InputBuffer, PresentAsked);
             if (!shown) pace(gpu);
             return shown;
+        }
+    case IOCTL_RB2K_DD_PAGE_COPY:
+        if (packet->InputBufferLength != sizeof(RB2K_DD_PRESENT) || packet->OutputBufferLength || !gpu->primary.height)
+            return ERROR_INVALID_PARAMETER;
+        {
+            /* What is held goes to the screen first, and the page then gets this image: a lock
+             * that follows finds it there and not an older frame (rb_gpu_present_page). */
+            const RB2K_DD_PRESENT *p = packet->InputBuffer;
+            VP_STATUS status = rb_gpu_present_page(gpu, p->dstY >= gpu->primary.height ? 1 : 0);
+            gpu->presentCache = 0;
+            return status ? status : present(gpu, image, p, PresentPage);
         }
     case IOCTL_RB2K_DD_DESTROY:
         if (packet->InputBufferLength != sizeof(id) || packet->OutputBufferLength)
@@ -1324,6 +1356,14 @@ VP_STATUS rb_gpu_surface_io(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
         else if (packet->IoControlCode == IOCTL_RB2K_D8_BUFFER_CREATE ||
                  packet->IoControlCode == IOCTL_RB2K_D8_BUFFER_FREE ||
                  packet->IoControlCode == IOCTL_RB2K_D8_BUFFER_DIRECT) status = buffer_request(gpu, packet);
+        else if (packet->IoControlCode == IOCTL_RB2K_D9_QUERIES) {
+            if (!gpu->occlusion || packet->InputBufferLength != sizeof(ULONG) ||
+                packet->OutputBufferLength < sizeof(RB2K_D9_QUERY_RESULTS)) status = ERROR_INVALID_PARAMETER;
+            else {
+                status = rb_gpu_queries(gpu, *(PULONG)packet->InputBuffer != 0, packet->OutputBuffer);
+                if (!status) packet->StatusBlock->Information = sizeof(RB2K_D9_QUERY_RESULTS);
+            }
+        }
         else status = image_request(gpu, packet);
         if (status && !gpu->d7Profile.requestFailures++) {
             gpu->d7Profile.firstRequest = packet->IoControlCode;
@@ -1377,6 +1417,7 @@ VP_STATUS rb_gpu_surface_reset(RB2K_GPU *gpu)
         rb_gpu_texture_forget(gpu);
         for (slot = 0; slot < RB2K_D8_BUFFERS; ++slot)
             if (gpu->ready && gpu->buffers[slot].handle) rb_gpu_buffer_free(gpu, &result, &gpu->buffers[slot], FALSE);
+        rb_gpu_query_forget(gpu, TRUE);
         rb_gpu_buffer_forget(gpu);
         /* Only a transport timeout leaves a reset to do. */
         status = gpu->ready ? NO_ERROR : rb_gpu_stop(gpu);
