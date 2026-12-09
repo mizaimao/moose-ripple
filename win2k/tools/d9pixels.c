@@ -925,6 +925,55 @@ static void dxt_chain_case(int only)
         }
         if (fill) IDirect3DTexture9_Release(fill);
         IDirect3DTexture9_Release(t);
+
+/* 135 to 137: fill modes (D3DRS_FILLMODE). A quad from (16,16) to (112,112) as two triangles,
+ * every edge through pixel centres: 135 wireframe on transformed vertices (its four sides and
+ * the shared diagonal from (112,16) to (16,112) drawn, the inside left clear); 136 point fill
+ * (only the four corners); 137 wireframe on untransformed vertices (the fixed-function
+ * transform, identity matrices). */
+static void fill_mode_case(int only)
+{
+    static const SAMPLE wire[] = { { 64, 16, 0xffff00 }, { 16, 64, 0xffff00 }, { 64, 64, 0xffff00 },
+                                   { 112, 64, 0xffff00 }, { 40, 40, CLEAR_COLOR }, { 90, 90, CLEAR_COLOR } };
+    static const SAMPLE points[] = { { 16, 16, 0xffff00 }, { 112, 16, 0xffff00 }, { 16, 112, 0xffff00 },
+                                     { 112, 112, 0xffff00 }, { 64, 16, CLEAR_COLOR }, { 64, 64, CLEAR_COLOR } };
+    int pass;
+    for (pass = 135; pass <= 137; ++pass) {
+        const char *name = pass == 135 ? "fill_wireframe" : pass == 136 ? "fill_point" : "fill_wireframe_xyz";
+        HRESULT hr;
+        if (only && only != pass) continue;
+        if (!begin(name)) continue;
+        IDirect3DDevice9_SetTexture(device, 0, NULL);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+        IDirect3DDevice9_SetRenderState(device, D3DRS_FILLMODE, pass == 136 ? D3DFILL_POINT : D3DFILL_WIREFRAME);
+        IDirect3DDevice9_SetRenderState(device, D3DRS_CULLMODE, D3DCULL_NONE);
+        if (pass != 137) {
+            TLVERTEX v[6];
+            quad(v, 16, 16, 112, 112, 0xffffff00);
+            IDirect3DDevice9_SetFVF(device, TLFVF);
+            hr = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLELIST, 2, v, sizeof(v[0]));
+        } else {
+            /* Clip space -0.75..0.75 is the screen's 16..112 on the 128x128 target. */
+            static const float xs[6] = { -0.75f, 0.75f, -0.75f, -0.75f, 0.75f, 0.75f };
+            static const float ys[6] = { 0.75f, 0.75f, -0.75f, -0.75f, 0.75f, -0.75f };
+            XYZVERTEX v[6];
+            D3DMATRIX identity;
+            int i;
+            memset(&identity, 0, sizeof(identity));
+            identity._11 = identity._22 = identity._33 = identity._44 = 1.0f;
+            for (i = 0; i < 6; ++i) { v[i].x = xs[i]; v[i].y = ys[i]; v[i].z = 0.5f; v[i].diffuse = 0xffffff00; }
+            IDirect3DDevice9_SetTransform(device, D3DTS_WORLD, &identity);
+            IDirect3DDevice9_SetTransform(device, D3DTS_VIEW, &identity);
+            IDirect3DDevice9_SetTransform(device, D3DTS_PROJECTION, &identity);
+            IDirect3DDevice9_SetRenderState(device, D3DRS_LIGHTING, FALSE);
+            IDirect3DDevice9_SetFVF(device, XYZFVF);
+            hr = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLELIST, 2, v, sizeof(v[0]));
+        }
+        IDirect3DDevice9_SetRenderState(device, D3DRS_FILLMODE, D3DFILL_SOLID);
+        IDirect3DDevice9_SetRenderState(device, D3DRS_CULLMODE, D3DCULL_CCW);
+        if (FAILED(hr)) { fail_hr(name, "draw", hr); IDirect3DDevice9_EndScene(device); }
+        else check(name, pass == 136 ? points : wire, 6);
     }
 }
 
@@ -4359,6 +4408,7 @@ int main(int argc, char **argv)
     blend_op_case(only, (caps.PrimitiveMiscCaps & D3DPMISCCAPS_BLENDOP) != 0);
     occlusion_case(only);
     dxt_chain_case(only);
+    fill_mode_case(only);
     l16_case(only);
     up_buffer_end_case(only);
     if (caps.PixelShaderVersion >= D3DPS_VERSION(1, 1)) bump_case(only);

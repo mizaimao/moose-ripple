@@ -731,6 +731,14 @@ static ULONG face_levels(D7_TEXTURE *t, ULONG face, PDD_SURFACE_LOCAL top, BOOL 
     return levels;
 }
 
+/* A draw's cull word for the miniport: the culling, and above it how triangles are filled
+ * (0 solid, 1 wireframe as lines, 2 as points at the vertices). */
+static ULONG cull_fill(const D7_CONTEXT *c)
+{
+    ULONG cull = c->cull >= D3DCULL_NONE && c->cull <= D3DCULL_CCW ? c->cull : D3DCULL_NONE;
+    return cull | (c->fill == D3DFILL_WIREFRAME ? 1 : c->fill == D3DFILL_POINT ? 2 : 0) << 4;
+}
+
 static void register_texture(DISPLAY *d, PDD_DIRECTDRAW_LOCAL local, PDD_SURFACE_LOCAL l)
 {
     PDD_SURFACE_GLOBAL g = l->lpGbl;
@@ -2515,7 +2523,6 @@ static HRESULT triangles(D7_CONTEXT *c, LPD3DNTHAL_DRAWPRIMITIVES2DATA a, ULONG 
     if (FAILED(hr)) return hr;
     if (hr != DD_OK) return DD_OK;      /* left out: see render_surfaces */
     if (!p->primitives) return DD_OK;
-    if (c->fill != D3DFILL_SOLID) { skip(c, RB2K_D7_SKIP_FILL, p->primitives); return DD_OK; }
     /* Direct3D 8 stages beyond these two (a third stage, bump mapping) go to the
      * stage program of the shader path. */
     /* So do the stages with a cube map or a volume, the points whose sizes the vertex shader
@@ -2631,7 +2638,7 @@ static HRESULT triangles(D7_CONTEXT *c, LPD3DNTHAL_DRAWPRIMITIVES2DATA a, ULONG 
         c->dstBlend >= D3DBLEND_ZERO && c->dstBlend <= D3DBLEND_BOTHINVSRCALPHA)
         draw->blend = RB2K_D7_ON | (c->srcBlend << 8) | c->dstBlend | (s->alpha ? RB2K_BLEND_DEST_ALPHA : 0);
     draw->blend |= no_write(c);
-    draw->cull = c->cull >= D3DCULL_NONE && c->cull <= D3DCULL_CCW ? c->cull : D3DCULL_NONE;
+    draw->cull = cull_fill(c);
     draw->specular = c->specular ? 1 : 0;
     draw->factor = c->factor;
     draw->sampler = (st->addressU >= 1 && st->addressU <= 4 ? st->addressU : 1) |
@@ -3259,7 +3266,7 @@ static BOOL pixel_states(D7_CONTEXT *c, RB2K_D3D8_DRAW *draw, const D8_SHADER *s
         c->dstBlend >= D3DBLEND_ZERO && c->dstBlend <= D3DBLEND_BOTHINVSRCALPHA)
         draw->blend = RB2K_D7_ON | (c->srcBlend << 8) | c->dstBlend | (s->alpha ? RB2K_BLEND_DEST_ALPHA : 0);
     draw->blend |= no_write(c);
-    draw->cull = c->cull >= D3DCULL_NONE && c->cull <= D3DCULL_CCW ? c->cull : D3DCULL_NONE;
+    draw->cull = cull_fill(c);
     draw->program = program;
     draw->fog = fog;
     draw->fogColor = c->fogColor;
@@ -3371,7 +3378,6 @@ static HRESULT shader_triangles(D7_CONTEXT *c, const PRIMS *p)
     if (FAILED(hr)) return hr;
     if (hr != DD_OK) return DD_OK;      /* left out: see render_surfaces */
     if (!p->primitives) return DD_OK;
-    if (c->fill != D3DFILL_SOLID) { skip(c, RB2K_D7_SKIP_FILL, p->primitives); return DD_OK; }
     position = fvf & D3DFVF_POSITION_MASK;
     objectSpace = position != D3DFVF_XYZRHW;
     /* Fog as for the fixed-function draws (fog_draw). */
@@ -3649,7 +3655,6 @@ static HRESULT program_triangles(D7_CONTEXT *c, const PRIMS *p)
     if (FAILED(hr)) return hr;
     if (hr != DD_OK) return DD_OK;      /* left out: see render_surfaces */
     if (!p->primitives) return DD_OK;
-    if (c->fill != D3DFILL_SOLID) { skip(c, RB2K_D7_SKIP_FILL, p->primitives); return DD_OK; }
     if (c->fog) {
         if (c->fogTable >= D3DFOG_EXP && c->fogTable <= D3DFOG_LINEAR)
             fog = RB2K_D7_FOG_TABLE | c->fogTable << RB2K_D7_FOG_MODE_SHIFT | (c->wNear != c->wFar ? RB2K_D7_FOG_W : 0);

@@ -24,6 +24,11 @@ enum {
     PsPointShaderBase = 117, PsPointShaders = 5,
     PsViewBase = 128,       /* a view for each sampler of a pixel program: 128..143 */
     PointRaster = 160,
+    /* Rasterizers that fill triangles as lines or points (Direct3D's wireframe and point fill
+     * modes): one per culling, scissor and fill, 161..172; and the one with user clip planes,
+     * made again when they or its key change (it had Raster + 6, which was also the handle of an
+     * unclipped one). */
+    FillRaster = 161, ClipRaster = 173,
     /* Vertex and pixel programs: a host shader for each program slot, and boundVertex's value
      * for one (above the fixed vertex shaders' bits). */
     ProgramBase = 0x10000, ProgramBound = 0x10000,
@@ -57,6 +62,10 @@ enum {
 enum { ArgDiffuse = 0, ArgCurrent, ArgTexture, ArgFactor, ArgSpecular, ArgSelect = 15,
        ArgComplement = 0x10, ArgAlphaReplicate = 0x20 };
 enum { CullNone = 1, CullCw, CullCcw };
+/* A draw's cull word: the culling (CullNone..CullCcw) and, above it, how triangles are filled. */
+enum { FillShift = 4, FillSolid = 0, FillLines, FillPoints };
+#define CULL_VALID(cull) (((cull) & 15) >= CullNone && ((cull) & 15) <= CullCcw && \
+                          ((cull) & ~(ULONG)15) <= (FillPoints << FillShift) && !((cull) & 15 & ~3))
 
 /* The constant ranges below cover RB2K_D3D7_VERTICES (96) vertices of four
  * constants each: CONST[1..384] here, CONST[15..398] in object_lines. */
@@ -643,7 +652,7 @@ BOOLEAN rb_gpu_d7_valid(const RB2K_D3D7_DRAW *d)
         ((d->alphaTest >> 8) & 15) < 1 || ((d->alphaTest >> 8) & 15) > 8)) return FALSE;
     if ((d->blend & ~(RB2K_D7_ON | RB2K_BLEND_DEST_ALPHA | RB2K_BLEND_NO_WRITE | 0xffff)) ||
         ((d->blend & RB2K_D7_ON) && (!blend_valid((d->blend >> 8) & 255) || !blend_valid(d->blend & 255)))) return FALSE;
-    if (d->cull < CullNone || d->cull > CullCcw || d->specular > 1) return FALSE;
+    if (!CULL_VALID(d->cull) || d->specular > 1) return FALSE;
     if (d->primitive > RB2K_PRIM_POINTS || (d->transform != 3 && d->count % PRIM_VERTICES(d->primitive)) ||
         d->pointFlags > (RB2K_POINT_SPRITE | RB2K_POINT_PER_VERTEX) || d->pointSize > RB2K_POINT_SIZE_MAX ||
         d->clipMask > 63 || d->scissorOn > 1 || (d->scissorOn && (d->scissor[0] > 8192 || d->scissor[1] > 8192 || d->scissor[2] > 8192 ||
@@ -828,8 +837,9 @@ static BOOLEAN fixed_states(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image
         words[n++] = BIND(VIRGL_OBJECT_BLEND); words[n++] = BlendBase + slot;
         s->blend.bound = slot + 1;
     }
-    /* Without user clip planes one rasterizer per culling and scissor (Raster + key, made once);
-     * with them a seventh, Raster + 6, made again when its planes or key change. */
+    /* Without user clip planes one rasterizer per culling, scissor and fill (made once): solid ones
+     * at Raster + 1 + key, the others at FillRaster; with clip planes ClipRaster, made again when
+     * its planes or key change. */
     if (primitive == RB2K_PRIM_POINTS) {
         /* One point rasterizer, made again when its size or flags change.
          * Points are drawn as quads, as Direct3D draws them (Gallium Nine does
@@ -856,27 +866,32 @@ static BOOLEAN fixed_states(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image
             words[n++] = BIND(VIRGL_OBJECT_RASTERIZER); words[n++] = PointRaster;
             s->boundRaster = PointBound;
         }
-    } else if (s->boundRaster != (clipMask ? 0x100 | clipMask << 3 | (cull + 3 * transform) : cull + 3 * transform)) {
-        ULONG key = cull + 3 * transform, bit = 1UL << key, want = clipMask ? 0x100 | clipMask << 3 | key : key;
-        ULONG handle = clipMask ? Raster + 6 : Raster + key;
-        if (clipMask ? s->clipRaster != want : !(s->rasters & bit)) {
-            if (clipMask && s->clipRaster) { words[n++] = DESTROY(VIRGL_OBJECT_RASTERIZER); words[n++] = handle; }
-            /* Window coordinates follow the Direct3D screen (y down), so a
-             * clockwise triangle faces the front, as in Gallium Nine.
-             * Transformed draws are clipped to the Direct3D viewport. */
-            words[n++] = CREATE(VIRGL_OBJECT_RASTERIZER, VIRGL_OBJ_RS_SIZE);
-            words[n++] = handle;
-            words[n++] = VIRGL_OBJ_RS_S0_DEPTH_CLIP(1) | VIRGL_OBJ_RS_S0_HALF_PIXEL_CENTER(1) |
-                         VIRGL_OBJ_RS_S0_SCISSOR(transform) |
-                         VIRGL_OBJ_RS_S0_BOTTOM_EDGE_RULE(1) |
-                         VIRGL_OBJ_RS_S0_CULL_FACE(cull == CullCw ? 1 : cull == CullCcw ? 2 : 0);
-            words[n++] = 0x3f800000; words[n++] = 0;
-            words[n++] = VIRGL_OBJ_RS_S3_CLIP_PLANE_ENABLE(clipMask);
-            words[n++] = 0x3f800000; words[n++] = 0; words[n++] = 0; words[n++] = 0;
-            if (clipMask) s->clipRaster = want; else s->rasters |= bit;
+    } else {
+        ULONG fill = cull >> FillShift, key = ((cull & 15) - CullNone) + 3 * transform + 6 * fill;
+        ULONG want = clipMask ? 0x1000000 | clipMask << 8 | key : key + 1;   /* 0: none bound */
+        if (s->boundRaster != want) {
+            ULONG bit = 1UL << key, handle = clipMask ? ClipRaster : key < 6 ? Raster + 1 + key : FillRaster + key - 6;
+            ULONG mode = fill == FillLines ? 1 : fill == FillPoints ? 2 : 0;   /* PIPE_POLYGON_MODE_LINE, _POINT */
+            if (clipMask ? s->clipRaster != want : !(s->rasters & bit)) {
+                if (clipMask && s->clipRaster) { words[n++] = DESTROY(VIRGL_OBJECT_RASTERIZER); words[n++] = handle; }
+                /* Window coordinates follow the Direct3D screen (y down), so a
+                 * clockwise triangle faces the front, as in Gallium Nine.
+                 * Transformed draws are clipped to the Direct3D viewport. */
+                words[n++] = CREATE(VIRGL_OBJECT_RASTERIZER, VIRGL_OBJ_RS_SIZE);
+                words[n++] = handle;
+                words[n++] = VIRGL_OBJ_RS_S0_DEPTH_CLIP(1) | VIRGL_OBJ_RS_S0_HALF_PIXEL_CENTER(1) |
+                             VIRGL_OBJ_RS_S0_SCISSOR(transform) |
+                             VIRGL_OBJ_RS_S0_BOTTOM_EDGE_RULE(1) |
+                             VIRGL_OBJ_RS_S0_FILL_FRONT(mode) | VIRGL_OBJ_RS_S0_FILL_BACK(mode) |
+                             VIRGL_OBJ_RS_S0_CULL_FACE((cull & 15) == CullCw ? 1 : (cull & 15) == CullCcw ? 2 : 0);
+                words[n++] = 0x3f800000; words[n++] = 0;   /* point size 1 (point fill), sprite inputs */
+                words[n++] = VIRGL_OBJ_RS_S3_CLIP_PLANE_ENABLE(clipMask);
+                words[n++] = 0x3f800000; words[n++] = 0; words[n++] = 0; words[n++] = 0;   /* line width 1 */
+                if (clipMask) s->clipRaster = want; else s->rasters |= bit;
+            }
+            words[n++] = BIND(VIRGL_OBJECT_RASTERIZER); words[n++] = handle;
+            s->boundRaster = want;
         }
-        words[n++] = BIND(VIRGL_OBJECT_RASTERIZER); words[n++] = handle;
-        s->boundRaster = want;
     }
     return !n || rb_gpu_frame_words(gpu, r, image, words, n);
 }
@@ -1350,7 +1365,7 @@ BOOLEAN rb_gpu_d8_valid(const RB2K_D3D8_DRAW *d)
         ((d->alphaTest >> 8) & 15) < 1 || ((d->alphaTest >> 8) & 15) > 8)) return FALSE;
     if ((d->blend & ~(RB2K_D7_ON | RB2K_BLEND_DEST_ALPHA | RB2K_BLEND_NO_WRITE | 0xffff)) ||
         ((d->blend & RB2K_D7_ON) && (!blend_valid((d->blend >> 8) & 255) || !blend_valid(d->blend & 255)))) return FALSE;
-    if (d->cull < CullNone || d->cull > CullCcw || (d->constantCount != 8 && d->constantCount != 16 && d->constantCount != 32)) return FALSE;
+    if (!CULL_VALID(d->cull) || (d->constantCount != 8 && d->constantCount != 16 && d->constantCount != 32)) return FALSE;
     if (d->transform == 3 && (d->lighting || !d->vertexProgram || d->vertexConstants > RB2K_D8_VS_CONSTANTS)) return FALSE;
     /* Object space on host buffers: triangles, the point sizes of the fixed-function shaders not among them. */
     if (d->transform == 4 && (d->vertexConstants || (d->primitive != RB2K_PRIM_TRIANGLES && d->primitive != RB2K_PRIM_POINTS) ||
