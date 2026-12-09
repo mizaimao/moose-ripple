@@ -733,19 +733,28 @@ void RippleSurfaceClient::fetchFrame()
 // into a buffer over the client's memory, then that buffer read back, in the accelerator's own
 // context. Only with a GPU buffer on the display, and only for the first lock of a new surface
 // (a backing that changes later, as in a resize, belongs to a window that draws for itself).
-// Called with fLock held.
+// Called with fLock held. The whole copy runs with the kernel context locked, and the screen
+// is read under that lock: see lockKernelContext and waitKernelCopies.
 void RippleSurfaceClient::fetchScreen()
+{
+    if (!fClientMem || fRowBytes != fBufWidth * 4 || fOriginX < 0 || fOriginY < 0)
+        return;
+    uint32_t ctx = fAccel->lockKernelContext();
+    fetchScreenLocked(ctx);
+    fAccel->unlockKernelContext();
+}
+
+void RippleSurfaceClient::fetchScreenLocked(uint32_t ctx)
 {
     RippleFramebuffer *fb = fAccel->framebuffer();
     VirtioGPUDevice *dev = fb->device();
     uint32_t format = 0, sw = 0, sh = 0;
     uint32_t screen = fb->shownResource(&format);
     fb->screenSize(&sw, &sh);
-    if (!screen || !format || !fClientMem || fRowBytes != fBufWidth * 4 || fOriginX < 0 ||
-        fOriginY < 0 || (uint32_t)fOriginX + fBufWidth > sw || (uint32_t)fOriginY + fBufHeight > sh)
+    if (!ctx || !screen || !format || (uint32_t)fOriginX + fBufWidth > sw ||
+        (uint32_t)fOriginY + fBufHeight > sh)
         return;
-    uint32_t ctx = fAccel->kernelContext();
-    if (!ctx || !ensureCommands() || !dev->waitRelease(&fCmdBusy))
+    if (!ensureCommands() || !dev->waitRelease(&fCmdBusy))
         return;
     uint32_t id = dev->allocResourceId();
     // A 2D texture, B8G8R8A8, render target and sampler view.
