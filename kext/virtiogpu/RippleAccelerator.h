@@ -39,10 +39,24 @@ class RippleAccelerator : public IOAccelerator
     bool               fGL;          // GL bundle published (RippleGLBundle / ripple_gl)
     bool               fQE;          // surface clients for WindowServer (ripple_qe, M5)
     bool               fQEDebug;     // ripple_qe=2: log every surface call
+    // Lock order in the kext (issue 455): a thread that holds one of these takes only locks
+    // further down the list, never one above it.
+    //   1. RippleGPUClient::fLock       one GPU connection's calls
+    //   2. RippleSurfaceClient::fLock   one surface's state; never two surfaces' at once
+    //   3. fKernelContextLock           the kernel's own context, made at first use
+    //   4. RippleFramebuffer's work loop gate and fCursorImageLock
+    //   5. VirtioGPUDevice::fCmdLock, fCursorLock (they call nothing above them)
+    // fSurfacesLock and fSharesLock guard their lists and nothing else. Nothing is called
+    // while one of them is held, not even a release that may be the last one: callers copy
+    // what they need (copySurfaces, retainSurface) and let go of the lock first. 0.6.3
+    // took fSurfacesLock both above and below a surface's fLock, and WindowServer, locking a
+    // new surface, deadlocked with a program that was closing its GPU connection.
     IOLock            *fSurfacesLock;
+    IOLock            *fKernelContextLock;
     uint32_t           fKernelContext;   // made at first use (kernelContext())
     OSArray           *fSurfaces;    // RippleSurfaceClients, for lookups by surface id
     RippleSurfaceClient *retainSurface(uint32_t id);    // retained, or 0
+    OSArray           *copySurfaces();  // a copy of fSurfaces (each retained by it), or 0
     IOLock            *fSharesLock;
     RippleShare       *fShares;
     uint32_t           fShareCount;

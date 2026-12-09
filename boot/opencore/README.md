@@ -110,7 +110,9 @@ input 10 (the stall fixed in the GPU driver in #22; issue #37).
 - an ACPI patch renames the DSDT HPET's `_CRS` to `XCRS`, and `acpi/SSDT-HPET.aml` adds a
   `_CRS` with its registers plus `IRQNoFlags {0}` and `IRQNoFlags {8}`;
 - another patch takes IRQ 8 out of the RTC's `_CRS` (in place: an empty IRQ mask), so the RTC
-  and the HPET don't both claim it.
+  and the HPET don't both claim it. The same patch shortens the RTC's I/O range from 8 ports to
+  2 (0x70-0x71): QEMU implements only those, and with 8 declared the guest also reads ports
+  0x72-0x73, gets 0xFF, and configd's PowerManagement plugin crashes at every boot (KI-3).
 
 Result on VM 212 (OVMF, 2026-11-14), every boot: the HPET on 2 and 8, all eight PCI link devices
 `GSIA` to `GSIH` resolved to 16 to 23, no PCI device on 10 or 11, and input 10 masked in `info pic`.

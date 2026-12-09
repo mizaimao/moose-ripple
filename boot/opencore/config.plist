@@ -63,7 +63,7 @@
 				<key>BaseSkip</key>
 				<integer>0</integer>
 				<key>Comment</key>
-				<string>QEMU DSDT: RTC without IRQ 8 (the HPET takes it, as on a Mac); see README, PCI interrupts</string>
+				<string>QEMU DSDT: RTC without IRQ 8 (the HPET takes it, as on a Mac) and with ports 0x70-0x71 only (QEMU has no second CMOS bank; KI-3); see README, PCI interrupts</string>
 				<key>Count</key>
 				<integer>1</integer>
 				<key>Enabled</key>
@@ -77,7 +77,7 @@
 				<key>OemTableId</key>
 				<data></data>
 				<key>Replace</key>
-				<data>DEHQCwAIX0NSUxEQCg1HAXAAcAABCCIAAHkA</data>
+				<data>DEHQCwAIX0NSUxEQCg1HAXAAcAABAiIAAHkA</data>
 				<key>ReplaceMask</key>
 				<data></data>
 				<key>Skip</key>

@@ -26,7 +26,8 @@ bool RippleAccelerator::start(IOService *provider)
     fSurfacesLock = IOLockAlloc();
     fSurfaces = OSArray::withCapacity(8);
     fSharesLock = IOLockAlloc();
-    if (!fSurfacesLock || !fSurfaces || !fSharesLock)
+    fKernelContextLock = IOLockAlloc();
+    if (!fSurfacesLock || !fSurfaces || !fSharesLock || !fKernelContextLock)
         return false;
 
     bzero(&fInfo, sizeof(fInfo));
@@ -100,16 +101,18 @@ bool RippleAccelerator::start(IOService *provider)
     return true;
 }
 
+// Called with a surface's fLock held (RippleSurfaceClient::fetchScreen): its own lock, below
+// that one in the lock order (RippleAccelerator.h), and the device's below it.
 uint32_t RippleAccelerator::kernelContext()
 {
-    IOLockLock(fSurfacesLock);
+    IOLockLock(fKernelContextLock);
     if (!fKernelContext) {
         uint32_t id = fDev->allocContextId();
         if (fDev->ctxCreate(id, "ripple-kernel"))
             fKernelContext = id;
     }
     uint32_t ctx = fKernelContext;
-    IOLockUnlock(fSurfacesLock);
+    IOLockUnlock(fKernelContextLock);
     return ctx;
 }
 
@@ -122,6 +125,10 @@ void RippleAccelerator::stop(IOService *provider)
     if (fSurfacesLock) {
         IOLockFree(fSurfacesLock);
         fSurfacesLock = 0;
+    }
+    if (fKernelContextLock) {
+        IOLockFree(fKernelContextLock);
+        fKernelContextLock = 0;
     }
     // Every connection has closed by now, and with them every share; any left are leaked.
     if (fSharesLock) {
@@ -197,6 +204,9 @@ void RippleAccelerator::addSurface(OSObject *s)
 
 void RippleAccelerator::removeSurface(OSObject *s)
 {
+    // The list's reference is let go after the lock: if it were the last, the surface's free()
+    // would wait on the device with the list locked.
+    s->retain();
     IOLockLock(fSurfacesLock);
     for (unsigned i = 0; i < fSurfaces->getCount(); i++) {
         if (fSurfaces->getObject(i) == s) {
@@ -205,6 +215,15 @@ void RippleAccelerator::removeSurface(OSObject *s)
         }
     }
     IOLockUnlock(fSurfacesLock);
+    s->release();
+}
+
+OSArray *RippleAccelerator::copySurfaces()
+{
+    IOLockLock(fSurfacesLock);
+    OSArray *copy = OSArray::withArray(fSurfaces, fSurfaces->getCount() ? fSurfaces->getCount() : 1);
+    IOLockUnlock(fSurfacesLock);
+    return copy;
 }
 
 bool RippleAccelerator::presentSurfaceFrame(uint32_t id, uint32_t handle, uint32_t context,
@@ -247,24 +266,31 @@ RippleSurfaceClient *RippleAccelerator::retainSurface(uint32_t id)
     return found;
 }
 
+// Each surface's fLock is taken with the list unlocked (lock order, RippleAccelerator.h). The
+// copy holds the surfaces as the list did; one added meanwhile is no different from one added
+// just after the old loop.
 void RippleAccelerator::forgetSurfaceFrames(uint32_t handle, uint32_t context)
 {
-    IOLockLock(fSurfacesLock);
-    for (unsigned i = 0; i < fSurfaces->getCount(); i++)
-        ((RippleSurfaceClient *)fSurfaces->getObject(i))->forgetFrame(handle, context);
-    IOLockUnlock(fSurfacesLock);
+    OSArray *all = copySurfaces();
+    if (!all)
+        return;
+    for (unsigned i = 0; i < all->getCount(); i++)
+        ((RippleSurfaceClient *)all->getObject(i))->forgetFrame(handle, context);
+    all->release();
 }
 
 bool RippleAccelerator::describeSurface(uint32_t id, task_t asker, struct ripple_gpu_surface_info *out)
 {
+    OSArray *all = copySurfaces();
+    if (!all)
+        return false;
     bool found = false;
-    IOLockLock(fSurfacesLock);
-    for (unsigned i = 0; i < fSurfaces->getCount() && !found; i++) {
-        RippleSurfaceClient *sc = (RippleSurfaceClient *)fSurfaces->getObject(i);
+    for (unsigned i = 0; i < all->getCount() && !found; i++) {
+        RippleSurfaceClient *sc = (RippleSurfaceClient *)all->getObject(i);
         if (sc->surfaceID() == id)
             found = sc->describe(asker, out);
     }
-    IOLockUnlock(fSurfacesLock);
+    all->release();
     return found;
 }
 
