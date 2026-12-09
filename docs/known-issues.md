@@ -563,7 +563,7 @@ measured without it. The Windows guests use it without this problem.
 
 ## KI-24: With QEMU's USB tablet, games spin the view while the mouse stands still
 
-Found on 2026-12-09 with the Call of Duty 2 Mac demo (its level "El Daba"); listed before as "the
+GitHub issue: [#460](https://github.com/mizaimao/moose-ripple/issues/460). Found on 2026-12-09 with the Call of Duty 2 Mac demo (its level "El Daba"); listed before as "the
 mouse pointer sticks at the left edge".
 
 **Symptom.** In a game that turns the view with the mouse, the view turns on its own or flips to
