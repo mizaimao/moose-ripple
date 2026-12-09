@@ -104,9 +104,9 @@ translucent menu bar with the desktop showing through. Both from the same VM.*
 | Host | How QEMU runs | Host GPU | What was checked |
 |---|---|---|---|
 | Linux: Proxmox VE 8.4 | with KVM | Intel UHD Graphics 630 | everything in this README, and the numbers below |
-| Windows 11 | with KVM, inside WSL2 | NVIDIA GeForce RTX 4090, through Direct3D 12 | Quartz Extreme, the translucent menu bar, the Dashboard ripple, gl-gears at about 55 frames/s |
+| Windows 11 | with KVM, inside WSL2 | NVIDIA GeForce RTX 4090, through Direct3D 12 | Quartz Extreme, the translucent menu bar, the Dashboard ripple, gl-gears at about 55 frames/s, OpenArena 0.8.8's timedemo at about 167 frames/s; Cinebench R11.5's picture check fails there ([#446](https://github.com/mizaimao/moose-ripple/issues/446)) |
 | macOS 26 on Apple silicon | in UTM 5.0.8, x86 emulation | Apple M1 Max, through Metal | Quartz Extreme, the translucent menu bar, gl-gears at about 56 frames/s, Chess, Real Racing 2 (playable: its menu at 59 frames/s, a race at about 30) |
-| Linux: Fedora 45 | with KVM, QEMU 11.1.3, virglrenderer 1.3.0 | Intel Iris Xe | the development checks (21 of 22 picture checks the same as software rendering), and games and programs of the time; Cinebench R11.5's OpenGL test hangs the guest there (not on the Proxmox host; cause not found) |
+| Linux: Fedora 45 | with KVM, QEMU 11.1.3, virglrenderer 1.3.0 | Intel Iris Xe | the development checks (all 20 picture checks compared with software rendering agree, and the 3 checked against expected colours pass), and games and programs of the time; Cinebench R11.5's OpenGL test passes there (57 frames/s) since the boot flag `slto_us=2000000` of release 0.6.3 |
 
 How to set up each: [docs/install.md](../install.md#2-set-up-the-vm).
 
@@ -118,32 +118,48 @@ The test machine is a Proxmox VE 8.4 host with an Intel Core i9-9900K and its bu
 Graphics 630. The guest runs at 1280x800 with 4 virtual CPUs. The software rendering column is
 the same VM with moose-ripple's kernel driver loaded but its OpenGL driver and Quartz Extreme
 switched off (booted without `ripple_gl=1 ripple_qe=1`), so Apple's software renderer draws,
-also at 1280x800. The GeForce 9600 GT column is the same Snow Leopard
-install with a real GeForce 9600 GT passed through to it, running Apple's own NVIDIA driver at
-1920x1080 (its monitor has no 1280x800 mode), so each of its screens has about twice as many
-pixels.
+also at 1280x800. The moose-ripple column is release 0.6.3, measured on 8 December 2026 on
+QEMU's D-Bus display (which does not read frames back), 3 fresh boots per figure. The software
+column's Arabesque and Angry Birds Rio rows are release 0.6.3 too (8 December 2026, the same
+setup), and so are its Dashboard and Exposé rows; its Flurry row and the GeForce 9600 GT column
+are from November 2026. The GeForce 9600 GT column is the same
+Snow Leopard install with a real GeForce 9600 GT passed through to it, running Apple's own NVIDIA
+driver at 1920x1080 (its monitor has no 1280x800 mode), so each of its screens has about twice as
+many pixels.
 
 | | Software rendering | moose-ripple | GeForce 9600 GT |
 |---|---|---|---|
-| Quartz Composer (Arabesque) | doesn't start | 60 frames/s | 58 frames/s |
-| Angry Birds Rio | doesn't start (needs OpenGL 2.0) | 59-60 frames/s | 60 frames/s |
+| Quartz Composer (Arabesque) | starts, draws nothing | 60 frames/s | 58 frames/s |
+| Angry Birds Rio | starts, draws nothing (needs OpenGL 2.0) | 60 frames/s | 60 frames/s |
 | Flurry screen saver | 29 frames/s, 66% of a CPU | 30 frames/s, 3-4% of a CPU | 30 frames/s, 2% of a CPU |
-| Dashboard animation, screens per second | 7.4-7.9 | 14.3-16.9 | 10.8-11.9 (1920x1080) |
-| Exposé animation, screens per second | 3.6-5.3 | 8.8-14.7 | 7.4-10.5 (1920x1080) |
+| Dashboard animation, screens per second | 6.9-10.3 | 12.8-19.2 (13.1-15.4 at 1920x1080) | 10.8-11.9 (1920x1080) |
+| Exposé animation, screens per second | 2.7-4.5 | 10.6-16.9 (11.9-13.1 at 1920x1080) | 7.4-10.5 (1920x1080) |
 
 - Screens per second is the mean of WindowServer's own frame meter (the one in Quartz Debug),
   counted in full screens' worth of pixels.
+- Dashboard and Exposé: each run presses the animation's key four times within 6 s, 1.7 to 2 s
+  apart, as in the card's runs; the last press can fall at or after the end of the window, so a
+  run counts three or four animations, which widens the spread. With presses 0.5 s apart, at
+  1280x800, moose-ripple drew Dashboard at 20.3 to 23.4 screens a second and Exposé at 17.1 to
+  19.5, and the software renderer 10.2 to 11.4 and 4.7 to 5.2; the card was measured only the
+  first way.
 - Showing a frame of an app's OpenGL window takes 4-5 ms at any size up to the full screen
   (gl-gears: 59 frames/s at 800x600 and at 1280x720). While something is drawn over the
   window (the Dock, for one), WindowServer draws it. A program that does not wait for the
   display's refresh does not wait for that either: WindowServer is handed its newest frame,
   at most 66 times a second.
 - Test programs on the Proxmox host (Intel UHD 630, 1280x800): Cinebench R11.5's OpenGL test
-  passes its reference check (99.4% match) with 46 frames/s; OpenArena 0.8.8's timedemo
-  (`demo088-test1`, 1024x768 window) runs at about 300 frames/s (297 and 300 in two timed runs
-  on 2026-11-27), and at about 265 with the Dock drawn over its window (measured earlier).
+  passes its reference check (99.4% match) with 58 frames/s (57.9-58.0 in three boots; 57.4-58.1
+  at 1920x1080); OpenArena 0.8.8's timedemo (`demo088-test1`, 1024x768 window) runs at about
+  330 frames/s (328-336 in three boots), and at about 265 with the Dock drawn over its window
+  (measured earlier). On Proxmox's own display (egl-headless with its VNC console), which reads
+  every frame back, Cinebench gets 36-41 frames/s and OpenArena about 300 (8 December 2026).
+  With software rendering (the setup above), Cinebench starts but gives no score, and
+  OpenArena's timedemo runs at 7.8-7.9 frames/s (three runs, 8 December 2026). No screen
+  captures were written during those OpenArena runs, so their picture was not checked.
 - Video: Snow Leopard's Welcome movie (H.264, 1008x630, 24 frames/s) plays at its full
-  24 frames/s in QuickTime Player with moose-ripple, on the Proxmox host and in UTM. With
+  24 frames/s in QuickTime Player with moose-ripple, on the Proxmox host and in UTM (release
+  0.6.3 on the Proxmox host: 24.0 frames/s in every 5 s of three plays, 8 December 2026). With
   software rendering the same UTM guest gets about a tenth of the pixels to the screen (2.4
   against 22.9 screens per second on WindowServer's frame meter) at more CPU.
 - Core Image: 23 of the 24 filters tested give the same picture as software rendering, and 55
@@ -154,8 +170,19 @@ pixels.
   9600 GT too, so those differences come from how a GPU computes them. Once a filter has
   been shown twice, a render of it is faster than in software rendering (31 ms against 37
   for the 24 filters together); its first two renders, where its programs are compiled, take
-  about twice as long as in software (314 ms against 148). Photo Booth's effects are
-  faster than in software.
+  about twice as long as in software (314 ms against 148). Release 0.6.3 measured the same on
+  8 December 2026: 31 ms against 37-40 for later renders, 320 ms against 150-164 for the first
+  two (488 against 169 in the first run after a boot). Photo Booth's effects are faster than in
+  software.
+- A two-hour run on the Proxmox host (release 0.6.3, 8 December 2026, `tools/soak/soak.sh`,
+  9 rounds of OpenArena at two sizes, Cinebench and gl-gears, on Proxmox's own display):
+  every round stayed in the same range (OpenArena 293-310 and 333-351 frames/s, Cinebench
+  37-40 with its picture check passing, gl-gears 59.5), with no kernel driver errors, no frame
+  over 100 ms and WindowServer between 78 and 83 MB. Real Racing 2, also in each round, raced
+  at 60 frames/s in rounds 1-4; in rounds 5-9 the script's clicks did not start a race and the
+  game stayed on a still screen, so those rounds have no race figure.
+- Sound: on the Proxmox host a sound reaches QEMU's audio output about 0.15 s after a
+  program plays it (10 trials, 8 December 2026).
 - In UTM on an Apple M1 Max the guest's Intel CPU is emulated, and that CPU is the
   limit there: gl-gears runs at about 56 frames/s and Real Racing 2's menu at 59, but
   a race makes about 30 frames/s, with the game's drawing thread using a whole emulated
