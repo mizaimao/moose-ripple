@@ -1036,6 +1036,8 @@ static void dxt_chain_case(int only)
         }
         if (fill) IDirect3DTexture9_Release(fill);
         IDirect3DTexture9_Release(t);
+    }
+}
 
 /* 135 to 137: fill modes (D3DRS_FILLMODE). A quad from (16,16) to (112,112) as two triangles,
  * every edge through pixel centres: 135 wireframe on transformed vertices (its four sides and
