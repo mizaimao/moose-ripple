@@ -74,6 +74,7 @@ typedef struct {
     BOOL tlPacked;              /* measuring: transformed vertices repacked as before (RB2K_DD_TL_PACKED) */
     BOOL ffHost;                /* object-space fixed-function draws read host buffers (RB2K_DD_FF_HOST) */
     BOOL xfHost;                /* transformed-vertex draws too (RB2K_DD_XF_HOST) */
+    BOOL occlusion;             /* Direct3D 9 occlusion queries counted on the host (RB2K_DD_OCCLUSION) */
     BOOL drawsAt;               /* the miniport reads the draw queue where it is (IOCTL_RB2K_D3D7_DRAWS_AT) */
     BOOL largeDrawQueue;        /* the miniport accepts batched draw requests over 64 KiB */
     BOOL d3dDescribed;          /* the Direct3D HAL description is given in every depth */

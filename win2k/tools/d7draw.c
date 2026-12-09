@@ -169,6 +169,8 @@ static int report(void)
         printf("D9DDI unresolved=%lu ignored scissor=%lu targets=%lu blt=%lu fill=%lu query=%lu constants=%lu "
                "frequency=%lu mips=%lu\n", s.d9Unresolved, s.d9Ignored[0], s.d9Ignored[1], s.d9Ignored[2],
                s.d9Ignored[3], s.d9Ignored[4], s.d9Ignored[5], s.d9Ignored[6], s.d9Ignored[7]);
+        printf("D9OCC made=%lu begun=%lu counted=%lu visible=%lu polls=%lu fences=%lu\n", s.occlusion[0],
+               s.occlusion[1], s.occlusion[2], s.occlusion[3], s.occlusion[4], s.occlusion[5]);
         printf("D7LWMIP draws=%lu last=%lux%lu format=%lu handle=%lu lower=%lu blts_one_level=%lu blts_size=%lu "
                "blts_other=%lu last_src=%lux%lu\n", s.lwDraws, s.lwSize >> 16, s.lwSize & 0xffff, s.lwFormat, s.lwHandle,
                s.lwLower, s.lwBltOneLevel, s.lwBltSize, s.lwBltOther, s.lwBltSrcSize >> 16, s.lwBltSrcSize & 0xffff);

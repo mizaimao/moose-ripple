@@ -157,6 +157,7 @@ static VP_STATUS find_adapter(PVOID ext, PVOID context, PWSTR args,
     a->gpu.d3d9Ddi = TRUE;
     a->gpu.hostBuffers = TRUE;   /* and vertex and index buffers kept on the host */
     a->gpu.ffHost = TRUE;
+    a->gpu.occlusion = TRUE;     /* Direct3D 9 occlusion queries counted on the host */
     a->gpu.xfHost = TRUE;        /* transformed-vertex draws too (transform 4, field 0 FLOAT4) */        /* and the fixed-function draws read them there too (transform 4) */
     /* A frame's draws go to an idle host ahead of the frame's end from this many command words
      * on (rb_gpu_frame_reserve); RippleD3D7EarlyWords = 0 keeps them for the end. */
@@ -172,6 +173,7 @@ static VP_STATUS find_adapter(PVOID ext, PVOID context, PWSTR args,
     VideoPortGetRegistryParameters(a, L"RippleTlPacked", FALSE, registry_flag, &a->gpu.tlPacked);
     VideoPortGetRegistryParameters(a, L"RippleD3D8FfHost", FALSE, registry_flag, &a->gpu.ffHost);
     VideoPortGetRegistryParameters(a, L"RippleD3D8XfHost", FALSE, registry_flag, &a->gpu.xfHost);
+    VideoPortGetRegistryParameters(a, L"RippleD3D9Occlusion", FALSE, registry_flag, &a->gpu.occlusion);
     VideoPortGetRegistryParameters(a, L"RippleDepthMoveWait", FALSE, registry_flag, &a->gpu.depthMoveWait);
     VideoPortGetRegistryParameters(a, L"RippleD3D7EarlyIdleOnly", FALSE, registry_flag, &a->gpu.earlyIdleOnly);
     {
@@ -780,6 +782,7 @@ static BOOLEAN start_io(PVOID ext, PVIDEO_REQUEST_PACKET r)
     case IOCTL_RB2K_D8_BUFFER_CREATE:
     case IOCTL_RB2K_D8_BUFFER_FREE:
     case IOCTL_RB2K_D8_BUFFER_DIRECT:
+    case IOCTL_RB2K_D9_QUERIES:
     case IOCTL_RB2K_D7_CUBE_SYNC:
     case IOCTL_RB2K_DD_CREATE_Z16:
     case IOCTL_RB2K_DD_CREATE_Z24S8:

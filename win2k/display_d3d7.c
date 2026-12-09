@@ -46,6 +46,11 @@ typedef struct {
  * (program zero when it could not be translated). */
 enum { ShaderVariants = 4 };
 enum { TlLayouts = 12 };
+/* Direct3D 9 occlusion queries a context has made, each with a miniport slot (RB2K_D9_QUERIES
+ * shared by all contexts) or NoSlot; where each one is (Occ*). An occlusion query without a
+ * count from the host is answered with VisibleCount samples, so what it guards is drawn. */
+enum { MaxOcclusion = 64, NoSlot = 0xffffffffUL, VisibleCount = 0x10000000UL,
+       OccMade = 0, OccBegun, OccWaiting, OccVisible };
 enum { MaxEvents = 64 };     /* Direct3D 9 event queries issued and not yet answered, a context */    /* vertex layouts of transformed draws with a program of their own (tl_layout_program) */
 typedef struct {
     ULONG handle, samplers, coords, tokenCount, constants;   /* constants: 8, or 32 for shader model 2 */
@@ -174,6 +179,10 @@ typedef struct {
     D7_STAGE stages[SamplerStages];
     /* Direct3D 9 event queries ended (D3DISSUE_END) and not yet answered: their numbers. */
     ULONG eventCount, events[MaxEvents];
+    /* Direct3D 9 occlusion queries made: the runtime's number, the slot, the state; occPolls:
+     * polls since a waiting query was last answered. */
+    ULONG occCount, occPolls;
+    struct { ULONG handle, slot, state; } occ[MaxOcclusion];
 } D7_CONTEXT;
 /* A system-memory texture registered through CreateSurfaceEx. The address
  * belongs to the owning process, which is current during its callbacks. */
@@ -268,6 +277,7 @@ static struct { ULONG count, reasons[RbPsReasons + 2], detail, elements, bytes, 
 static void release_shaders(D7_CONTEXT *c);
 static void release_arenas(D7_CONTEXT *c);
 static void d9_release(D7_CONTEXT *c);
+static void d9_queries_release(D7_CONTEXT *c);
 static void release_blocks(D7_CONTEXT *c);
 static void stencil_state(const D7_CONTEXT *c, const DD_SLOT *z, ULONG *stencil, ULONG *ref);
 static HSEMAPHORE registry;
@@ -288,6 +298,7 @@ static BYTE *indexScratch;      /* indices copied out of the process before use 
 static RB2K_D3D8_PROGRAM *programScratch;   /* a translated pixel shader on its way */
 static ULONG indexScratchCount;   /* bytes */
 static D7_CONTEXT contexts[MaxContexts];
+static void d9_queries_lost(DISPLAY *d);
 static ULONG lastContext;
 static D7_TEXTURE *textures;
 /* Where find_texture last found a handle, by (handle, local): a hit is checked against the record,
@@ -409,6 +420,7 @@ static ULONG flush_draws(ULONG reason)
         ULONG i;
         ++d->d7draw.drawFailures;
         d->d7draw.lastDrawError = error;
+        d9_queries_lost(d);   /* and the host's occlusion counts */
         /* A transport reset releases the host textures: upload them again. */
         for (i = 0; textures && i < MaxTextures; ++i)
             if (textures[i].display == d) textures[i].host = 0;
@@ -1162,6 +1174,7 @@ static DWORD APIENTRY destroy_local(PDD_DESTROYDDLOCALDATA a)
             release_arenas(&contexts[i]);
             release_shaders(&contexts[i]);
             d9_release(&contexts[i]);
+            d9_queries_release(&contexts[i]);
             RtlZeroMemory(&contexts[i], sizeof(contexts[i]));
         }
     }
@@ -1305,6 +1318,7 @@ static DWORD APIENTRY destroy_context(LPD3DNTHAL_CONTEXTDESTROYDATA a)
         release_arenas(c);
         release_shaders(c);
         d9_release(c);
+        d9_queries_release(c);
         RtlZeroMemory(c, sizeof(*c));
         EngReleaseSemaphore(d->ddLock);
     }
@@ -4025,14 +4039,67 @@ static HRESULT part_clear(D7_CONTEXT *c, const DD_SLOT *s, const DD_SLOT *z, ULO
                           ULONG depthBits, ULONG stencil, LONG x0, LONG y0, LONG x1, LONG y1);
 
 /* COLORFILL: a target or a plain surface filled with a D3DCOLOR, as a clear of it. */
-/* Direct3D 9 queries: event is the only type offered (RbGdi2Query). An event is answered
+/* Direct3D 9 queries: the event and the occlusion query (RbGdi2Query). An event is answered
  * "done" at the end of the command buffer that ends it: the commands before it have been
- * handed to the host by then, which keeps their order with everything that follows. */
-static void d9_query(D7_CONTEXT *c, ULONG op, const ULONG *q)
+ * handed to the host by then, which keeps their order with everything that follows. An
+ * occlusion query's BEGIN and END go into the draw queue in order with the draws (a query
+ * record) and its count is answered once the host has written it (d9_responses). */
+static ULONG occSlots[RB2K_D9_QUERIES / 32];   /* the miniport's slots in use */
+
+static ULONG occ_find(D7_CONTEXT *c, ULONG handle)
 {
     ULONG i;
+    for (i = 0; i < c->occCount && c->occ[i].handle != handle; ++i) ;
+    return i;
+}
+
+static void occ_free(D7_CONTEXT *c, ULONG i)
+{
+    ULONG slot = c->occ[i].slot;
+    if (slot != NoSlot) occSlots[slot / 32] &= ~(1UL << (slot & 31));
+    c->occ[i] = c->occ[--c->occCount];
+}
+
+/* A BEGIN or END record into the draw queue for the current render target. */
+static BOOL occ_record(D7_CONTEXT *c, ULONG op, ULONG slot)
+{
+    RB2K_D9_QUERY_OP *q;
+    if (!c->target || FAILED(make_draw_room(c->display, c->target, sizeof(*q)))) return FALSE;
+    *(ULONG *)(drawQueue + drawQueueBytes) = sizeof(*q) | RB2K_D9_QUERY_RECORD;
+    q = (RB2K_D9_QUERY_OP *)(drawQueue + drawQueueBytes + sizeof(ULONG));
+    q->target = c->target;
+    q->op = op;
+    q->slot = slot;
+    drawQueueBytes += sizeof(ULONG) + sizeof(*q);
+    c->queued = TRUE;
+    return TRUE;
+}
+
+static void d9_query(D7_CONTEXT *c, ULONG op, const ULONG *q)
+{
+    ULONG *occStats = c->display->d7draw.occlusion, i, o = occ_find(c, q[0]);
     if (op == RbDp2CreateQuery) {
-        if (q[1] != 8) ++c->display->d7draw.d9Ignored[RB2K_D9_IGNORED_QUERY];   /* not D3DQUERYTYPE_EVENT */
+        if (q[1] == 9 && c->display->occlusion && o == c->occCount && c->occCount < MaxOcclusion) {
+            ULONG slot;   /* D3DQUERYTYPE_OCCLUSION */
+            for (slot = 0; slot < RB2K_D9_QUERIES && (occSlots[slot / 32] & (1UL << (slot & 31))); ++slot) ;
+            if (slot < RB2K_D9_QUERIES) occSlots[slot / 32] |= 1UL << (slot & 31);
+            else slot = NoSlot;
+            c->occ[c->occCount].handle = q[0];
+            c->occ[c->occCount].slot = slot;
+            c->occ[c->occCount++].state = OccMade;
+            ++occStats[RB2K_D9_OCC_MADE];
+        } else if (q[1] != 8) ++c->display->d7draw.d9Ignored[RB2K_D9_IGNORED_QUERY];   /* not D3DQUERYTYPE_EVENT */
+        return;
+    }
+    if (o < c->occCount) {
+        if (op == RbDp2DeleteQuery) occ_free(c, o);
+        else if (q[1] & 2) {   /* D3DISSUE_BEGIN */
+            BOOL begun = c->occ[o].slot != NoSlot && occ_record(c, RB2K_D9_QUERY_BEGIN, c->occ[o].slot);
+            c->occ[o].state = begun ? OccBegun : OccVisible;
+            if (begun) ++occStats[RB2K_D9_OCC_BEGUN];
+        } else if (q[1] & 1)   /* D3DISSUE_END */
+            c->occ[o].state = c->occ[o].state == OccBegun && occ_record(c, RB2K_D9_QUERY_END, c->occ[o].slot) ?
+                OccWaiting : OccVisible;
         return;
     }
     for (i = 0; i < c->eventCount && c->events[i] != q[0]; ++i) ;
@@ -4044,37 +4111,97 @@ static void d9_query(D7_CONTEXT *c, ULONG op, const ULONG *q)
     }
 }
 
-/* The answers to ended events go over the command buffer (D3DDP2OP_RESPONSEQUERY, a TRUE for
- * each event), with D3DDP2OP_RESPONSECONTINUE after them when not all fit: the runtime then
- * sends an empty command buffer for the rest. Returns the bytes written, for dwErrorOffset. */
+/* A context goes: its occlusion queries give their slots back. */
+static void d9_queries_release(D7_CONTEXT *c)
+{
+    while (c->occCount) occ_free(c, c->occCount - 1);
+    c->eventCount = 0;
+}
+
+/* The host's counts are lost (a transport reset): waiting queries are answered as visible. */
+static void d9_queries_lost(DISPLAY *d)
+{
+    ULONG i, k;
+    for (i = 0; i < MaxContexts; ++i)
+        for (k = 0; contexts[i].display == d && k < contexts[i].occCount; ++k)
+            if (contexts[i].occ[k].state == OccBegun || contexts[i].occ[k].state == OccWaiting)
+                contexts[i].occ[k].state = OccVisible;
+}
+
+/* The answers go over the command buffer (D3DDP2OP_RESPONSEQUERY: each query's number, the size
+ * of its data and the data), with D3DDP2OP_RESPONSECONTINUE after them when not all fit: the
+ * runtime then sends an empty command buffer for the rest. Ended events are answered TRUE; an
+ * occlusion query with its count once the miniport has it, or as visible. The miniport is
+ * asked to send a fence for a waiting count when the runtime polls with an empty command
+ * buffer or after a few polls without an answer. Returns the bytes written, for dwErrorOffset. */
 static ULONG d9_responses(D7_CONTEXT *c, LPD3DNTHAL_DRAWPRIMITIVES2DATA a)
 {
+    enum { MaxAnswers = MaxEvents + MaxOcclusion };
+    ULONG *occStats = c->display->d7draw.occlusion;
+    ULONG ids[MaxAnswers], values[MaxAnswers], from[MaxAnswers], n = 0, i, events, waiting = 0;
+    RB2K_D9_QUERY_RESULTS r;
     PDD_SURFACE_GLOBAL g;
-    ULONG address, room, k, i, *w;
-    if (!c->eventCount || !a->lpDDCommands || !(a->lpDDCommands->ddsCaps.dwCaps & DDSCAPS_SYSTEMMEMORY) ||
+    ULONG address, room, k, *w;
+    for (i = 0; i < c->eventCount; ++i) {
+        ids[n] = c->events[i];
+        values[n] = TRUE;
+        from[n++] = i;
+    }
+    events = n;
+    for (i = 0; i < c->occCount; ++i) waiting += c->occ[i].state == OccWaiting;
+    RtlZeroMemory(&r, sizeof(r));
+    if (waiting) {
+        ULONG flush = !a->dwCommandLength || c->occPolls >= 4, written;
+        ++occStats[RB2K_D9_OCC_POLLS];
+        if (flush) ++occStats[RB2K_D9_OCC_FENCES];
+        if (miniport(c->display, IOCTL_RB2K_D9_QUERIES, &flush, sizeof(flush), &r, sizeof(r), &written) ||
+            written != sizeof(r)) {
+            d9_queries_lost(c->display);
+            RtlZeroMemory(&r, sizeof(r));
+        }
+        ++c->occPolls;
+    }
+    for (i = 0; i < c->occCount; ++i) {
+        ULONG slot = c->occ[i].slot;
+        if (c->occ[i].state == OccVisible) values[n] = VisibleCount;
+        else if (c->occ[i].state == OccWaiting && (r.known[slot / 32] & (1UL << (slot & 31)))) values[n] = r.counts[slot];
+        else continue;
+        ids[n] = c->occ[i].handle;
+        from[n++] = i;
+    }
+    if (!n || !a->lpDDCommands || !(a->lpDDCommands->ddsCaps.dwCaps & DDSCAPS_SYSTEMMEMORY) ||
         !(g = a->lpDDCommands->lpGbl) || !g->fpVidMem || a->dwCommandOffset > g->dwLinearSize ||
         a->dwCommandOffset > 0xffffffffUL - g->fpVidMem) return 0;
     address = g->fpVidMem + a->dwCommandOffset;
     room = g->dwLinearSize - a->dwCommandOffset;
     if (room > 0xffffffffUL - address || room < 8 + 12 + 8) return 0;
     k = (room - 8 - 8) / 12;
-    if (k > c->eventCount) k = c->eventCount;
-    room = 8 + 12 * k + (k < c->eventCount ? 8 : 0);
+    if (k > n) k = n;
+    room = 8 + 12 * k + (k < n ? 8 : 0);
     w = (ULONG *)address;
     __try {
         EngProbeForReadAndWrite(w, room, 1);
         w[0] = 88 | k << 16;   /* D3DDP2OP_RESPONSEQUERY, wStateCount */
         w[1] = 8 + 12 * k;
         for (i = 0; i < k; ++i) {
-            w[2 + 3 * i] = c->events[i];
+            w[2 + 3 * i] = ids[i];
             w[3 + 3 * i] = 4;
-            w[4 + 3 * i] = TRUE;
+            w[4 + 3 * i] = values[i];
         }
-        if (k < c->eventCount) {
+        if (k < n) {
             w[2 + 3 * k] = 87;   /* D3DDP2OP_RESPONSECONTINUE */
             w[3 + 3 * k] = 8;
         }
     } __except(EXCEPTION_EXECUTE_HANDLER) { return 0; }
+    for (i = events; i < k; ++i) {
+        ULONG o = from[i];
+        if (c->occ[o].state == OccWaiting) {
+            ++occStats[RB2K_D9_OCC_COUNTED];
+            c->occPolls = 0;
+        } else ++occStats[RB2K_D9_OCC_VISIBLE];
+        c->occ[o].state = OccMade;
+    }
+    if (k > events) k = events;
     c->eventCount -= k;
     for (i = 0; i < c->eventCount; ++i) c->events[i] = c->events[k + i];
     return room;
@@ -7125,17 +7252,17 @@ static BOOL d8_info(DISPLAY *d, PDD_GETDRIVERINFODATA a, const D3DNTHAL_D3DEXTEN
         break;
     }
     case RbGdi2QueryCount: {
-        /* The Direct3D 9 interface: one query type, the event (d9_query). */
+        /* The Direct3D 9 interface: the event, and the occlusion query when the host counts (d9_query). */
         ULONG *count = (ULONG *)(h + 1);
         if (!d->d3d9Ddi || room < sizeof(*h) + sizeof(ULONG)) goto unavailable;
-        *count = 1;
+        *count = d->occlusion ? 2 : 1;
         size = sizeof(*h) + sizeof(ULONG);
         break;
     }
     case RbGdi2Query: {
         ULONG *type = (ULONG *)(h + 1);   /* in: the index, out: the type */
-        if (!d->d3d9Ddi || room < sizeof(*h) + sizeof(ULONG) || *type) goto unavailable;
-        *type = 8;   /* D3DQUERYTYPE_EVENT */
+        if (!d->d3d9Ddi || room < sizeof(*h) + sizeof(ULONG) || *type > (d->occlusion ? 1UL : 0UL)) goto unavailable;
+        *type = *type ? 9 : 8;   /* D3DQUERYTYPE_OCCLUSION, D3DQUERYTYPE_EVENT */
         size = sizeof(*h) + sizeof(ULONG);
         break;
     }

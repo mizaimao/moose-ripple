@@ -301,10 +301,15 @@ typedef struct {
     /* Transformed-vertex draws by their vertex buffer (ff_why): static since its last such draw,
      * rewritten, writes not tracked; draws and vertex bytes. */
     ULONG xfCount[3], xfBytes[3];
+    /* Direct3D 9 occlusion queries (RB2K_D9_OCC_*): made, begun on the host, answered with the
+     * host's count, answered as visible without one (no slot, no render target, the host's
+     * count lost), polls of the miniport, polls that asked it for a fence. */
+    ULONG occlusion[6];
 } RB2K_D7_DRAWSTATS;
+enum { RB2K_D9_OCC_MADE, RB2K_D9_OCC_BEGUN, RB2K_D9_OCC_COUNTED, RB2K_D9_OCC_VISIBLE, RB2K_D9_OCC_POLLS, RB2K_D9_OCC_FENCES };
 enum { RB2K_D7_FAIL_RANGE, RB2K_D7_FAIL_VBCAPS, RB2K_D7_FAIL_LINEAR, RB2K_D7_FAIL_ADDRESS,
        RB2K_D7_FAIL_PROBE, RB2K_D7_FAIL_IMMEDIATE, RB2K_D7_FAIL_LENGTH, RB2K_D7_FAIL_OTHER };
-#define RB2K_D7_DRAWSTATS_VERSION 7
+#define RB2K_D7_DRAWSTATS_VERSION 8
 enum { RB2K_HOST_LOG_REGISTER = 1, RB2K_HOST_LOG_RELEASE, RB2K_HOST_LOG_MADE, RB2K_HOST_LOG_UPLOAD, RB2K_HOST_LOG_DRAW,
        RB2K_HOST_LOG_REWRITTEN };
 enum { RB2K_HOST_LEFT_SHADE, RB2K_HOST_LEFT_PROGRAM, RB2K_HOST_LEFT_STREAM, RB2K_HOST_LEFT_BUFFER, RB2K_HOST_LEFT_INDEX,
