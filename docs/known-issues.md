@@ -96,7 +96,7 @@ every Snow Leopard guest in QEMU's q35 machine that we have looked at, from a di
 on, with or without moose-ripple.
 
 **Cause.** QEMU's ACPI tables describe the real-time clock with eight I/O ports (0x70-0x77), but
-QEMU implements only 0x70 and 0x71. Mac OS X 10.6.8 takes the eight ports to mean a second bank
+QEMU implements only 0x70 and 0x71 (QEMU's `hw/rtc/mc146818rtc.c` says so where it builds the table: "Reserving 8 io ports here, following what physical hardware does, even though qemu only responds to the first two ports"). Mac OS X 10.6.8 takes the eight ports to mean a second bank
 of CMOS memory behind ports 0x72-0x73 and keeps its sleep/wake trace there. Reads from those
 ports return 0xFF, so at every boot the system finds a "sleep failure" with every bit set, and
 the PowerManagement plugin crashes while it looks up the devices that failure names.
@@ -110,7 +110,7 @@ moved aside as a stopgap (`/Library/Ripple-disabled/`); without it `pmset` fails
 **Fix (on branch `sl-configd-rtc`, not in a release yet).** The OpenCore disk's existing ACPI
 patch for the RTC (which already takes IRQ 8 away) also declares two ports instead of eight, so
 the guest no longer reads the missing bank: no "Sleep failure" line, no `PMStatusCode`, and no
-configd crash in the boots tested (2026-12-08). A guest whose plugin was moved aside can move it
+configd crash in the boots tested on 2026-12-08: three on the Proxmox host and four on a second Intel host whose plugin had been moved aside, where `pmset` works again once the plugin is back. Not yet checked in UTM. A guest whose plugin was moved aside can move it
 back to `/System/Library/SystemConfiguration/` after booting with the fixed disk.
 
 ## KI-4: 9600 GT passthrough VM: occasional hang at boot, host logs `irq 16: nobody cared`
