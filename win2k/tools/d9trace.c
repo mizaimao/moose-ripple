@@ -13,6 +13,7 @@
 #include "presenttime.h"
 
 static HMODULE self;
+static void say_failed(const char *what, HRESULT hr);
 static HANDLE logFile = INVALID_HANDLE_VALUE;
 static HRESULT (WINAPI *realCheckFormat)(IDirect3D9 *, UINT, D3DDEVTYPE, D3DFORMAT, DWORD, D3DRESOURCETYPE, D3DFORMAT);
 static HRESULT (WINAPI *realGetCaps)(IDirect3D9 *, UINT, D3DDEVTYPE, D3DCAPS9 *);
@@ -261,6 +262,7 @@ static HRESULT (WINAPI *realDrawIndexedUP)(IDirect3DDevice9 *, D3DPRIMITIVETYPE,
 static HRESULT WINAPI present(IDirect3DDevice9 *device, const RECT *from, const RECT *to, HWND window, const RGNDATA *dirty)
 {
     HRESULT hr = realPresent(device, from, to, window, dirty);
+    say_failed("Present", hr);
     pt_present();
     return hr;
 }
@@ -303,6 +305,211 @@ static int hooks(void)
     return mode;
 }
 
+/* Device life (#453): each Release with the count left, Reset, the cooperative level when it is not
+ * D3D_OK, the texture memory left after creation, and every failed surface or buffer creation. */
+static ULONG (WINAPI *realRelease)(IDirect3DDevice9 *);
+static HRESULT (WINAPI *realReset)(IDirect3DDevice9 *, D3DPRESENT_PARAMETERS *);
+static HRESULT (WINAPI *realTestCoop)(IDirect3DDevice9 *);
+static HRESULT (WINAPI *realCreateRT)(IDirect3DDevice9 *, UINT, UINT, D3DFORMAT, D3DMULTISAMPLE_TYPE, DWORD, BOOL,
+                                     IDirect3DSurface9 **, HANDLE *);
+static HRESULT (WINAPI *realCreateDS)(IDirect3DDevice9 *, UINT, UINT, D3DFORMAT, D3DMULTISAMPLE_TYPE, DWORD, BOOL,
+                                     IDirect3DSurface9 **, HANDLE *);
+static HRESULT (WINAPI *realCreateVB)(IDirect3DDevice9 *, UINT, DWORD, DWORD, D3DPOOL, IDirect3DVertexBuffer9 **, HANDLE *);
+static HRESULT (WINAPI *realCreateIB)(IDirect3DDevice9 *, UINT, DWORD, D3DFORMAT, D3DPOOL, IDirect3DIndexBuffer9 **, HANDLE *);
+
+static ULONG WINAPI device_release(IDirect3DDevice9 *device)
+{
+    char line[64];
+    ULONG n = realRelease(device);
+    if (n < 4) { wsprintfA(line, "Device Release -> %lu\r\n", n); say(line); }
+    return n;
+}
+
+static HRESULT WINAPI device_reset(IDirect3DDevice9 *device, D3DPRESENT_PARAMETERS *params)
+{
+    char line[64];
+    HRESULT hr;
+    say_present("reset", params);
+    hr = realReset(device, params);
+    wsprintfA(line, "Reset -> 0x%08lx\r\n", (DWORD)hr);
+    say(line);
+    return hr;
+}
+
+static HRESULT WINAPI device_test_coop(IDirect3DDevice9 *device)
+{
+    static HRESULT last;
+    HRESULT hr = realTestCoop(device);
+    if (hr != last) {
+        char line[64];
+        wsprintfA(line, "TestCooperativeLevel -> 0x%08lx\r\n", (DWORD)hr);
+        say(line);
+        last = hr;
+    }
+    return hr;
+}
+
+static HRESULT WINAPI create_rt(IDirect3DDevice9 *device, UINT w, UINT h, D3DFORMAT f, D3DMULTISAMPLE_TYPE ms, DWORD q,
+                                BOOL lockable, IDirect3DSurface9 **s, HANDLE *share)
+{
+    HRESULT hr = realCreateRT(device, w, h, f, ms, q, lockable, s, share);
+    if (FAILED(hr)) {
+        char line[128];
+        wsprintfA(line, "CreateRenderTarget %ux%u format=%lu ms=%d -> 0x%08lx\r\n", w, h, (DWORD)f, (int)ms, (DWORD)hr);
+        say(line);
+    }
+    return hr;
+}
+
+static HRESULT WINAPI create_ds(IDirect3DDevice9 *device, UINT w, UINT h, D3DFORMAT f, D3DMULTISAMPLE_TYPE ms, DWORD q,
+                                BOOL discard, IDirect3DSurface9 **s, HANDLE *share)
+{
+    HRESULT hr = realCreateDS(device, w, h, f, ms, q, discard, s, share);
+    if (FAILED(hr)) {
+        char line[128];
+        wsprintfA(line, "CreateDepthStencilSurface %ux%u format=%lu ms=%d -> 0x%08lx\r\n", w, h, (DWORD)f, (int)ms,
+                  (DWORD)hr);
+        say(line);
+    }
+    return hr;
+}
+
+static HRESULT WINAPI create_vb(IDirect3DDevice9 *device, UINT len, DWORD usage, DWORD fvf, D3DPOOL pool,
+                                IDirect3DVertexBuffer9 **b, HANDLE *share)
+{
+    HRESULT hr = realCreateVB(device, len, usage, fvf, pool, b, share);
+    if (FAILED(hr)) {
+        char line[128];
+        wsprintfA(line, "CreateVertexBuffer %u usage=0x%lx pool=%d -> 0x%08lx\r\n", len, usage, (int)pool, (DWORD)hr);
+        say(line);
+    }
+    return hr;
+}
+
+static HRESULT WINAPI create_ib(IDirect3DDevice9 *device, UINT len, DWORD usage, D3DFORMAT f, D3DPOOL pool,
+                                IDirect3DIndexBuffer9 **b, HANDLE *share)
+{
+    HRESULT hr = realCreateIB(device, len, usage, f, pool, b, share);
+    if (FAILED(hr)) {
+        char line[128];
+        wsprintfA(line, "CreateIndexBuffer %u usage=0x%lx pool=%d -> 0x%08lx\r\n", len, usage, (int)pool, (DWORD)hr);
+        say(line);
+    }
+    return hr;
+}
+
+static void say_failed(const char *what, HRESULT hr)
+{
+    char line[96];
+    if (SUCCEEDED(hr)) return;
+    wsprintfA(line, "%s -> 0x%08lx\r\n", what, (DWORD)hr);
+    say(line);
+}
+
+/* D9TRACE_FAKEQUERY=1 (#453 test only): an event query the driver cannot create is answered by a stand-in
+ * whose GetData always reports the GPU done, to see whether a program gets past it. */
+typedef struct { IDirect3DQuery9Vtbl *lpVtbl; LONG refs; IDirect3DDevice9 *device; } FAKEQUERY;
+static HRESULT WINAPI fq_qi(IDirect3DQuery9 *q, REFIID id, void **out) { (void)id; *out = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI fq_addref(IDirect3DQuery9 *q) { return (ULONG)InterlockedIncrement(&((FAKEQUERY *)q)->refs); }
+static ULONG WINAPI fq_release(IDirect3DQuery9 *q)
+{
+    LONG n = InterlockedDecrement(&((FAKEQUERY *)q)->refs);
+    if (!n) HeapFree(GetProcessHeap(), 0, q);
+    return (ULONG)n;
+}
+static HRESULT WINAPI fq_device(IDirect3DQuery9 *q, IDirect3DDevice9 **d)
+{
+    *d = ((FAKEQUERY *)q)->device;
+    (*d)->lpVtbl->AddRef(*d);
+    return D3D_OK;
+}
+static D3DQUERYTYPE WINAPI fq_type(IDirect3DQuery9 *q) { (void)q; return D3DQUERYTYPE_EVENT; }
+static DWORD WINAPI fq_size(IDirect3DQuery9 *q) { (void)q; return sizeof(BOOL); }
+static HRESULT WINAPI fq_issue(IDirect3DQuery9 *q, DWORD flags) { (void)q; (void)flags; return D3D_OK; }
+static HRESULT WINAPI fq_data(IDirect3DQuery9 *q, void *data, DWORD size, DWORD flags)
+{
+    (void)q; (void)flags;
+    if (data && size >= sizeof(BOOL)) *(BOOL *)data = TRUE;
+    return S_OK;
+}
+static IDirect3DQuery9Vtbl fakeQueryVtbl = { fq_qi, fq_addref, fq_release, fq_device, fq_type, fq_size, fq_issue, fq_data };
+
+static int fake_queries(void)
+{
+    char value[4];
+    DWORD n = GetEnvironmentVariableA("D9TRACE_FAKEQUERY", value, sizeof(value));
+    return n == 1 && value[0] == '1';
+}
+
+static HRESULT (WINAPI *realCreateQuery)(IDirect3DDevice9 *, D3DQUERYTYPE, IDirect3DQuery9 **);
+static HRESULT WINAPI create_query(IDirect3DDevice9 *d, D3DQUERYTYPE type, IDirect3DQuery9 **q)
+{
+    char line[64];
+    HRESULT hr = realCreateQuery(d, type, q);
+    if (FAILED(hr) && type == D3DQUERYTYPE_EVENT && fake_queries()) {
+        FAKEQUERY *f;
+        if (!q) { say("CreateQuery type=8 (probe) answered by the stand-in\r\n"); return D3D_OK; }
+        f = (FAKEQUERY *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*f));
+        if (f) {
+            f->lpVtbl = &fakeQueryVtbl; f->refs = 1; f->device = d;
+            *q = (IDirect3DQuery9 *)f;
+            say("CreateQuery type=8 answered by the stand-in\r\n");
+            return D3D_OK;
+        }
+    }
+    wsprintfA(line, "CreateQuery type=%d%s", (int)type, q ? "" : " (probe)");
+    if (FAILED(hr) || !q) { wsprintfA(line + lstrlenA(line), " -> 0x%08lx\r\n", (DWORD)hr); say(line); }
+    return hr;
+}
+static HRESULT (WINAPI *realCreateOPS)(IDirect3DDevice9 *, UINT, UINT, D3DFORMAT, D3DPOOL, IDirect3DSurface9 **, HANDLE *);
+static HRESULT WINAPI create_ops(IDirect3DDevice9 *d, UINT w, UINT h, D3DFORMAT f, D3DPOOL pool, IDirect3DSurface9 **s, HANDLE *sh)
+{
+    char what[80];
+    HRESULT hr = realCreateOPS(d, w, h, f, pool, s, sh);
+    wsprintfA(what, "CreateOffscreenPlainSurface %ux%u format=%lu pool=%d", w, h, (DWORD)f, (int)pool);
+    say_failed(what, hr);
+    return hr;
+}
+static HRESULT (WINAPI *realCreateDecl)(IDirect3DDevice9 *, const D3DVERTEXELEMENT9 *, IDirect3DVertexDeclaration9 **);
+static HRESULT WINAPI create_decl(IDirect3DDevice9 *d, const D3DVERTEXELEMENT9 *e, IDirect3DVertexDeclaration9 **o)
+{ HRESULT hr = realCreateDecl(d, e, o); say_failed("CreateVertexDeclaration", hr); return hr; }
+static HRESULT (WINAPI *realCreateVS)(IDirect3DDevice9 *, const DWORD *, IDirect3DVertexShader9 **);
+static HRESULT WINAPI create_vs(IDirect3DDevice9 *d, const DWORD *t, IDirect3DVertexShader9 **o)
+{
+    char what[64];
+    HRESULT hr = realCreateVS(d, t, o);
+    wsprintfA(what, "CreateVertexShader version=%08lx", t ? t[0] : 0UL);
+    say_failed(what, hr);
+    return hr;
+}
+static HRESULT (WINAPI *realCreateSB)(IDirect3DDevice9 *, D3DSTATEBLOCKTYPE, IDirect3DStateBlock9 **);
+static HRESULT WINAPI create_sb(IDirect3DDevice9 *d, D3DSTATEBLOCKTYPE t, IDirect3DStateBlock9 **o)
+{ HRESULT hr = realCreateSB(d, t, o); say_failed("CreateStateBlock", hr); return hr; }
+static HRESULT (WINAPI *realSetRT)(IDirect3DDevice9 *, DWORD, IDirect3DSurface9 *);
+static HRESULT WINAPI set_rt(IDirect3DDevice9 *d, DWORD i, IDirect3DSurface9 *s)
+{ HRESULT hr = realSetRT(d, i, s); say_failed("SetRenderTarget", hr); return hr; }
+static HRESULT (WINAPI *realSetDS)(IDirect3DDevice9 *, IDirect3DSurface9 *);
+static HRESULT WINAPI set_ds(IDirect3DDevice9 *d, IDirect3DSurface9 *s)
+{ HRESULT hr = realSetDS(d, s); say_failed("SetDepthStencilSurface", hr); return hr; }
+static HRESULT (WINAPI *realGetBB)(IDirect3DDevice9 *, UINT, UINT, D3DBACKBUFFER_TYPE, IDirect3DSurface9 **);
+static HRESULT WINAPI get_bb(IDirect3DDevice9 *d, UINT c, UINT i, D3DBACKBUFFER_TYPE t, IDirect3DSurface9 **s)
+{ HRESULT hr = realGetBB(d, c, i, t, s); say_failed("GetBackBuffer", hr); return hr; }
+static HRESULT (WINAPI *realGetRTD)(IDirect3DDevice9 *, IDirect3DSurface9 *, IDirect3DSurface9 *);
+static HRESULT WINAPI get_rtd(IDirect3DDevice9 *d, IDirect3DSurface9 *a, IDirect3DSurface9 *b)
+{ HRESULT hr = realGetRTD(d, a, b); say_failed("GetRenderTargetData", hr); return hr; }
+static HRESULT (WINAPI *realStretch)(IDirect3DDevice9 *, IDirect3DSurface9 *, const RECT *, IDirect3DSurface9 *, const RECT *, D3DTEXTUREFILTERTYPE);
+static HRESULT WINAPI stretch(IDirect3DDevice9 *d, IDirect3DSurface9 *a, const RECT *ra, IDirect3DSurface9 *b, const RECT *rb, D3DTEXTUREFILTERTYPE f)
+{ HRESULT hr = realStretch(d, a, ra, b, rb, f); say_failed("StretchRect", hr); return hr; }
+static HRESULT (WINAPI *realColorFill)(IDirect3DDevice9 *, IDirect3DSurface9 *, const RECT *, D3DCOLOR);
+static HRESULT WINAPI color_fill(IDirect3DDevice9 *d, IDirect3DSurface9 *s, const RECT *r, D3DCOLOR c)
+{ HRESULT hr = realColorFill(d, s, r, c); say_failed("ColorFill", hr); return hr; }
+static HRESULT (WINAPI *realBegin)(IDirect3DDevice9 *);
+static HRESULT WINAPI begin_scene(IDirect3DDevice9 *d)
+{ HRESULT hr = realBegin(d); say_failed("BeginScene", hr); return hr; }
+static HRESULT (WINAPI *realClear)(IDirect3DDevice9 *, DWORD, const D3DRECT *, DWORD, D3DCOLOR, float, DWORD);
+static HRESULT WINAPI clear(IDirect3DDevice9 *d, DWORD n, const D3DRECT *r, DWORD f, D3DCOLOR c, float z, DWORD st)
+{ HRESULT hr = realClear(d, n, r, f, c, z, st); say_failed("Clear", hr); return hr; }
+
 static HRESULT WINAPI create_device(IDirect3D9 *d3d, UINT adapter, D3DDEVTYPE type, HWND window, DWORD flags,
                                     D3DPRESENT_PARAMETERS *params, IDirect3DDevice9 **device)
 {
@@ -327,6 +534,28 @@ static HRESULT WINAPI create_device(IDirect3D9 *d3d, UINT adapter, D3DDEVTYPE ty
     }
     if (SUCCEEDED(hr) && *device) {
         IDirect3DDevice9Vtbl *v = (*device)->lpVtbl;
+        wsprintfA(line, "  texture memory left %u\r\n", v->GetAvailableTextureMem(*device));
+        say(line);
+        patch((void **)&v->Release, (void *)device_release, (void **)&realRelease);
+        patch((void **)&v->Reset, (void *)device_reset, (void **)&realReset);
+        patch((void **)&v->TestCooperativeLevel, (void *)device_test_coop, (void **)&realTestCoop);
+        patch((void **)&v->CreateRenderTarget, (void *)create_rt, (void **)&realCreateRT);
+        patch((void **)&v->CreateDepthStencilSurface, (void *)create_ds, (void **)&realCreateDS);
+        patch((void **)&v->CreateVertexBuffer, (void *)create_vb, (void **)&realCreateVB);
+        patch((void **)&v->CreateIndexBuffer, (void *)create_ib, (void **)&realCreateIB);
+        patch((void **)&v->CreateQuery, (void *)create_query, (void **)&realCreateQuery);
+        patch((void **)&v->CreateOffscreenPlainSurface, (void *)create_ops, (void **)&realCreateOPS);
+        patch((void **)&v->CreateVertexDeclaration, (void *)create_decl, (void **)&realCreateDecl);
+        patch((void **)&v->CreateVertexShader, (void *)create_vs, (void **)&realCreateVS);
+        patch((void **)&v->CreateStateBlock, (void *)create_sb, (void **)&realCreateSB);
+        patch((void **)&v->SetRenderTarget, (void *)set_rt, (void **)&realSetRT);
+        patch((void **)&v->SetDepthStencilSurface, (void *)set_ds, (void **)&realSetDS);
+        patch((void **)&v->GetBackBuffer, (void *)get_bb, (void **)&realGetBB);
+        patch((void **)&v->GetRenderTargetData, (void *)get_rtd, (void **)&realGetRTD);
+        patch((void **)&v->StretchRect, (void *)stretch, (void **)&realStretch);
+        patch((void **)&v->ColorFill, (void *)color_fill, (void **)&realColorFill);
+        patch((void **)&v->BeginScene, (void *)begin_scene, (void **)&realBegin);
+        patch((void **)&v->Clear, (void *)clear, (void **)&realClear);
         patch((void **)&v->CreateTexture, (void *)create_texture, (void **)&realCreateTexture);
         patch((void **)&v->CreateVolumeTexture, (void *)create_volume, (void **)&realCreateVolume);
         patch((void **)&v->CreateCubeTexture, (void *)create_cube, (void **)&realCreateCube);

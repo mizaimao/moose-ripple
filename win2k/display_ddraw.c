@@ -951,8 +951,26 @@ static DWORD APIENTRY exclusive_mode(PDD_SETEXCLUSIVEMODEDATA data)
     return DDHAL_DRIVER_HANDLED;
 }
 
+/* Textures live on the host, not in a DirectDraw heap, so without this answer Windows counts
+ * no memory for them (GetAvailableTextureMem gave 0, #453): the host texture budget and what
+ * is left of it. */
+static DWORD APIENTRY avail_memory(PDD_GETAVAILDRIVERMEMORYDATA data)
+{
+    RB2K_DD_CAPS caps;
+    data->dwTotal = data->dwFree = 0;
+    data->ddRVal = DD_OK;
+    if (!(data->DDSCaps.dwCaps & (DDSCAPS_OFFSCREENPLAIN | DDSCAPS_PRIMARYSURFACE | DDSCAPS_NONLOCALVIDMEM)) &&
+        rb_dd_caps((DISPLAY *)data->lpDD->dhpdev, &caps)) {
+        data->dwTotal = caps.textureBudget;
+        data->dwFree = caps.textureBudget > caps.textureBytes ? caps.textureBudget - caps.textureBytes : 0;
+    }
+    return DDHAL_DRIVER_HANDLED;
+}
+
 static DWORD APIENTRY driver_info(PDD_GETDRIVERINFODATA data)
 {
+    /* GUID_MiscellaneousCallbacks */
+    static const GUID misc = {0xefd60cc0,0x49e7,0x11d0,{0x88,0x9d,0,0xaa,0,0xbb,0xb7,0x6a}};
     /* GUID_NTCallbacks from the Windows 2000 DDK. */
     static const GUID nt = {0x6fe9ecde,0xdf89,0x11d1,{0x9d,0xb0,0,0x60,0x08,0x27,0x71,0xba}};
     DD_NTCALLBACKS callbacks;
@@ -969,6 +987,16 @@ static DWORD APIENTRY driver_info(PDD_GETDRIVERINFODATA data)
         bytes = min(data->dwExpectedSize, sizeof(callbacks));
         if (bytes) RtlCopyMemory(data->lpvData, &callbacks, bytes);
         data->dwActualSize = sizeof(callbacks);
+        data->ddRVal = DD_OK;
+    } else if (((DISPLAY *)data->dhpdev)->d3dDescribed && IsEqualGUID(&data->guidInfo, &misc)) {
+        DD_MISCELLANEOUSCALLBACKS m;
+        RtlZeroMemory(&m, sizeof(m));
+        m.dwSize = sizeof(m);
+        m.dwFlags = DDHAL_MISCCB32_GETAVAILDRIVERMEMORY;
+        m.GetAvailDriverMemory = avail_memory;
+        bytes = min(data->dwExpectedSize, sizeof(m));
+        if (bytes) RtlCopyMemory(data->lpvData, &m, bytes);
+        data->dwActualSize = sizeof(m);
         data->ddRVal = DD_OK;
     }
     return DDHAL_DRIVER_HANDLED;
@@ -1020,6 +1048,7 @@ BOOL APIENTRY DrvGetDirectDrawInfo(DHPDEV pdev, DD_HALINFO *info, DWORD *heapCou
     d->tlPacked = (caps.gpuSurfaces & RB2K_DD_TL_PACKED) != 0;
     d->ffHost = d->hostBuffers && (caps.gpuSurfaces & RB2K_DD_FF_HOST) != 0;
     d->xfHost = d->ffHost && (caps.gpuSurfaces & RB2K_DD_XF_HOST) != 0;
+    d->occlusion = d->d3d9Ddi && (caps.gpuSurfaces & RB2K_DD_OCCLUSION) != 0;
     if (d->mode.BitsPerPlane != 32) caps.gpuSurfaces = 0;
     RtlZeroMemory(info, sizeof(*info));
     info->dwSize = sizeof(*info);
