@@ -84,7 +84,7 @@ Two ways out, both tested (2026-11-11):
 
 RippleVirtioGPU logs a BAR above 4 GB and goes on (until 2026-11-11 it refused one).
 
-## KI-3: configd's PowerManagement plugin crashes at boot (fix on branch sl-configd-rtc, not released)
+## KI-3: configd's PowerManagement plugin crashes at boot (fixed after 0.6.3, not released yet)
 
 GitHub issue: [#3](https://github.com/mizaimao/moose-ripple/issues/3)
 
@@ -107,10 +107,10 @@ waited about a minute at the blue screen and the network came up late. There the
 moved aside as a stopgap (`/Library/Ripple-disabled/`); without it `pmset` fails with
 "internal error" and sleep can't be turned off, so KI-6 applies.
 
-**Fix (on branch `sl-configd-rtc`, not in a release yet).** The OpenCore disk's existing ACPI
+**Fix (after 0.6.3, not in a release yet).** The OpenCore disk's existing ACPI
 patch for the RTC (which already takes IRQ 8 away) also declares two ports instead of eight, so
 the guest no longer reads the missing bank: no "Sleep failure" line, no `PMStatusCode`, and no
-configd crash in the boots tested on 2026-12-08: three on the Proxmox host and four on a second Intel host whose plugin had been moved aside, where `pmset` works again once the plugin is back. Not tested in UTM. A guest whose plugin was moved aside can move it
+configd crash in the boots tested on 2026-12-08: three on the Proxmox host and four on a second Intel host whose plugin had been moved aside, where `pmset` works again once the plugin is back. In UTM (2026-12-09), whose guest had the same crash (20 reports kept), the patch matched UTM's table as well: the RTC then declares 2 ports instead of 8, and two boots had no configd crash. A guest whose plugin was moved aside can move it
 back to `/System/Library/SystemConfiguration/` after booting with the fixed disk.
 
 ## KI-4: 9600 GT passthrough VM: occasional hang at boot, host logs `irq 16: nobody cared`
@@ -164,6 +164,9 @@ within ten seconds of booting, and `loginwindow` sometimes follows (a NULL run l
 Both restart by themselves; ssh sessions opened in that window can be reset. Seen on every boot
 of VM 210 since at least 2026-11-11 03:41. A power-source (battery/ACPI) matter of the VM, not
 the GPU driver.
+
+**Same crash as KI-3**, found later to come from the RTC's I/O range in QEMU's ACPI tables; see
+KI-3 for the cause and the fix.
 
 ## KI-8: In UTM the pointer was invisible (fixed)
 
@@ -569,3 +572,30 @@ timed out", the other processor in Apple's USB interrupt handler). The guest's c
 it on and under 0.1 s with it off. It did run Cinebench faster on the Proxmox host (41 to 47
 frames/s against 38 to 39), but leave it off for Snow Leopard; the release's numbers were all
 measured without it. The Windows guests use it without this problem.
+
+## KI-23: The display could hang when a GL program quit (fixed after 0.6.3, not released yet)
+
+GitHub issue: [#455](https://github.com/mizaimao/moose-ripple/issues/455). Found on 2026-12-08.
+
+**Symptom.** Rarely, at the moment a GL program (OpenArena, Cinebench) opened or quit, the
+picture stopped for good: WindowServer and the program stood in the kernel (state `U` in `ps`),
+screenshots and `osascript` waited behind them, while ssh into the guest went on working. On the
+gl39 host it came 3 times in 13 boots of OpenArena and Cinebench runs.
+
+**Cause.** A lock-order deadlock in the kext. A program closing its GPU connection held the
+accelerator's surface list lock and waited for one surface's lock, while WindowServer, locking a
+new surface, held that surface's lock and waited for the surface list (to create the kernel's own
+GPU context for its first screen copy). Kernel stacks read through QEMU's gdb stub showed both
+threads.
+
+**Fix.** One lock order for the whole kext, written where the locks are declared
+(`RippleAccelerator.h`): the surface list is only a list, and nothing is called while it is held.
+`tools/lock-stress` deadlocked 0.6.3 within about 11 s and runs clean on the fix; 50 boots of the
+blocks that hung 0.6.3 were clean on the fix.
+
+**Known, not fixed here: screenshots can turn black after two screen copies at once.** All screen
+copies the kernel makes run in one host GPU context. Two copies at once can detach the screen's
+buffer while the other copy's blit still names it; virglrenderer then reports `context error
+reported ... "ripple-kernel" Illegal resource` and refuses that context from then on, so every
+later screenshot of the boot is black. Seen with `tools/lock-stress` (four threads locking
+surfaces), on 0.6.3 and before; not seen in normal use. A fix is being tested.
