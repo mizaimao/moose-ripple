@@ -110,7 +110,7 @@ moved aside as a stopgap (`/Library/Ripple-disabled/`); without it `pmset` fails
 **Fix (on branch `sl-configd-rtc`, not in a release yet).** The OpenCore disk's existing ACPI
 patch for the RTC (which already takes IRQ 8 away) also declares two ports instead of eight, so
 the guest no longer reads the missing bank: no "Sleep failure" line, no `PMStatusCode`, and no
-configd crash in the boots tested on 2026-12-08: three on the Proxmox host and four on a second Intel host whose plugin had been moved aside, where `pmset` works again once the plugin is back. Not yet checked in UTM. A guest whose plugin was moved aside can move it
+configd crash in the boots tested on 2026-12-08: three on the Proxmox host and four on a second Intel host whose plugin had been moved aside, where `pmset` works again once the plugin is back. Not tested in UTM. A guest whose plugin was moved aside can move it
 back to `/System/Library/SystemConfiguration/` after booting with the fixed disk.
 
 ## KI-4: 9600 GT passthrough VM: occasional hang at boot, host logs `irq 16: nobody cared`
