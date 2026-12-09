@@ -241,6 +241,13 @@ typedef struct {
     /* The last eight DirectDraw locks: caps, size (width << 16 | height),
      * fpVidMem, the address returned (0 when Windows locks it), result. */
     ULONG locks, lockLog[8][8];
+    /* Issue 327: the full-screen chain's events in order, kind << 24 | clear count, local, global,
+     * a word more, and the image id | page address: 1 flip (more: the target's local), 2 lock
+     * (flags), 3 render target set (handle), 4 handle registered (handle), 5 the drawn image
+     * copied into the locked page (page), 6 lock done (result), 7 unlock (locked pages), 8 blit
+     * (local: destination, global: source; result). */
+    ULONG chainEvents, chainLog[48][5];
+    ULONG drawnLocks, drawnWrites;   /* chain locks given the image Direct3D drew, and written back (issue 327) */
     ULONG targetTextures;               /* render target textures registered */
     /* Texture skips by reason: no such handle, not usable (format, owner,
      * kind), the target itself, not ready (read or upload failed). */

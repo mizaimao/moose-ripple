@@ -1102,6 +1102,7 @@ static DWORD APIENTRY register_surface(PDD_CREATESURFACEEXDATA a)
     else {
         slot->local = a->lpDDLcl;
         slot->d3dHandle = l->lpSurfMore->dwSurfaceHandle;
+        if (slot->chain) rb_dd_chain_event(d, 4, l, l->lpGbl, slot->d3dHandle);
         if (slot->chain) {
             /* Direct3D registers only the front of a full-screen chain; the
              * back buffer hangs off it and has a handle of its own. */
@@ -1113,6 +1114,7 @@ static DWORD APIENTRY register_surface(PDD_CREATESURFACEEXDATA a)
                     (bs->local && bs->local != a->lpDDLcl)) continue;
                 bs->local = a->lpDDLcl;
                 bs->d3dHandle = b->lpSurfMore->dwSurfaceHandle;
+                rb_dd_chain_event(d, 4, b, b->lpGbl, bs->d3dHandle);
                 ++d->d7draw.chainBacks;
             }
         }
@@ -6305,6 +6307,7 @@ static HRESULT commands(D7_CONTEXT *c, LPD3DNTHAL_DRAWPRIMITIVES2DATA a, ULONG s
                     z->width < s->width || z->height < s->height))) return DDERR_SURFACELOST;
                 if ((s->id != c->target || (z ? z->id : 0) != c->depth) && FAILED(finish_scene(c)))
                     return DDERR_SURFACELOST;
+                if (s->chain) rb_dd_chain_event(c->display, 3, s->local, s->global, set->hRenderTarget);
                 if (s->id != c->target) c->display->d7draw.targetLog[c->display->d7draw.targets++ & 7] = s->id;
                 c->target = s->id;
                 rb_dd_note_target(c->display, c->target);
@@ -6569,6 +6572,7 @@ static HRESULT commands(D7_CONTEXT *c, LPD3DNTHAL_DRAWPRIMITIVES2DATA a, ULONG s
                     if (!s) ++c->display->d7draw.targetFailures;
                     if (!s || s->depth16) return DDERR_SURFACELOST;
                     targetId = s->id;
+                    if (s->chain) rb_dd_chain_event(c->display, 3, NULL, s->global, t->handle);
                     /* Setting a render target resets the scissor rectangle to all of it. */
                     c->scissor.left = c->scissor.top = 0;
                     c->scissor.right = s->width;

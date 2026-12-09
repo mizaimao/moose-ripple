@@ -839,7 +839,8 @@ static VP_STATUS image_request(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
     if (!image) return ERROR_INVALID_HANDLE;
     /* The newest frame of a flip chain is shown, if it is held, before anything else touches
      * its image; after that the image no longer is that frame. */
-    if (gpu->newestValid && gpu->presentPending.source == id && packet->IoControlCode != IOCTL_RB2K_DD_PRESENT) {
+    if (gpu->newestValid && gpu->presentPending.source == id && packet->IoControlCode != IOCTL_RB2K_DD_PRESENT &&
+        packet->IoControlCode != IOCTL_RB2K_DD_PAGE_COPY) {
         VP_STATUS held = rb_gpu_present_catch_up(gpu);
         gpu->newestValid = FALSE;
         if (held && packet->IoControlCode != IOCTL_RB2K_DD_DESTROY) return held;
@@ -871,7 +872,7 @@ static VP_STATUS image_request(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
      * queue order, so it only queues the frame and does not wait for it. */
     /* Anything but a present may change an image the cached readback holds. */
     if (packet->IoControlCode != IOCTL_RB2K_DD_PRESENT) gpu->presentCache = 0;
-    if (packet->IoControlCode == IOCTL_RB2K_DD_PRESENT) {
+    if (packet->IoControlCode == IOCTL_RB2K_DD_PRESENT || packet->IoControlCode == IOCTL_RB2K_DD_PAGE_COPY) {
         if (!rb_gpu_order_image(gpu, &result, image)) return command_error(gpu, &result);
     } else if (packet->IoControlCode != IOCTL_RB2K_D3D7_CLEAR && packet->IoControlCode != IOCTL_RB2K_D3D7_DRAW &&
                packet->IoControlCode != IOCTL_RB2K_D3D7_DRAWS &&
@@ -1055,6 +1056,17 @@ static VP_STATUS image_request(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
             shown = present(gpu, image, packet->InputBuffer, PresentAsked);
             if (!shown) pace(gpu);
             return shown;
+        }
+    case IOCTL_RB2K_DD_PAGE_COPY:
+        if (packet->InputBufferLength != sizeof(RB2K_DD_PRESENT) || packet->OutputBufferLength || !gpu->primary.height)
+            return ERROR_INVALID_PARAMETER;
+        {
+            /* What is held goes to the screen first, and the page then gets this image: a lock
+             * that follows finds it there and not an older frame (rb_gpu_present_page). */
+            const RB2K_DD_PRESENT *p = packet->InputBuffer;
+            VP_STATUS status = rb_gpu_present_page(gpu, p->dstY >= gpu->primary.height ? 1 : 0);
+            gpu->presentCache = 0;
+            return status ? status : present(gpu, image, p, PresentPage);
         }
     case IOCTL_RB2K_DD_DESTROY:
         if (packet->InputBufferLength != sizeof(id) || packet->OutputBufferLength)
