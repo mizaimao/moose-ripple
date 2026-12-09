@@ -59,7 +59,7 @@ strip_vmin  = $(VTOOL) -remove-build-version macos -output $(1) $(1).v && rm -f 
 link_dylib  = $(call ULD,$(1)) -dylib -install_name /tmp/ripple/$(notdir $(2)) \
               -o $(2).v $(3) -lSystem && $(call strip_vmin,$(2))
 
-.PHONY: all hello hellodylib cglinfo accelprobe glshim virtiogpu ptrpos setmode gammatest qemutablet virglclear gpustress takeoverprobe glgears grab qecheck scanouttest gaplugin glcheck fbdump cicheck framemeter surfaceprobe guestinput tscskew timerlate clean
+.PHONY: all hello hellodylib cglinfo accelprobe glshim virtiogpu ptrpos setmode gammatest qemutablet virglclear gpustress lockstress takeoverprobe glgears grab qecheck scanouttest gaplugin glcheck fbdump cicheck framemeter surfaceprobe guestinput tscskew timerlate clean
 all: hello hellodylib cglinfo accelprobe glshim virtiogpu ptrpos setmode gammatest qemutablet virglclear gpustress takeoverprobe glgears grab qecheck scanouttest gaplugin glcheck fbdump cicheck framemeter winlist glfeaturecheck cieffects camcheck ticker guestinput tscskew timerlate
 
 clean:
@@ -285,6 +285,16 @@ $(OUT)/%/gpu-stress/gpu-stress: $(OUT)/%/gpu-stress/gpu-stress.o
 	$(call link_tool,$*,$@,$^,-framework IOKit -framework CoreFoundation)
 gpustress: $(OUT)/gpu-stress
 $(OUT)/gpu-stress: $(OUT)/i386/gpu-stress/gpu-stress $(OUT)/x86_64/gpu-stress/gpu-stress
+	$(LIPO) -create $^ -output $@
+
+# --- lock-stress (issue 455: GPU connections closing while surfaces lock) -----------------
+$(OUT)/%/lock-stress/lock-stress.o: tools/lock-stress/lock-stress.c include/ripple_gpu_uapi.h
+	@mkdir -p $(dir $@)
+	$(CC) $(call target,$*) $(UCFLAGS) -Iinclude -Ithird_party/virgl -c $< -o $@
+$(OUT)/%/lock-stress/lock-stress: $(OUT)/%/lock-stress/lock-stress.o
+	$(call link_tool,$*,$@,$^,-framework IOKit -framework CoreFoundation)
+lockstress: $(OUT)/lock-stress
+$(OUT)/lock-stress: $(OUT)/i386/lock-stress/lock-stress $(OUT)/x86_64/lock-stress/lock-stress
 	$(LIPO) -create $^ -output $@
 
 # --- takeover-probe (M4: checks the dispatch takeover facts on the software renderer) -------
