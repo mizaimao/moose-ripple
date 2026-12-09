@@ -120,6 +120,13 @@ void RippleAccelerator::unlockKernelContext()
     IOLockUnlock(fKernelContextLock);
 }
 
+// SPLIT TEST, variant B (as b040d4ac's destroyBuffer wait, without b040d4ac's held copies).
+void RippleAccelerator::waitKernelCopies()
+{
+    IOLockLock(fKernelContextLock);
+    IOLockUnlock(fKernelContextLock);
+}
+
 void RippleAccelerator::stop(IOService *provider)
 {
     if (fSurfaces) {

@@ -54,6 +54,7 @@ void RippleGPUClient::destroyBuffer(Buffer &b)
     }
     // Never leave a buffer that is going away on the display, whatever fShown says.
     fAccel->framebuffer()->releaseResource(b.handle);
+    fAccel->waitKernelCopies();             // SPLIT TEST, variant B
     bool detached = fDev->detachBacking(b.handle);
     bool gone = fDev->resourceUnref(b.handle);      // also drops it from any context
     if (b.mem) {

@@ -742,9 +742,10 @@ void RippleSurfaceClient::fetchScreen()
 {
     if (!fClientMem || fRowBytes != fBufWidth * 4 || fOriginX < 0 || fOriginY < 0)
         return;
+    // SPLIT TEST, variant B: the lock only while the context is made, copies not held under it.
     uint32_t ctx = fAccel->lockKernelContext();
-    fetchScreenLocked(ctx);
     fAccel->unlockKernelContext();
+    fetchScreenLocked(ctx);
 }
 
 void RippleSurfaceClient::fetchScreenLocked(uint32_t ctx)
