@@ -45,7 +45,8 @@ typedef struct {
  * samples and reads, and its miniport programs, one per fog setting
  * (program zero when it could not be translated). */
 enum { ShaderVariants = 4 };
-enum { TlLayouts = 12 };    /* vertex layouts of transformed draws with a program of their own (tl_layout_program) */
+enum { TlLayouts = 12 };
+enum { MaxEvents = 64 };     /* Direct3D 9 event queries issued and not yet answered, a context */    /* vertex layouts of transformed draws with a program of their own (tl_layout_program) */
 typedef struct {
     ULONG handle, samplers, coords, tokenCount, constants;   /* constants: 8, or 32 for shader model 2 */
     ULONG *tokens;
@@ -171,6 +172,8 @@ typedef struct {
     D8_STATEBLOCK *blocks;
     RB2K_D3D8_DRAW draw8;       /* the pixel shader batch being filled */
     D7_STAGE stages[SamplerStages];
+    /* Direct3D 9 event queries ended (D3DISSUE_END) and not yet answered: their numbers. */
+    ULONG eventCount, events[MaxEvents];
 } D7_CONTEXT;
 /* A system-memory texture registered through CreateSurfaceEx. The address
  * belongs to the owning process, which is current during its callbacks. */
@@ -4008,6 +4011,61 @@ static HRESULT part_clear(D7_CONTEXT *c, const DD_SLOT *s, const DD_SLOT *z, ULO
                           ULONG depthBits, ULONG stencil, LONG x0, LONG y0, LONG x1, LONG y1);
 
 /* COLORFILL: a target or a plain surface filled with a D3DCOLOR, as a clear of it. */
+/* Direct3D 9 queries: event is the only type offered (RbGdi2Query). An event is answered
+ * "done" at the end of the command buffer that ends it: the commands before it have been
+ * handed to the host by then, which keeps their order with everything that follows. */
+static void d9_query(D7_CONTEXT *c, ULONG op, const ULONG *q)
+{
+    ULONG i;
+    if (op == RbDp2CreateQuery) {
+        if (q[1] != 8) ++c->display->d7draw.d9Ignored[RB2K_D9_IGNORED_QUERY];   /* not D3DQUERYTYPE_EVENT */
+        return;
+    }
+    for (i = 0; i < c->eventCount && c->events[i] != q[0]; ++i) ;
+    if (op == RbDp2DeleteQuery) {
+        if (i < c->eventCount) c->events[i] = c->events[--c->eventCount];
+    } else if ((q[1] & 1) && i == c->eventCount) {   /* D3DISSUE_END */
+        if (c->eventCount < MaxEvents) c->events[c->eventCount++] = q[0];
+        else ++c->display->d7draw.d9Ignored[RB2K_D9_IGNORED_QUERY];
+    }
+}
+
+/* The answers to ended events go over the command buffer (D3DDP2OP_RESPONSEQUERY, a TRUE for
+ * each event), with D3DDP2OP_RESPONSECONTINUE after them when not all fit: the runtime then
+ * sends an empty command buffer for the rest. Returns the bytes written, for dwErrorOffset. */
+static ULONG d9_responses(D7_CONTEXT *c, LPD3DNTHAL_DRAWPRIMITIVES2DATA a)
+{
+    PDD_SURFACE_GLOBAL g;
+    ULONG address, room, k, i, *w;
+    if (!c->eventCount || !a->lpDDCommands || !(a->lpDDCommands->ddsCaps.dwCaps & DDSCAPS_SYSTEMMEMORY) ||
+        !(g = a->lpDDCommands->lpGbl) || !g->fpVidMem || a->dwCommandOffset > g->dwLinearSize ||
+        a->dwCommandOffset > 0xffffffffUL - g->fpVidMem) return 0;
+    address = g->fpVidMem + a->dwCommandOffset;
+    room = g->dwLinearSize - a->dwCommandOffset;
+    if (room > 0xffffffffUL - address || room < 8 + 12 + 8) return 0;
+    k = (room - 8 - 8) / 12;
+    if (k > c->eventCount) k = c->eventCount;
+    room = 8 + 12 * k + (k < c->eventCount ? 8 : 0);
+    w = (ULONG *)address;
+    __try {
+        EngProbeForReadAndWrite(w, room, 1);
+        w[0] = 88 | k << 16;   /* D3DDP2OP_RESPONSEQUERY, wStateCount */
+        w[1] = 8 + 12 * k;
+        for (i = 0; i < k; ++i) {
+            w[2 + 3 * i] = c->events[i];
+            w[3 + 3 * i] = 4;
+            w[4 + 3 * i] = TRUE;
+        }
+        if (k < c->eventCount) {
+            w[2 + 3 * k] = 87;   /* D3DDP2OP_RESPONSECONTINUE */
+            w[3 + 3 * k] = 8;
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return 0; }
+    c->eventCount -= k;
+    for (i = 0; i < c->eventCount; ++i) c->events[i] = c->events[k + i];
+    return room;
+}
+
 static void d9_fill(D7_CONTEXT *c, const RB_DP2_COLOR_FILL *f)
 {
     DD_SLOT *s = target(c, f->surface, TRUE);
@@ -6619,13 +6677,19 @@ static HRESULT commands(D7_CONTEXT *c, LPD3DNTHAL_DRAWPRIMITIVES2DATA a, ULONG s
             for (; n; --n, ++f) d9_fill(c, f);
             break;
         }
-        case RbDp2CreateQuery: case RbDp2DeleteQuery: case RbDp2IssueQuery:
+        case RbDp2CreateQuery: case RbDp2DeleteQuery: case RbDp2IssueQuery: {
+            const ULONG *q = (const ULONG *)p;
+            ULONG words = h->bCommand == RbDp2DeleteQuery ? 1 : 2;
+            used = n * 4 * words;
+            if (used > remaining) return DDERR_INVALIDPARAMS;
+            for (; n; --n, q += words) d9_query(c, h->bCommand, q);
+            break;
+        }
         case RbDp2GenerateMipSubLevels: case RbDp2SetStreamSourceFreq:
-            used = n * (h->bCommand == RbDp2DeleteQuery ? 4 : 8);
+            used = n * 8;
             if (used > remaining) return DDERR_INVALIDPARAMS;
             c->display->d7draw.d9Ignored[h->bCommand == RbDp2GenerateMipSubLevels ? RB2K_D9_IGNORED_MIPS :
-                                         h->bCommand == RbDp2SetStreamSourceFreq ? RB2K_D9_IGNORED_FREQUENCY :
-                                         RB2K_D9_IGNORED_QUERY] += n;
+                                         RB2K_D9_IGNORED_FREQUENCY] += n;
             break;
         default:
             used = fixed_records(h->bCommand, n);
@@ -6713,8 +6777,8 @@ static DWORD APIENTRY dp2(LPD3DNTHAL_DRAWPRIMITIVES2DATA a)
             a->ddrval = DDERR_SURFACELOST;
         if (flush_draws(RbBatchReturn) && SUCCEEDED(a->ddrval)) a->ddrval = DDERR_GENERIC;
         /* A DirectX 9 runtime reads dwErrorOffset after success as the size of the driver's
-         * responses, which this driver does not write. */
-        if (SUCCEEDED(a->ddrval) && c->dx9Ddi) a->dwErrorOffset = 0;
+         * responses: the answers to ended events (d9_responses). */
+        if (SUCCEEDED(a->ddrval) && c->dx9Ddi) a->dwErrorOffset = d9_responses(c, a);
         if (FAILED(a->ddrval)) {
             c->display->d7.lastError = a->ddrval;
             ++c->display->d7draw.dp2Failures;
@@ -7047,10 +7111,17 @@ static BOOL d8_info(DISPLAY *d, PDD_GETDRIVERINFODATA a, const D3DNTHAL_D3DEXTEN
         break;
     }
     case RbGdi2QueryCount: {
-        /* The Direct3D 9 interface: no query types (the runtime then issues none). */
+        /* The Direct3D 9 interface: one query type, the event (d9_query). */
         ULONG *count = (ULONG *)(h + 1);
         if (!d->d3d9Ddi || room < sizeof(*h) + sizeof(ULONG)) goto unavailable;
-        *count = 0;
+        *count = 1;
+        size = sizeof(*h) + sizeof(ULONG);
+        break;
+    }
+    case RbGdi2Query: {
+        ULONG *type = (ULONG *)(h + 1);   /* in: the index, out: the type */
+        if (!d->d3d9Ddi || room < sizeof(*h) + sizeof(ULONG) || *type) goto unavailable;
+        *type = 8;   /* D3DQUERYTYPE_EVENT */
         size = sizeof(*h) + sizeof(ULONG);
         break;
     }
