@@ -148,6 +148,17 @@ static int report(void)
     printf("D7REG no_memory_caps=%08lx caps2=%08lx format=%08lx transform_flags=%08lx\n", s.noMemoryCaps,
            s.noMemoryCaps2, s.noMemoryFormat, s.transformFlags);
     {
+        ULONG k;
+        for (k = 0; k < 16 && k < s.sizeStops; ++k)
+            printf("D7REG size_stop log-%lu top=%lux%lu level=%lu chain=%lu got=%lux%lu\n", k, s.sizeStopLog[k][0] >> 16,
+                   s.sizeStopLog[k][0] & 0xffff, s.sizeStopLog[k][1] >> 16, s.sizeStopLog[k][1] & 0xffff,
+                   s.sizeStopLog[k][2] >> 16, s.sizeStopLog[k][2] & 0xffff);
+    }
+    printf("D7REG no_memory known=%lu sublevel=%lu other=%lu size_stop top=%lux%lu level=%lu want=%lux%lu got=%lux%lu "
+           "format=%08lx fourcc=%08lx\n", s.noMemoryKnown, s.noMemorySublevel, s.noMemoryOther, s.sizeStop[0] >> 16,
+           s.sizeStop[0] & 0xffff, s.sizeStop[1], s.sizeStop[2] >> 16, s.sizeStop[2] & 0xffff, s.sizeStop[3] >> 16,
+           s.sizeStop[3] & 0xffff, s.sizeStop[4], s.sizeStop[5]);
+    {
         int k;
         printf("D7FLIP flips=%lu presents=%lu fronts=%lu backs=%lu chain_blts=%lu targets=%lu target_failures=%lu\n",
                s.flips, s.flipPresents, s.chainFronts, s.chainBacks, s.chainBlts, s.targets, s.targetFailures);

@@ -305,6 +305,15 @@ typedef struct {
      * host's count, answered as visible without one (no slot, no render target, the host's
      * count lost), polls of the miniport, polls that asked it for a fence. */
     ULONG occlusion[6];
+    /* CreateSurfaceEx with no memory (a system-memory surface going): for a registered texture,
+     * for a mipmap sublevel (not registered on its own), for anything else. The last mipmap chain
+     * that stopped at a size (mipStops[3]): the top's size (width << 16 | height), the level, the
+     * size wanted and the size found there, the top's pixel format flags and FourCC. */
+    ULONG noMemoryKnown, noMemorySublevel, noMemoryOther;
+    ULONG sizeStop[6];
+    /* The first sixteen of those stops: the top's size, the level << 16 | the level count the
+     * chain's attachments went on to (0 when not walked), and the size found at the level. */
+    ULONG sizeStops, sizeStopLog[16][3];
 } RB2K_D7_DRAWSTATS;
 enum { RB2K_D9_OCC_MADE, RB2K_D9_OCC_BEGUN, RB2K_D9_OCC_COUNTED, RB2K_D9_OCC_VISIBLE, RB2K_D9_OCC_POLLS, RB2K_D9_OCC_FENCES };
 enum { RB2K_D7_FAIL_RANGE, RB2K_D7_FAIL_VBCAPS, RB2K_D7_FAIL_LINEAR, RB2K_D7_FAIL_ADDRESS,

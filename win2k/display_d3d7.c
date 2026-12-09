@@ -675,7 +675,27 @@ static ULONG face_levels(D7_TEXTURE *t, ULONG face, PDD_SURFACE_LOCAL top, BOOL 
         if (!(m->ddsCaps.dwCaps & DDSCAPS_MIPMAP)) { *stop = 2; break; }
         mg = m->lpGbl;
         if (!mg || mg->wWidth != max(1, t->width >> levels) || mg->wHeight != max(1, t->height >> levels)) {
+            ULONG *z = t->display->d7draw.sizeStop;
+            const DDPIXELFORMAT *f = &top->lpGbl->ddpfSurface;
             *stop = 3;
+            z[0] = t->width << 16 | t->height;
+            z[1] = levels;
+            z[2] = max(1, t->width >> levels) << 16 | max(1, t->height >> levels);
+            z[3] = mg ? (ULONG)mg->wWidth << 16 | mg->wHeight : 0;
+            z[4] = f->dwFlags;
+            z[5] = f->dwFlags & DDPF_FOURCC ? f->dwFourCC : 0;
+            if (t->display->d7draw.sizeStops < 16) {
+                ULONG *e = t->display->d7draw.sizeStopLog[t->display->d7draw.sizeStops], more = levels;
+                PDD_SURFACE_LOCAL r = m;
+                while (r && r->lpAttachList && r->lpAttachList->lpAttached && more < 32) {
+                    r = r->lpAttachList->lpAttached;
+                    ++more;
+                }
+                e[0] = z[0];
+                e[1] = levels << 16 | more;
+                e[2] = z[3];
+            }
+            ++t->display->d7draw.sizeStops;
             break;
         }
         if (!mg->fpVidMem || mg->lPitch <= 0) { *stop = 4; break; }
@@ -696,6 +716,9 @@ static void register_texture(DISPLAY *d, PDD_DIRECTDRAW_LOCAL local, PDD_SURFACE
     if (t) release_texture(t, TRUE);
     if (!g->fpVidMem) {
         ++d->d7draw.regNoMemory;
+        if (t) ++d->d7draw.noMemoryKnown;
+        else if (l->lpSurfMore && (l->lpSurfMore->ddsCapsEx.dwCaps2 & DDSCAPS2_MIPMAPSUBLEVEL)) ++d->d7draw.noMemorySublevel;
+        else ++d->d7draw.noMemoryOther;
         d->d7draw.noMemoryCaps = l->ddsCaps.dwCaps;
         d->d7draw.noMemoryCaps2 = l->lpSurfMore ? l->lpSurfMore->ddsCapsEx.dwCaps2 : 0;
         d->d7draw.noMemoryFormat = g->ddpfSurface.dwFlags;
