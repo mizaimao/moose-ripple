@@ -362,6 +362,7 @@ typedef struct {
     ULONG hostFills, readbacks, uploads, hostCopies;
     ULONG presents, presentReadbacks, presentBytes;
     ULONG gpuSurfaces;      /* host-surface and native D3D7 capability bits */
+    ULONG textureBudget, textureBytes;   /* host textures: the most bytes (RippleTextureMB) and those in use */
 } RB2K_DD_CAPS;
 typedef struct { ULONG width, height; } RB2K_DD_CREATE;
 typedef struct { ULONG id, color; } RB2K_DD_FILL;

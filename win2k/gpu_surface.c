@@ -33,6 +33,8 @@ static VP_STATUS query(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
     caps->presents = gpu->presents;
     caps->presentReadbacks = gpu->presentReadbacks;
     caps->presentBytes = gpu->presentBytes;
+    caps->textureBudget = gpu->textureBudget;
+    caps->textureBytes = gpu->textureBytes;
     /* The features switched on for this adapter. They use 32-bit pixels, so
      * the display driver offers them only in its 32-bit modes: during a mode
      * change it may ask before the miniport has set the new mode. */
