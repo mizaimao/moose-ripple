@@ -241,7 +241,6 @@ typedef struct {
     /* The last eight DirectDraw locks: caps, size (width << 16 | height),
      * fpVidMem, the address returned (0 when Windows locks it), result. */
     ULONG locks, lockLog[8][8];
-    ULONG backReads;   /* locks of a full-screen back buffer given the image Direct3D drew (issue 327) */
     ULONG targetTextures;               /* render target textures registered */
     /* Texture skips by reason: no such handle, not usable (format, owner,
      * kind), the target itself, not ready (read or upload failed). */

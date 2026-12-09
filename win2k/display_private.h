@@ -84,10 +84,7 @@ typedef struct {
     RB2K_D3D7_DIAGNOSTICS d7;
     RB2K_D7_DRAWSTATS d7draw;
     ULONG pageBytes, visiblePage, lockedPages;
-    /* The full-screen chain image Direct3D drew into last (its id), and a lock of the chain's back
-     * buffer that was given the hidden page with that image in it (the page + 1, 0 for none). */
-    ULONG chainTarget, backLockPage;
-    BOOL backLockWrite;
+    ULONG chainTarget;          /* the full-screen chain image Direct3D drew into last (its id) */
     PDD_SURFACE_GLOBAL flipBack, flipFront;
     HANDLE flipOwner;
     DD_FLIP_VIEW *views, *activeView;
