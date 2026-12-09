@@ -635,6 +635,117 @@ static void vertex_point_case(int only, BOOL offered)
     }
 }
 
+/* 140 to 142: fixed-function points whose sizes come from the vertices, as particle systems
+ * draw them (issue 272). Each draws a textured sprite of 16 pixels at the centre (2x2 texture:
+ * red, green over blue, white, a quarter per texel) and a yellow untextured-looking point of 4
+ * pixels at 32,32 (a white texel's corner is not sampled: it is drawn with the texture off).
+ * 140: untransformed vertices with D3DFVF_PSIZE, scaled by distance (A = B = 0, C = 1, 0.5 from
+ * the eye: twice the size times 128), from a vertex buffer. 141: the sizes through a vertex
+ * declaration (D3DDECLUSAGE_PSIZE), not scaled. 142: transformed vertices with D3DFVF_PSIZE
+ * from a vertex buffer. D3DRS_POINTSIZE says 2 in all three: the vertices' sizes must win. */
+typedef struct { float x, y, z, size; DWORD diffuse; float u, v; } SPRITEVERTEX;
+typedef struct { float x, y, z, rhw, size; DWORD diffuse; float u, v; } TLSPRITEVERTEX;
+static void vertex_sprite_cases(int only, BOOL offered)
+{
+    static const DWORD texels[4] = { 0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff };
+    static const SAMPLE s[] = { { 60, 60, 0xff0000 }, { 68, 60, 0x00ff00 }, { 60, 68, 0x0000ff }, { 68, 68, 0xffffff },
+                                { 50, 64, CLEAR_COLOR }, { 78, 64, CLEAR_COLOR },
+                                { 32, 32, 0xffff00 }, { 38, 32, CLEAR_COLOR }, { 32, 38, CLEAR_COLOR } };
+    static const D3DVERTEXELEMENT9 elements[] = {
+        { 0, 0, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0 },
+        { 0, 12, D3DDECLTYPE_FLOAT1, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_PSIZE, 0 },
+        { 0, 16, D3DDECLTYPE_D3DCOLOR, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_COLOR, 0 },
+        { 0, 20, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0 },
+        D3DDECL_END() };
+    const float scale = 0.0625f / 16.0f;     /* 140: a vertex size of 16 pixels before scaling */
+    SPRITEVERTEX v[2] = { { 0.0f, 0.0f, 0.5f, 16.0f, 0xffffffff, 0, 0 }, { -0.5f, 0.5f, 0.5f, 4.0f, 0xffffff00, 0, 0 } };
+    TLSPRITEVERTEX tl[2] = { { 64.0f, 64.0f, 0.5f, 1.0f, 16.0f, 0xffffffff, 0, 0 },
+                         { 32.0f, 32.0f, 0.5f, 1.0f, 4.0f, 0xffffff00, 0, 0 } };
+    IDirect3DTexture9 *t = NULL;
+    D3DMATRIX m;
+    int pass;
+    float f;
+    if (only && (only < 140 || only > 142)) return;
+    if (!offered) { printf("D9PIX sprites with their own sizes not offered\n"); return; }
+    t = texture2x2(texels);
+    if (!t) { printf("D9PIX case=vertex_sprite texture failed\n"); ++failures; return; }
+    memset(&m, 0, sizeof(m));
+    m._11 = m._22 = m._33 = m._44 = 1.0f;
+    for (pass = 140; pass <= 142; ++pass) {
+        const char *name = pass == 140 ? "scaled_vertex_sprite_vb" : pass == 141 ? "decl_vertex_sprite" : "rhw_vertex_sprite_vb";
+        IDirect3DVertexBuffer9 *vb = NULL;
+        IDirect3DVertexDeclaration9 *decl = NULL;
+        HRESULT hr = D3D_OK;
+        int i;
+        if (only && only != pass) continue;
+        IDirect3DDevice9_SetTransform(device, D3DTS_WORLD, &m);
+        IDirect3DDevice9_SetTransform(device, D3DTS_VIEW, &m);
+        IDirect3DDevice9_SetTransform(device, D3DTS_PROJECTION, &m);
+        IDirect3DDevice9_SetRenderState(device, D3DRS_LIGHTING, FALSE);
+        for (i = 0; i < 2; ++i) v[i].size = (i ? 4.0f : 16.0f) * (pass == 140 ? scale : 1.0f);
+        if (pass == 140) v[1].size = 4.0f * scale;
+        if (pass == 140 || pass == 142) {
+            UINT bytes = pass == 140 ? sizeof(v) : sizeof(tl);
+            void *p = NULL;
+            hr = IDirect3DDevice9_CreateVertexBuffer(device, bytes, D3DUSAGE_WRITEONLY | D3DUSAGE_POINTS,
+                                                     pass == 140 ? D3DFVF_XYZ | D3DFVF_PSIZE | D3DFVF_DIFFUSE | D3DFVF_TEX1 :
+                                                     D3DFVF_XYZRHW | D3DFVF_PSIZE | D3DFVF_DIFFUSE | D3DFVF_TEX1,
+                                                     D3DPOOL_DEFAULT, &vb, NULL);
+            if (SUCCEEDED(hr)) hr = IDirect3DVertexBuffer9_Lock(vb, 0, 0, &p, 0);
+            if (SUCCEEDED(hr)) { memcpy(p, pass == 140 ? (void *)v : (void *)tl, bytes); IDirect3DVertexBuffer9_Unlock(vb); }
+        } else hr = IDirect3DDevice9_CreateVertexDeclaration(device, elements, &decl);
+        if (FAILED(hr)) { fail_hr(name, "create", hr); if (vb) IDirect3DVertexBuffer9_Release(vb); continue; }
+        if (!begin(name)) { if (vb) IDirect3DVertexBuffer9_Release(vb); if (decl) IDirect3DVertexDeclaration9_Release(decl); continue; }
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+        IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+        IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+        IDirect3DDevice9_SetSamplerState(device, 0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+        f = 2.0f;
+        IDirect3DDevice9_SetRenderState(device, D3DRS_POINTSIZE, *(DWORD *)&f);
+        IDirect3DDevice9_SetRenderState(device, D3DRS_POINTSPRITEENABLE, TRUE);
+        if (pass == 140) {
+            IDirect3DDevice9_SetRenderState(device, D3DRS_POINTSCALEENABLE, TRUE);
+            f = 0.0f;
+            IDirect3DDevice9_SetRenderState(device, D3DRS_POINTSCALE_A, *(DWORD *)&f);
+            IDirect3DDevice9_SetRenderState(device, D3DRS_POINTSCALE_B, *(DWORD *)&f);
+            f = 1.0f;
+            IDirect3DDevice9_SetRenderState(device, D3DRS_POINTSCALE_C, *(DWORD *)&f);
+        }
+        /* The sprite textured, then the small point with the texture off. */
+        for (i = 0; i < 2 && SUCCEEDED(hr); ++i) {
+            IDirect3DDevice9_SetTexture(device, 0, i ? NULL : (IDirect3DBaseTexture9 *)t);
+            IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLOROP, i ? D3DTOP_SELECTARG2 : D3DTOP_MODULATE);
+            if (pass == 141) {
+                IDirect3DDevice9_SetVertexDeclaration(device, decl);
+                hr = IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_POINTLIST, 1, &v[i], sizeof(v[0]));
+            } else {
+                IDirect3DDevice9_SetFVF(device, pass == 140 ? D3DFVF_XYZ | D3DFVF_PSIZE | D3DFVF_DIFFUSE | D3DFVF_TEX1 :
+                                                              D3DFVF_XYZRHW | D3DFVF_PSIZE | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+                IDirect3DDevice9_SetStreamSource(device, 0, vb, 0, pass == 140 ? sizeof(v[0]) : sizeof(tl[0]));
+                hr = IDirect3DDevice9_DrawPrimitive(device, D3DPT_POINTLIST, i, 1);
+            }
+        }
+        IDirect3DDevice9_SetTexture(device, 0, NULL);
+        IDirect3DDevice9_SetStreamSource(device, 0, NULL, 0, 0);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+        IDirect3DDevice9_SetTextureStageState(device, 0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+        IDirect3DDevice9_SetRenderState(device, D3DRS_POINTSPRITEENABLE, FALSE);
+        IDirect3DDevice9_SetRenderState(device, D3DRS_POINTSCALEENABLE, FALSE);
+        f = 1.0f;
+        IDirect3DDevice9_SetRenderState(device, D3DRS_POINTSIZE, *(DWORD *)&f);
+        IDirect3DDevice9_SetRenderState(device, D3DRS_POINTSCALE_A, *(DWORD *)&f);
+        f = 0.0f;
+        IDirect3DDevice9_SetRenderState(device, D3DRS_POINTSCALE_C, *(DWORD *)&f);
+        if (FAILED(hr)) { fail_hr(name, "draw", hr); IDirect3DDevice9_EndScene(device); }
+        else check(name, s, 9);
+        if (vb) IDirect3DVertexBuffer9_Release(vb);
+        if (decl) { IDirect3DDevice9_SetFVF(device, XYZFVF); IDirect3DVertexDeclaration9_Release(decl); }
+    }
+    IDirect3DTexture9_Release(t);
+}
+
 /* 93 to 95: the other vertex shaders that work point sizes out. 93: the scaled point of case 79
  * with lighting on (no lights, a yellow emissive material). 94: transformed vertices with their
  * own sizes, as case 81 (16 pixels at 64,64 and 4 pixels at 32,32). 95: the scaled point of
@@ -3446,6 +3557,91 @@ static void rt2048_case(int only)
     IDirect3DTexture9_Release(t);
 }
 
+/* 143 and 144: render targets larger than the screen read and written by the processor (issue
+ * 272). A 2048x2048 target is cleared green with its bottom right corner (1900 on) red.
+ * 143: a lockable render target; a read lock must give both colours, and a write lock paints its
+ * top left 64x64 blue; then it is stretched over the back buffer (16 texels a pixel: blue at the
+ * top left, red at the bottom right, green between). 144: a render target texture read with
+ * GetRenderTargetData into system memory, both colours at three places. */
+static DWORD locked_at(const D3DLOCKED_RECT *r, int x, int y)
+{
+    return ((const DWORD *)((const BYTE *)r->pBits + y * r->Pitch))[x] & 0xffffff;
+}
+static void big_lock_cases(int only)
+{
+    static const SAMPLE s[] = { { 1, 1, 0x0000ff }, { 3, 3, 0x0000ff }, { 64, 64, 0x00ff00 }, { 6, 6, 0x00ff00 },
+                                { 126, 126, 0xff0000 }, { 117, 126, 0x00ff00 } };
+    static const struct { int x, y; DWORD rgb; } want[3] = { { 10, 10, 0x00ff00 }, { 1000, 1500, 0x00ff00 }, { 2000, 2040, 0xff0000 } };
+    D3DRECT corner = { 1900, 1900, 2048, 2048 };
+    int pass;
+    if (only && (only < 143 || only > 144)) return;
+    for (pass = 143; pass <= 144; ++pass) {
+        const char *name = pass == 143 ? "big_target_lock" : "big_target_read";
+        IDirect3DTexture9 *t = NULL;
+        IDirect3DSurface9 *target = NULL, *copy = NULL, *back = NULL;
+        D3DLOCKED_RECT r;
+        HRESULT hr;
+        int i, bad = 0;
+        if (only && only != pass) continue;
+        if (pass == 143)
+            hr = IDirect3DDevice9_CreateRenderTarget(device, 2048, 2048, D3DFMT_X8R8G8B8, D3DMULTISAMPLE_NONE, 0, TRUE, &target, NULL);
+        else {
+            hr = IDirect3DDevice9_CreateTexture(device, 2048, 2048, 1, D3DUSAGE_RENDERTARGET, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, &t, NULL);
+            if (SUCCEEDED(hr)) hr = IDirect3DTexture9_GetSurfaceLevel(t, 0, &target);
+            if (SUCCEEDED(hr)) hr = IDirect3DDevice9_CreateOffscreenPlainSurface(device, 2048, 2048, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &copy, NULL);
+        }
+        if (FAILED(hr)) { fail_hr(name, "create", hr); goto next; }
+        IDirect3DDevice9_GetRenderTarget(device, 0, &back);
+        hr = IDirect3DDevice9_SetRenderTarget(device, 0, target);
+        if (SUCCEEDED(hr)) hr = IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, 0xff00ff00, 1.0f, 0);
+        if (SUCCEEDED(hr)) hr = IDirect3DDevice9_Clear(device, 1, &corner, D3DCLEAR_TARGET, 0xffff0000, 1.0f, 0);
+        IDirect3DDevice9_SetRenderTarget(device, 0, back);
+        if (FAILED(hr)) { fail_hr(name, "clear", hr); goto next; }
+        if (pass == 144) {
+            hr = IDirect3DDevice9_GetRenderTargetData(device, target, copy);
+            if (FAILED(hr)) { fail_hr(name, "read", hr); goto next; }
+        }
+        hr = IDirect3DSurface9_LockRect(pass == 143 ? target : copy, &r, NULL, D3DLOCK_READONLY);
+        if (FAILED(hr)) { fail_hr(name, "lock", hr); goto next; }
+        for (i = 0; i < 3; ++i) {
+            DWORD got = locked_at(&r, want[i].x, want[i].y);
+            if (got != want[i].rgb) {
+                printf("D9PIX case=%s read at=%d,%d got=%06lx want=%06lx\n", name, want[i].x, want[i].y,
+                       (unsigned long)got, (unsigned long)want[i].rgb);
+                ++bad;
+            }
+        }
+        IDirect3DSurface9_UnlockRect(pass == 143 ? target : copy);
+        if (pass == 144) {
+            printf("D9PIX case=%s samples=3 mismatches=%d\n", name, bad);
+            if (bad) ++failures; else ++passes;
+            goto next;
+        }
+        if (bad) { printf("D9PIX case=%s samples=3 mismatches=%d\n", name, bad); ++failures; goto next; }
+        hr = IDirect3DSurface9_LockRect(target, &r, NULL, 0);
+        if (FAILED(hr)) { fail_hr(name, "write lock", hr); goto next; }
+        for (i = 0; i < 64; ++i) {
+            DWORD *row = (DWORD *)((BYTE *)r.pBits + i * r.Pitch);
+            int k;
+            for (k = 0; k < 64; ++k) row[k] = 0xff0000ff;
+        }
+        IDirect3DSurface9_UnlockRect(target);
+        if (begin(name)) {
+            RECT to = { 0, 0, Side, Side };
+            IDirect3DDevice9_EndScene(device);
+            hr = IDirect3DDevice9_StretchRect(device, target, NULL, back, &to, D3DTEXF_POINT);
+            IDirect3DDevice9_BeginScene(device);
+            if (FAILED(hr)) { fail_hr(name, "stretch", hr); IDirect3DDevice9_EndScene(device); }
+            else check(name, s, 6);
+        }
+next:
+        if (back) IDirect3DSurface9_Release(back);
+        if (copy) IDirect3DSurface9_Release(copy);
+        if (target) IDirect3DSurface9_Release(target);
+        if (t) IDirect3DTexture9_Release(t);
+    }
+}
+
 /* 78: a render target texture larger than the depth buffer that stays set, drawn into with the
  * depth test off (3DMark05 fills its 2048x2048 shadow textures this way while the 1024x768
  * depth buffer of the scene is set). In one scene: the texture is cleared blue, a red quad
@@ -4380,6 +4576,7 @@ int main(int argc, char **argv)
         cube_cases(only, caps.PixelShaderVersion >= D3DPS_VERSION(2, 0));
     if (caps.PixelShaderVersion >= D3DPS_VERSION(1, 1) && (!only || only >= 43)) rt_cases(only);
     rt2048_case(only);
+    big_lock_cases(only);
     rt_small_depth_case(only);
     ps2_sixteen_samplers_case(only, caps.PixelShaderVersion >= D3DPS_VERSION(2, 0));
     ps2_water_case(only, caps.PixelShaderVersion >= D3DPS_VERSION(2, 0) && (caps.TextureCaps & D3DPTEXTURECAPS_CUBEMAP));
@@ -4402,6 +4599,7 @@ int main(int argc, char **argv)
     scaled_point_case(only, caps.MaxPointSize >= 16.0f);
     vertex_point_case(only, caps.MaxPointSize >= 16.0f && flags == D3DCREATE_HARDWARE_VERTEXPROCESSING);
     point_variant_cases(only, caps.MaxPointSize >= 16.0f, caps.MaxUserClipPlanes >= 1);
+    vertex_sprite_cases(only, caps.MaxPointSize >= 16.0f && flags == D3DCREATE_HARDWARE_VERTEXPROCESSING);
     far_light_case(only);
     ff_streams_case(only, flags == D3DCREATE_HARDWARE_VERTEXPROCESSING);
     depth_bias_case(only, (caps.RasterCaps & D3DPRASTERCAPS_DEPTHBIAS) != 0);

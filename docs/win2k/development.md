@@ -3080,8 +3080,19 @@ refused the surface. They may now be 2048 on a side (`RB2K_DD_TARGET_SIDE`);
 display modes keep their limit.
 
 Readback staging keeps the screen's size: its attach request has to fit one
-queue packet. A target larger than the screen is drawn into and sampled, but
-locking it fails.
+queue packet. A target larger than the screen used to fail every lock (and
+`GetRenderTargetData`, which locks it): the read asked for more staging than
+there is, and the surface came back lost. Since issue 272 the miniport reads
+and writes such an image in bands of rows, each band through the whole
+staging (`rb_gpu_transfer_image`); `d9pixels` cases 143 and 144 lock a
+2048x2048 target for reading and writing and read one with
+`GetRenderTargetData`.
+
+The other #272 item, point sizes in fixed-function vertices, was already
+done by issue 289's work; cases 140 to 142 (`d9pixels`) and 105 (`d8pixels`)
+now also cover particles: sizes from the vertices with sprites, scaled by
+distance, from vertex buffers, through a vertex declaration, and on
+transformed vertices. They passed before any change.
 
 `d9pixels` case 70 clears a 2048x2048 render target texture, with a depth
 buffer of its size, and draws it.
