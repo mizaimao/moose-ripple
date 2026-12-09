@@ -560,3 +560,36 @@ timed out", the other processor in Apple's USB interrupt handler). The guest's c
 it on and under 0.1 s with it off. It did run Cinebench faster on the Proxmox host (41 to 47
 frames/s against 38 to 39), but leave it off for Snow Leopard; the release's numbers were all
 measured without it. The Windows guests use it without this problem.
+
+## KI-24: With QEMU's USB tablet, games spin the view while the mouse stands still
+
+Found on 2026-12-09 with the Call of Duty 2 Mac demo (its level "El Daba"); listed before as "the
+mouse pointer sticks at the left edge".
+
+**Symptom.** In a game that turns the view with the mouse, the view turns on its own or flips to
+the sky or the ground, and keeps going while the mouse is held still. Menus work, because there
+the game uses the pointer as usual.
+
+**Cause.** In a level such a game detaches the pointer from the mouse and puts it back in the
+middle of the screen, then reads how far each mouse event moved it. QEMU's USB tablet
+(`-device usb-tablet`, Proxmox `tablet: 1`) reports where the host's pointer is, not how far it
+moved, so each report counts as a jump from the middle of the screen to that place. Measured with
+the game's own `viewpos` (QEMU 10.0, KVM, input sent through QMP `input-send-event`):
+
+| Input | Turn of the view |
+|---|---|
+| none, 2 s | 2 degrees (the scene) |
+| tablet: 10 identical reports, the host pointer at rest left of the middle | 85 degrees, then 86 and 85 more for each further 10 |
+| USB mouse: 200 counts left, then 200 counts right | 13 degrees left, then back to the same angle (twice) |
+
+The guest's pointer stayed in the middle of the screen throughout, as the game wants.
+
+**Workaround.** A relative mouse next to the tablet, switched with QEMU's monitor (`mouse_set`):
+see "A mouse for games" in install.md. With the USB mouse in use, QEMU's window captures the
+pointer and the guest's pointer no longer follows yours on the desktop; with both devices there,
+the tablet still placed the pointer exactly (the middle and a quarter of a 1280x800 screen) when
+sent absolute positions.
+
+**Not tried yet.** Only input sent through QMP on a host without a window: not QEMU's own window,
+the Proxmox console (noVNC) or UTM. A console that only sends absolute positions (VNC without a
+relative mode) may not drive the USB mouse well.

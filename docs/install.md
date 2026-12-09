@@ -241,6 +241,38 @@ The first boots are slow under emulation: Spotlight indexes the disk (`mds` and 
 
 More on the boot disk: [boot/opencore/README.md](../boot/opencore/README.md).
 
+### A mouse for games (optional)
+
+Games that turn the view with the mouse (Call of Duty 2, for example) spin or flip it up and down
+with QEMU's USB tablet even while the mouse stands still (KI-24). They need a relative mouse.
+Give the VM QEMU's USB mouse next to the tablet, on the same USB 2.0 controller (`ehci.0` in
+the plain QEMU and Proxmox setups above, `rehci.0` in UTM's):
+
+```
+-device usb-mouse,bus=ehci.0
+```
+
+On Proxmox, add it to the VM's `args:` line and keep `tablet: 1`. Snow Leopard drives the mouse
+with its own USB driver; nothing needs installing.
+
+The device added last is the one QEMU's window drives, so with the line above the USB mouse is in
+use from the start (on Proxmox too, where `args:` come after the tablet). Switch between them in
+QEMU's monitor (Proxmox: `qm monitor VMID`), without restarting the guest:
+
+```
+info mice          # the starred one is in use
+mouse_set 4        # the USB mouse, for a game (use the number info mice shows)
+mouse_set 3        # the tablet again, for the desktop
+```
+
+With the USB mouse in use, QEMU's own window (`-display gtk` or `sdl`) has to capture the
+pointer: click into the window, and press Ctrl+Alt+G to let it go (QEMU's usual keys; we tested
+the devices with input sent through QMP, not through a window, see KI-24). The guest's pointer then moves
+with Snow Leopard's acceleration and no longer sits under your own; that is why the tablet is
+better for the desktop. Don't just remove the tablet (Proxmox `tablet: 0`) instead: without a USB
+mouse added, only QEMU's PS/2 mouse is left, which 10.6 has no driver for, and the guest gets no
+pointer at all.
+
 ### Sound (optional)
 
 moose-ripple has a driver for QEMU's virtio-sound device, `RippleVirtioSound.kext`, installed
