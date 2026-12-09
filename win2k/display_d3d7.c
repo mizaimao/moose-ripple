@@ -1231,6 +1231,7 @@ static DWORD APIENTRY create_context(LPD3DNTHAL_CONTEXTCREATEDATA a)
             c->local = local;
             c->owner = s->owner;
             c->target = s->id;
+            rb_dd_note_target(c->display, c->target);
             c->depth = z ? z->id : 0;
             c->zEnable = z ? D3DZB_TRUE : D3DZB_FALSE;
             c->zWrite = TRUE;
@@ -6306,6 +6307,7 @@ static HRESULT commands(D7_CONTEXT *c, LPD3DNTHAL_DRAWPRIMITIVES2DATA a, ULONG s
                     return DDERR_SURFACELOST;
                 if (s->id != c->target) c->display->d7draw.targetLog[c->display->d7draw.targets++ & 7] = s->id;
                 c->target = s->id;
+                rb_dd_note_target(c->display, c->target);
                 c->depth = z ? z->id : 0;
             }
             break;
@@ -6580,6 +6582,7 @@ static HRESULT commands(D7_CONTEXT *c, LPD3DNTHAL_DRAWPRIMITIVES2DATA a, ULONG s
                 if ((targetId != c->target || depthId != c->depth) && FAILED(finish_scene(c))) return DDERR_SURFACELOST;
                 if (targetId != c->target) c->display->d7draw.targetLog[c->display->d7draw.targets++ & 7] = targetId;
                 c->target = targetId;
+                rb_dd_note_target(c->display, c->target);
                 c->depth = depthId;
             }
             break;

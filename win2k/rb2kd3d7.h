@@ -236,11 +236,12 @@ typedef struct {
      * front images made, blits touching a chain surface; the last eight flips
      * (current and target page offsets, their image ids, result) and render
      * target changes (image id). */
-    ULONG flips, flipPresents, chainFronts, chainBacks, chainBlts, flipLog[8][5], targets, targetLog[8];
+    ULONG flips, flipPresents, chainFronts, chainBacks, chainBlts, flipLog[8][8], targets, targetLog[8];
     ULONG targetFailures;               /* render targets set by a handle no image has */
     /* The last eight DirectDraw locks: caps, size (width << 16 | height),
      * fpVidMem, the address returned (0 when Windows locks it), result. */
-    ULONG locks, lockLog[8][5];
+    ULONG locks, lockLog[8][8];
+    ULONG backReads;   /* locks of a full-screen back buffer given the image Direct3D drew (issue 327) */
     ULONG targetTextures;               /* render target textures registered */
     /* Texture skips by reason: no such handle, not usable (format, owner,
      * kind), the target itself, not ready (read or upload failed). */

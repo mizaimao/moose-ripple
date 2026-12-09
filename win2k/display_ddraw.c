@@ -207,6 +207,8 @@ static void release_chain(DISPLAY *d)
     else desktop_page(d);
     d->flipBack = d->flipFront = NULL;
     d->flipOwner = NULL;
+    d->chainTarget = d->backLockPage = 0;
+    d->backLockWrite = FALSE;
     d->activeView = NULL;
     d->lockedPages = 0;
 }
@@ -526,6 +528,9 @@ static DWORD APIENTRY flip(PDD_FLIPDATA data)
     log[0] = data->lpSurfCurr ? data->lpSurfCurr->lpGbl->fpVidMem : 0xffffffff;
     log[1] = data->lpSurfTarg ? data->lpSurfTarg->lpGbl->fpVidMem : 0xffffffff;
     log[2] = log[3] = 0;
+    log[5] = data->lpSurfCurr ? (ULONG)data->lpSurfCurr->lpGbl : 0;   /* which surface object is which */
+    log[6] = data->lpSurfTarg ? (ULONG)data->lpSurfTarg->lpGbl : 0;
+    log[7] = d->d7.clearCalls;
     if (data->dwFlags & ~(DDFLIP_WAIT | DDFLIP_DONOTWAIT | DDFLIP_NOVSYNC))
         data->ddRVal = DDERR_UNSUPPORTED;
     else if (d->lockedPages) data->ddRVal = DDERR_SURFACEBUSY;
@@ -694,11 +699,67 @@ static BOOL read_staging(PVOID user, PVOID pixels, ULONG bytes)
     return TRUE;
 }
 
+/* Direct3D draws to the images of a full-screen chain's surfaces in turn, and each flip copies the
+ * one drawn into the page about to be shown. Note the image Direct3D draws into now. */
+void rb_dd_note_target(DISPLAY *d, ULONG id)
+{
+    ULONG k;
+    for (k = 0; k < RB2K_DD_SLOTS; ++k)
+        if (d->slots[k].global && d->slots[k].id == id) {
+            if (d->slots[k].chain) d->chainTarget = id;
+            return;
+        }
+}
+
+/* A lock of a full-screen chain's back buffer reads what Direct3D has drawn since the last flip,
+ * which is in the image it draws into, not in a page: the runtime may give the surface whose page
+ * is on the screen (it swaps its surfaces after each flip; issue 327). That image, or NULL when
+ * Direct3D has not drawn to the chain. The caller holds ddLock. */
+static DD_SLOT *back_buffer_image(DISPLAY *d, const DD_SURFACE_LOCAL *l)
+{
+    ULONG k;
+    if (!d->chainTarget || !(l->ddsCaps.dwCaps & DDSCAPS_BACKBUFFER) || (l->ddsCaps.dwCaps & DDSCAPS_PRIMARYSURFACE))
+        return NULL;
+    for (k = 0; k < RB2K_DD_SLOTS; ++k) {
+        DD_SLOT *s = &d->slots[k];
+        if (s->global && s->id == d->chainTarget)
+            return s->chain && !s->lost && s->owner == EngGetCurrentProcessId() &&
+                   s->width == d->mode.VisScreenWidth && s->height == d->mode.VisScreenHeight ? s : NULL;
+    }
+    return NULL;
+}
+
+/* What a program wrote into the back buffer's page goes into the image Direct3D draws into, which
+ * the next flip shows. */
+static HRESULT back_buffer_write(DISPLAY *d, ULONG page)
+{
+    DD_SLOT *s = NULL;
+    ULONG k, y, rowBytes, *packet;
+    HRESULT hr = DD_OK;
+    for (k = 0; k < RB2K_DD_SLOTS; ++k)
+        if (d->slots[k].global && d->slots[k].id == d->chainTarget) s = &d->slots[k];
+    if (!s || !s->chain || s->lost) return DDERR_SURFACELOST;
+    if (d->mode.BitsPerPlane != 32) return DD_OK;   /* the images hold 32-bit pixels */
+    rowBytes = slot_pitch(s);
+    packet = EngAllocMem(0, sizeof(ULONG) + rowBytes * s->height, 'b2bR');
+    if (!packet) return DDERR_OUTOFMEMORY;
+    *packet = s->id;
+    for (y = 0; y < s->height; ++y)
+        RtlCopyMemory((BYTE *)(packet + 1) + y * rowBytes,
+                      (BYTE *)d->mapping + page * d->pageBytes + y * d->mode.ScreenStride, rowBytes);
+    if (!request(d, IOCTL_RB2K_DD_WRITE, packet, sizeof(ULONG) + rowBytes * s->height, NULL, 0)) {
+        s->lost = TRUE;
+        hr = DDERR_SURFACELOST;
+    }
+    EngFreeMem(packet);
+    return hr;
+}
+
 static DWORD APIENTRY lock_surface(PDD_LOCKDATA data)
 {
     DISPLAY *d = (DISPLAY *)data->lpDD->dhpdev;
     PDD_SURFACE_GLOBAL g = data->lpDDSurface->lpGbl;
-    DD_SLOT *s;
+    DD_SLOT *s, *drawn = NULL;
     PVOID tmp = NULL;
     RB2K_DD_UNIFORM uniform;
     const ULONG *seed = NULL;
@@ -742,10 +803,25 @@ static DWORD APIENTRY lock_surface(PDD_LOCKDATA data)
             else rc = DDHAL_DRIVER_NOTHANDLED;
         } else if (!d->activeView || data->fpProcess != d->activeView->address)
             data->ddRVal = DDERR_CANTLOCKSURFACE;
+        else if ((drawn = back_buffer_image(d, data->lpDDSurface)) != NULL &&
+                 (page = d->visiblePage ^ 1, d->backLockPage || (d->lockedPages & (1UL << page))))
+            data->ddRVal = DDERR_SURFACEBUSY;
         else if (d->lockedPages & (1UL << page)) data->ddRVal = DDERR_SURFACEBUSY;
         else if (data->bHasRect && !rect_inside(&data->rArea, g->wWidth, g->wHeight))
             data->ddRVal = DDERR_INVALIDRECT;
         else {
+            if (drawn) {
+                /* The back buffer: the hidden page, with what Direct3D has drawn copied in (the
+                 * next flip copies it there anyway). */
+                RECTL all;
+                all.left = all.top = 0;
+                all.right = d->mode.VisScreenWidth;
+                all.bottom = d->mode.VisScreenHeight;
+                if (FAILED(present(d, drawn, &all, &all, page))) { data->ddRVal = DDERR_SURFACELOST; goto done; }
+                d->backLockPage = page + 1;
+                d->backLockWrite = !(data->dwFlags & DDLOCK_READONLY);
+                ++d->d7draw.backReads;
+            }
             if (data->bHasRect)
                 offset = data->rArea.top * g->lPitch + data->rArea.left * (d->mode.BitsPerPlane / 8);
             /* With the desktop in guest memory, presents may have left the page stale. */
@@ -802,6 +878,13 @@ done:
         log[2] = g->fpVidMem;
         log[3] = rc == DDHAL_DRIVER_HANDLED && data->ddRVal == DD_OK ? (ULONG)data->lpSurfData : 0;
         log[4] = rc == DDHAL_DRIVER_HANDLED ? data->ddRVal : 0xffffffff;
+        log[5] = (ULONG)g;
+        {
+            DD_SLOT *own = rb_dd_slot(d, g);
+            log[6] = (own ? own->id : 0) | (d->flipBack == g ? 0x10000 : 0) | (d->flipFront == g ? 0x20000 : 0) |
+                     (d->chainTarget & 0xfff) << 20;
+            log[7] = d->d7.clearCalls;
+        }
     }
     if (tmp) EngFreeMem(tmp);
     EngReleaseSemaphore(d->ddLock);
@@ -820,11 +903,23 @@ static DWORD APIENTRY unlock_surface(PDD_UNLOCKDATA data)
     s = rb_dd_slot(d, g);
     if (s && s->chain) s = NULL;
     if (!s) {
-        if (surface_page(d, data->lpDDSurface, &page) && (d->lockedPages & (1UL << page))) {
+        BOOL back = FALSE;
+        if (surface_page(d, data->lpDDSurface, &page) && d->backLockPage &&
+            (data->lpDDSurface->ddsCaps.dwCaps & DDSCAPS_BACKBUFFER) &&
+            !(data->lpDDSurface->ddsCaps.dwCaps & DDSCAPS_PRIMARYSURFACE)) {
+            page = d->backLockPage - 1;   /* the hidden page its lock was given */
+            back = TRUE;
+        }
+        if ((back || surface_page(d, data->lpDDSurface, &page)) && (d->lockedPages & (1UL << page))) {
             d->lockedPages &= ~(1UL << page);
-            /* With the desktop in guest memory, what the program wrote goes to the host. */
-            if (d->memoryPrimary) rb_memory_primary_dirty(d, page, NULL);
             data->ddRVal = DD_OK;
+            if (back) {
+                if (d->backLockWrite) data->ddRVal = back_buffer_write(d, page);
+                d->backLockPage = 0;
+                d->backLockWrite = FALSE;
+            }
+            /* With the desktop in guest memory, what the program wrote goes to the host. */
+            else if (d->memoryPrimary) rb_memory_primary_dirty(d, page, NULL);
         } else rc = DDHAL_DRIVER_NOTHANDLED;
     }
     else if (s->owner != EngGetCurrentProcessId() || s->lost)
