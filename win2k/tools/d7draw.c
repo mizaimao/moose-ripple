@@ -170,14 +170,23 @@ static int report(void)
                s.flips, s.flipPresents, s.chainFronts, s.chainBacks, s.chainBlts, s.targets, s.targetFailures);
         for (k = 0; k < 8 && k < (int)s.flips; ++k) {
             const ULONG *l = s.flipLog[(s.flips - 1 - k) & 7];
-            printf("D7FLIP log-%d curr=%08lx targ=%08lx shown=%lx drawn=%lx hr=%08lx\n", k, l[0], l[1], l[2], l[3], l[4]);
+            printf("D7FLIP log-%d curr=%08lx targ=%08lx shown=%lx drawn=%lx hr=%08lx curr_obj=%08lx targ_obj=%08lx clears=%lu\n", k,
+                   l[0], l[1], l[2], l[3], l[4], l[5], l[6], l[7]);
         }
         for (k = 0; k < 8 && k < (int)s.locks; ++k) {
             const ULONG *l = s.lockLog[(s.locks - 1 - k) & 7];
-            printf("D7LOCK log-%d caps=%08lx size=%lux%lu vidmem=%08lx data=%08lx hr=%08lx\n", k, l[0], l[1] >> 16,
-                   l[1] & 0xffff, l[2], l[3], l[4]);
+            printf("D7LOCK log-%d caps=%08lx size=%lux%lu vidmem=%08lx data=%08lx hr=%08lx obj=%08lx image=%lx%s%s "
+                   "chain_target=%lx clears=%lu\n", k, l[0], l[1] >> 16, l[1] & 0xffff, l[2], l[3], l[4], l[5], l[6] & 0xffff,
+                   l[6] & 0x10000 ? " flip_back" : "", l[6] & 0x20000 ? " flip_front" : "", l[6] >> 20, l[7]);
         }
-        printf("D7LOCK count=%lu\n", s.locks);
+        printf("D7LOCK count=%lu drawn_locks=%lu drawn_writes=%lu\n", s.locks, s.drawnLocks, s.drawnWrites);
+        for (k = 0; k < 48 && k < (int)s.chainEvents; ++k) {
+            static const char *kinds[] = { "?", "flip", "lock", "target", "registered", "copied", "lockdone", "unlock", "blt" };
+            const ULONG *e = s.chainLog[k];
+            ULONG kind = e[0] >> 24;
+            printf("D7CHAIN %2d %-10s clears=%lu local=%08lx global=%08lx more=%08lx image_page=%08lx\n", k,
+                   kinds[kind < 9 ? kind : 0], e[0] & 0xffffff, e[1], e[2], e[3], e[4]);
+        }
         for (k = 0; k < 8 && k < (int)s.creates; ++k) {
             const ULONG *l = s.createLog[(s.creates - 1 - k) & 7];
             printf("D7CREATE log-%d caps=%08lx size=%lux%lu count=%lu slots=%lu end=%lu hr=%08lx\n", k, l[0], l[1] >> 16,

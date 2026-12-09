@@ -85,6 +85,9 @@ typedef struct {
     RB2K_D3D7_DIAGNOSTICS d7;
     RB2K_D7_DRAWSTATS d7draw;
     ULONG pageBytes, visiblePage, lockedPages;
+    ULONG chainTarget;          /* the full-screen chain image Direct3D draws into (its id) */
+    ULONG drawnLockPage;        /* a page locked with that image copied in (page + 1), 0 for none */
+    BOOL drawnLockWrite;        /* and the lock may write: the page goes back into the image */
     PDD_SURFACE_GLOBAL flipBack, flipFront;
     HANDLE flipOwner;
     DD_FLIP_VIEW *views, *activeView;
@@ -95,6 +98,8 @@ BOOL rb_dd_caps(DISPLAY *display, RB2K_DD_CAPS *caps);
 BOOL rb_cursor_stats(DISPLAY *d, RB2K_CURSOR_STATS *stats);
 void rb_display_cursor_release(DISPLAY *d);
 DD_SLOT *rb_dd_slot(DISPLAY *display, PDD_SURFACE_GLOBAL surface);
+void rb_dd_note_target(DISPLAY *display, ULONG id);
+void rb_dd_chain_event(DISPLAY *display, ULONG kind, const void *local, const void *global, ULONG more);
 BOOL rb_dd_mapped_primary(const DISPLAY *display, const DD_SURFACE_LOCAL *surface);
 BOOL rb_dd_chain_front(const DISPLAY *display, const DD_SURFACE_LOCAL *surface);
 DD_SLOT *rb_dd_chain_front_slot(DISPLAY *display, const DD_SURFACE_LOCAL *surface);

@@ -61,6 +61,9 @@
 #define IOCTL_RB2K_DD_DESTROY RB2K_DD_IOCTL(0x906)
 #define IOCTL_RB2K_DD_COPY    RB2K_DD_IOCTL(0x907)
 #define IOCTL_RB2K_DD_PRESENT RB2K_DD_IOCTL(0x908)
+/* As a present, into the page it names, now: neither paced nor shown (a lock of a full-screen
+ * chain's surface wants what Direct3D drew into its image; issue 327). */
+#define IOCTL_RB2K_DD_PAGE_COPY RB2K_DD_IOCTL(0x930)
 #define IOCTL_RB2K_DD_UNIFORM RB2K_DD_IOCTL(0x909)
 #define IOCTL_RB2K_DD_FLIP_INFO RB2K_DD_IOCTL(0x90a)
 #define IOCTL_RB2K_DD_FLIP      RB2K_DD_IOCTL(0x90b)
