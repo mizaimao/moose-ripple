@@ -26,7 +26,7 @@
 #define D3DERR_TOOMANYOPERATIONS MAKE_DDHRESULT(2077)
 #endif
 
-enum { MaxContexts = 16, MaxCommandBytes = 1 << 20, TextureStages = 8, MaxTextures = 1024, MaxLights = 32,
+enum { MaxContexts = 16, MaxCommandBytes = 1 << 20, TextureStages = 8, MaxTextures = 4096, MaxLights = 32,
        MaxBuffers = 4096, MaxShaders = 512, MaxVertexShaders = 512 };
 /* Shader model 2 has sixteen samplers: textures and sampler states are kept for all of them; the
  * fixed-function stages are the first TextureStages. */
@@ -290,6 +290,11 @@ static ULONG indexScratchCount;   /* bytes */
 static D7_CONTEXT contexts[MaxContexts];
 static ULONG lastContext;
 static D7_TEXTURE *textures;
+/* Where find_texture last found a handle, by (handle, local): a hit is checked against the record,
+ * so a stale entry only costs the scan. Call of Duty 2 registers more than 1024 textures (#453),
+ * too many to scan the table for every draw. */
+enum { TextureCacheSize = 4096 };
+static USHORT *textureCache;
 static ULONG textureEpoch = 1;
 /* Advanced after each queued draw: textures a draw chooses carry the same stamp. */
 static ULONG useClock = 1;
@@ -305,6 +310,7 @@ void rb_d7_init(void)
     cycles();   /* the first time stamp, so that a report measures the rate over a long time */
     if (!registry) registry = EngCreateSemaphore();
     if (!textures) textures = EngAllocMem(FL_ZERO_MEMORY, MaxTextures * sizeof(*textures), 't7bR');
+    if (!textureCache) textureCache = EngAllocMem(FL_ZERO_MEMORY, TextureCacheSize * sizeof(*textureCache), 'c7bR');
     if (!buffers) buffers = EngAllocMem(FL_ZERO_MEMORY, MaxBuffers * sizeof(*buffers), 'b8bR');
     if (!bufferWrites) bufferWrites = EngAllocMem(FL_ZERO_MEMORY, MaxBuffers * sizeof(*bufferWrites), 'w8bR');
     if (!programScratch) programScratch = EngAllocMem(0, sizeof(*programScratch), 's8bR');
@@ -523,9 +529,17 @@ void rb_d7_disable(DISPLAY *d)
 
 static D7_TEXTURE *find_texture(PDD_DIRECTDRAW_LOCAL local, ULONG handle)
 {
-    ULONG i;
-    for (i = 0; textures && handle && i < MaxTextures; ++i)
-        if (textures[i].handle == handle && textures[i].local == local) return &textures[i];
+    ULONG i, key = (handle ^ (ULONG)local >> 4) & (TextureCacheSize - 1);
+    if (!textures || !handle) return NULL;
+    if (textureCache) {
+        i = textureCache[key];
+        if (i < MaxTextures && textures[i].handle == handle && textures[i].local == local) return &textures[i];
+    }
+    for (i = 0; i < MaxTextures; ++i)
+        if (textures[i].handle == handle && textures[i].local == local) {
+            if (textureCache) textureCache[key] = (USHORT)i;
+            return &textures[i];
+        }
     return NULL;
 }
 
