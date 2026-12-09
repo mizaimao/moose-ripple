@@ -149,10 +149,16 @@ static int report(void)
            s.noMemoryCaps2, s.noMemoryFormat, s.transformFlags);
     {
         ULONG k;
-        for (k = 0; k < 16 && k < s.sizeStops; ++k)
-            printf("D7REG size_stop log-%lu top=%lux%lu level=%lu chain=%lu got=%lux%lu\n", k, s.sizeStopLog[k][0] >> 16,
-                   s.sizeStopLog[k][0] & 0xffff, s.sizeStopLog[k][1] >> 16, s.sizeStopLog[k][1] & 0xffff,
-                   s.sizeStopLog[k][2] >> 16, s.sizeStopLog[k][2] & 0xffff);
+        printf("D7REG short_chains=%lu\n", s.sizeStops);
+        for (k = 0; k < 16 && k < s.sizeStops; ++k) {
+            ULONG j;
+            printf("D7REG short_chain-%lu top=%lux%lu stop=%lu levels=%lu fourcc=%08lx caps=%08lx:", k,
+                   s.sizeStopLog[k][0] >> 16, s.sizeStopLog[k][0] & 0xffff, s.sizeStopLog[k][1] >> 16,
+                   s.sizeStopLog[k][1] & 0xffff, s.sizeStopLog[k][2], s.sizeStopChain[k][15]);
+            for (j = 0; j < 15 && s.sizeStopChain[k][j]; ++j)
+                printf(" %lux%lu", s.sizeStopChain[k][j] >> 16, s.sizeStopChain[k][j] & 0xffff);
+            printf("\n");
+        }
     }
     printf("D7REG no_memory known=%lu sublevel=%lu other=%lu size_stop top=%lux%lu level=%lu want=%lux%lu got=%lux%lu "
            "format=%08lx fourcc=%08lx\n", s.noMemoryKnown, s.noMemorySublevel, s.noMemoryOther, s.sizeStop[0] >> 16,

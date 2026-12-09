@@ -648,6 +648,41 @@ static int cube_face(PDD_SURFACE_LOCAL s)
     return -1;
 }
 
+static ULONG level_side(ULONG size, ULONG level);
+
+/* A system-memory DXT texture that a Direct3D 9 runtime describes by its bytes: each surface's
+ * width is the bytes of one row of 4x4 blocks and its height the rows of blocks (a 64x4 DXT1 is
+ * 128x1). Its texel pitch would be less than a row of its blocks. */
+static BOOL described_by_bytes(const D7_TEXTURE *t)
+{
+    return t->blocks && compressed(t->format) && t->pitch < rb_d7_row_bytes(t->format, t->width);
+}
+
+/* The size a level's surface carries, worked out from the top's size and the level: half the
+ * level above, at least 1; for a texture described by bytes, the bytes and block rows of that
+ * level (the top of a DXT texture is a whole number of blocks, so its texel size follows). The
+ * smallest levels of such a texture are all one block, so only the sizes tell them apart. */
+static void level_surface_size(const D7_TEXTURE *t, ULONG level, ULONG *width, ULONG *height)
+{
+    if (described_by_bytes(t)) {
+        ULONG block = rb_d7_row_bytes(t->format, 4);
+        ULONG w = level_side(t->width / block * 4, level), h = level_side(t->height * 4, level);
+        *width = rb_d7_row_bytes(t->format, w);
+        *height = rb_d7_rows(t->format, h);
+    } else {
+        *width = level_side(t->width, level);
+        *height = level_side(t->height, level);
+    }
+}
+
+/* Whether a texture has every level down to 1x1. */
+static BOOL full_chain(const D7_TEXTURE *t)
+{
+    ULONG w = t->width, h = t->height;
+    if (described_by_bytes(t)) { w = t->width / rb_d7_row_bytes(t->format, 4) * 4; h = t->height * 4; }
+    return !(w >> t->levels || h >> t->levels);
+}
+
 /* The levels of one face below its top surface: each is attached to the
  * one above and is half its size (a cube's top face also holds the other
  * faces, so only mipmap sublevels count there). Returns the level count;
@@ -662,6 +697,7 @@ static ULONG face_levels(D7_TEXTURE *t, ULONG face, PDD_SURFACE_LOCAL top, BOOL 
     while (t->mipmaps && levels < RB2K_D7_LEVELS) {
         PDD_ATTACHLIST a;
         PDD_SURFACE_GLOBAL mg;
+        ULONG want, wantHeight;
         PDD_SURFACE_LOCAL n = NULL;
         if (!m->lpAttachList) { *stop = 0; break; }
         for (a = m->lpAttachList; a && !n; a = a->lpLink) {
@@ -674,28 +710,17 @@ static ULONG face_levels(D7_TEXTURE *t, ULONG face, PDD_SURFACE_LOCAL top, BOOL 
         if (!(m = n)) { *stop = 1; break; }
         if (!(m->ddsCaps.dwCaps & DDSCAPS_MIPMAP)) { *stop = 2; break; }
         mg = m->lpGbl;
-        if (!mg || mg->wWidth != max(1, t->width >> levels) || mg->wHeight != max(1, t->height >> levels)) {
+        level_surface_size(t, levels, &want, &wantHeight);
+        if (!mg || mg->wWidth != want || mg->wHeight != wantHeight) {
             ULONG *z = t->display->d7draw.sizeStop;
             const DDPIXELFORMAT *f = &top->lpGbl->ddpfSurface;
             *stop = 3;
             z[0] = t->width << 16 | t->height;
             z[1] = levels;
-            z[2] = max(1, t->width >> levels) << 16 | max(1, t->height >> levels);
+            z[2] = want << 16 | wantHeight;
             z[3] = mg ? (ULONG)mg->wWidth << 16 | mg->wHeight : 0;
             z[4] = f->dwFlags;
             z[5] = f->dwFlags & DDPF_FOURCC ? f->dwFourCC : 0;
-            if (t->display->d7draw.sizeStops < 16) {
-                ULONG *e = t->display->d7draw.sizeStopLog[t->display->d7draw.sizeStops], more = levels;
-                PDD_SURFACE_LOCAL r = m;
-                while (r && r->lpAttachList && r->lpAttachList->lpAttached && more < 32) {
-                    r = r->lpAttachList->lpAttached;
-                    ++more;
-                }
-                e[0] = z[0];
-                e[1] = levels << 16 | more;
-                e[2] = z[3];
-            }
-            ++t->display->d7draw.sizeStops;
             break;
         }
         if (!mg->fpVidMem || mg->lPitch <= 0) { *stop = 4; break; }
@@ -839,8 +864,25 @@ static void register_texture(DISPLAY *d, PDD_DIRECTDRAW_LOCAL local, PDD_SURFACE
             ++d->d7draw.volumeTextures;
         }
         t->levels = face_levels(t, 0, l, FALSE, &stop);
+        if (t->mipmaps && compressed(t->format) && stop < 5 && !full_chain(t)) {
+            /* For d7draw: the first sixteen compressed chains that stop early, with the sizes the
+             * runtime gave each surface along the chain (first attachments from the top). */
+            if (d->d7draw.sizeStops < 16) {
+                ULONG *e = d->d7draw.sizeStopLog[d->d7draw.sizeStops], *c = d->d7draw.sizeStopChain[d->d7draw.sizeStops], j;
+                PDD_SURFACE_LOCAL w = l;
+                e[0] = t->width << 16 | t->height;
+                e[1] = stop << 16 | t->levels;
+                e[2] = g->ddpfSurface.dwFlags & DDPF_FOURCC ? g->ddpfSurface.dwFourCC : 0;
+                for (j = 0; w && j < 15; ++j) {
+                    c[j] = w->lpGbl ? (ULONG)w->lpGbl->wWidth << 16 | w->lpGbl->wHeight : 0xffffffffUL;
+                    w = w->lpAttachList ? w->lpAttachList->lpAttached : NULL;
+                }
+                c[15] = l->ddsCaps.dwCaps;
+            }
+            ++d->d7draw.sizeStops;
+        }
         if (t->mipmaps) {
-            if (stop < 5 && (t->width >> t->levels || t->height >> t->levels)) ++d->d7draw.mipStops[stop];
+            if (stop < 5 && !full_chain(t)) ++d->d7draw.mipStops[stop];
             else ++d->d7draw.mipChains;
         }
     }
