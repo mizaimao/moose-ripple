@@ -749,16 +749,21 @@ BOOLEAN rb_gpu_transfer_image(RB2K_GPU *gpu, RB2K_GPU_RESULT *result,
                               const RB2K_IMAGE *image, PVOID pixels, BOOLEAN readback)
 {
     ULONG rowBytes = image->width * (image->depth16 ? sizeof(USHORT) : sizeof(ULONG));
-    ULONG bytes = rowBytes * image->height;
-    ULONG offset;
-    if (!transfer_box(gpu, result, image->id, image->id, 0, 0, image->width, image->height,
-                      readback ? NULL : pixels, rowBytes, rowBytes, FALSE, 0)) return FALSE;
-    if (readback) {
-        for (offset = 0; offset < bytes; offset += RB2K_SEGMENT_BYTES) {
-            ULONG length = bytes - offset;
-            if (length > RB2K_SEGMENT_BYTES) length = RB2K_SEGMENT_BYTES;
-            VideoPortMoveMemory((PUCHAR)pixels + offset,
-                                gpu->staging[offset / RB2K_SEGMENT_BYTES].data, length);
+    /* Staging holds a screen (RB2K_DD_MAX_BYTES); a larger image (a 2048x2048 target, issue 272)
+     * goes in bands of rows, each through the whole staging. */
+    ULONG band = RB2K_DD_MAX_BYTES / rowBytes, top, offset;
+    for (top = 0; top < image->height; top += band) {
+        ULONG rows = image->height - top < band ? image->height - top : band;
+        ULONG bytes = rowBytes * rows;
+        PUCHAR at = (PUCHAR)pixels + top * rowBytes;
+        if (!transfer_box(gpu, result, image->id, image->id, 0, top, image->width, rows,
+                          readback ? NULL : at, rowBytes, rowBytes, FALSE, 0)) return FALSE;
+        if (readback) {
+            for (offset = 0; offset < bytes; offset += RB2K_SEGMENT_BYTES) {
+                ULONG length = bytes - offset;
+                if (length > RB2K_SEGMENT_BYTES) length = RB2K_SEGMENT_BYTES;
+                VideoPortMoveMemory(at + offset, gpu->staging[offset / RB2K_SEGMENT_BYTES].data, length);
+            }
         }
     }
     return TRUE;

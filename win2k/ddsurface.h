@@ -12,8 +12,8 @@
 #define RB2K_MODE_PRIMARY_IN_MEMORY 0x1
 /* Offscreen surfaces, render targets and depth buffers may be larger than the screen: Direct3D 9
  * programs make 2048x2048 render target textures (3DMark05's shadow maps). Readback staging keeps
- * the screen's size (its attach request fits one queue packet), so those larger than the screen
- * are drawn into and sampled but cannot be locked. */
+ * the screen's size (its attach request fits one queue packet); those larger than the screen are
+ * read and written through it in bands of rows (rb_gpu_transfer_image, issue 272). */
 #define RB2K_DD_TARGET_SIDE 2048UL
 /* Host images at once: render targets (a full-screen chain takes two),
  * depth buffers and render target textures (3DMark 2001 SE alone makes more

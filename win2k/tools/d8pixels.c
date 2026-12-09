@@ -1707,6 +1707,80 @@ static void rhw_texgen_cases(int only)
     IDirect3DTexture8_Release(t);
 }
 
+/* 105: Direct3D 8 particles (issue 272): untransformed points with D3DFVF_PSIZE from a vertex
+ * buffer, sprites scaled by distance (A = B = 0, C = 1, 0.5 from the eye: 128 x size x 2), the
+ * 2x2 texture's four texels a quarter each over 16 pixels at the centre; a yellow point of about
+ * 2 pixels at 32,32 with the texture off. D3DRS_POINTSIZE says 2: the vertices' sizes win. */
+static void vertex_sprite_case(int only, BOOL offered)
+{
+    typedef struct { float x, y, z, size; DWORD diffuse; float u, v; } SV;
+    enum { Fvf = D3DFVF_XYZ | D3DFVF_PSIZE | D3DFVF_DIFFUSE | D3DFVF_TEX1 };
+    static const DWORD texels[4] = { 0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff };
+    static const SAMPLE s[] = { { 60, 60, 0xff0000 }, { 68, 60, 0x00ff00 }, { 60, 68, 0x0000ff }, { 68, 68, 0xffffff },
+                                { 50, 64, CLEAR_COLOR }, { 78, 64, CLEAR_COLOR },
+                                { 32, 32, 0xffff00 }, { 38, 32, CLEAR_COLOR }, { 32, 38, CLEAR_COLOR } };
+    const SV v[2] = { { 0.0f, 0.0f, 0.5f, 0.0625f, 0xffffffff, 0, 0 }, { -0.5f, 0.5f, 0.5f, 0.015625f, 0xffffff00, 0, 0 } };
+    IDirect3DTexture8 *t;
+    IDirect3DVertexBuffer8 *vb = NULL;
+    BYTE *p = NULL;
+    D3DMATRIX m;
+    HRESULT hr;
+    float f;
+    int i;
+    if (only && only != 105) return;
+    if (!offered) { printf("D8PIX sprites with their own sizes not offered\n"); return; }
+    t = texture2x2(texels);
+    if (!t) { printf("D8PIX case=vertex_sprite texture failed\n"); ++failures; return; }
+    hr = IDirect3DDevice8_CreateVertexBuffer(device, sizeof(v), D3DUSAGE_WRITEONLY | D3DUSAGE_POINTS, Fvf, D3DPOOL_DEFAULT, &vb);
+    if (SUCCEEDED(hr)) hr = IDirect3DVertexBuffer8_Lock(vb, 0, 0, &p, 0);
+    if (SUCCEEDED(hr)) { memcpy(p, v, sizeof(v)); IDirect3DVertexBuffer8_Unlock(vb); }
+    if (FAILED(hr)) { fail_hr("vertex_sprite", "create", hr); if (vb) IDirect3DVertexBuffer8_Release(vb); IDirect3DTexture8_Release(t); return; }
+    memset(&m, 0, sizeof(m));
+    m._11 = m._22 = m._33 = m._44 = 1.0f;
+    IDirect3DDevice8_SetTransform(device, D3DTS_WORLD, &m);
+    IDirect3DDevice8_SetTransform(device, D3DTS_VIEW, &m);
+    IDirect3DDevice8_SetTransform(device, D3DTS_PROJECTION, &m);
+    IDirect3DDevice8_SetRenderState(device, D3DRS_LIGHTING, FALSE);
+    if (begin("vertex_sprite")) {
+        IDirect3DDevice8_SetTextureStageState(device, 0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+        IDirect3DDevice8_SetTextureStageState(device, 0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+        IDirect3DDevice8_SetTextureStageState(device, 0, D3DTSS_MAGFILTER, D3DTEXF_POINT);
+        IDirect3DDevice8_SetTextureStageState(device, 0, D3DTSS_MINFILTER, D3DTEXF_POINT);
+        IDirect3DDevice8_SetTextureStageState(device, 0, D3DTSS_MIPFILTER, D3DTEXF_NONE);
+        f = 2.0f;
+        IDirect3DDevice8_SetRenderState(device, D3DRS_POINTSIZE, *(DWORD *)&f);
+        IDirect3DDevice8_SetRenderState(device, D3DRS_POINTSPRITEENABLE, TRUE);
+        IDirect3DDevice8_SetRenderState(device, D3DRS_POINTSCALEENABLE, TRUE);
+        f = 0.0f;
+        IDirect3DDevice8_SetRenderState(device, D3DRS_POINTSCALE_A, *(DWORD *)&f);
+        IDirect3DDevice8_SetRenderState(device, D3DRS_POINTSCALE_B, *(DWORD *)&f);
+        f = 1.0f;
+        IDirect3DDevice8_SetRenderState(device, D3DRS_POINTSCALE_C, *(DWORD *)&f);
+        IDirect3DDevice8_SetVertexShader(device, Fvf);
+        IDirect3DDevice8_SetStreamSource(device, 0, vb, sizeof(v[0]));
+        for (i = 0; i < 2 && SUCCEEDED(hr); ++i) {
+            IDirect3DDevice8_SetTexture(device, 0, i ? NULL : (IDirect3DBaseTexture8 *)t);
+            IDirect3DDevice8_SetTextureStageState(device, 0, D3DTSS_COLOROP, i ? D3DTOP_SELECTARG2 : D3DTOP_MODULATE);
+            hr = IDirect3DDevice8_DrawPrimitive(device, D3DPT_POINTLIST, i, 1);
+        }
+        IDirect3DDevice8_SetTexture(device, 0, NULL);
+        IDirect3DDevice8_SetStreamSource(device, 0, NULL, 0);
+        IDirect3DDevice8_SetTextureStageState(device, 0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+        IDirect3DDevice8_SetTextureStageState(device, 0, D3DTSS_COLORARG2, D3DTA_CURRENT);
+        IDirect3DDevice8_SetRenderState(device, D3DRS_POINTSPRITEENABLE, FALSE);
+        IDirect3DDevice8_SetRenderState(device, D3DRS_POINTSCALEENABLE, FALSE);
+        f = 1.0f;
+        IDirect3DDevice8_SetRenderState(device, D3DRS_POINTSIZE, *(DWORD *)&f);
+        IDirect3DDevice8_SetRenderState(device, D3DRS_POINTSCALE_A, *(DWORD *)&f);
+        f = 0.0f;
+        IDirect3DDevice8_SetRenderState(device, D3DRS_POINTSCALE_C, *(DWORD *)&f);
+        if (FAILED(hr)) { fail_hr("vertex_sprite", "draw", hr); IDirect3DDevice8_EndScene(device); }
+        else check("vertex_sprite", s, 9);
+    }
+    IDirect3DVertexBuffer8_Release(vb);
+    IDirect3DTexture8_Release(t);
+}
+
 int main(int argc, char **argv)
 {
     IDirect3D8 *(WINAPI *create)(UINT);
@@ -1839,6 +1913,7 @@ int main(int argc, char **argv)
     if (caps.PixelShaderVersion >= D3DPS_VERSION(1, 4)) ps14_cases(only);
     stages8_case(only, caps.MaxTextureBlendStages >= 8 && caps.MaxSimultaneousTextures >= 8);
     rhw_texgen_cases(only);
+    vertex_sprite_case(only, caps.MaxPointSize >= 16.0f && flags == D3DCREATE_HARDWARE_VERTEXPROCESSING);
     IDirect3DDevice8_Release(device);
     IDirect3D8_Release(d3d);
     DestroyWindow(window);
