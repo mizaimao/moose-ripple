@@ -157,6 +157,10 @@ static void back_buffer_frames(IDirect3DDevice9 *device, const D3DDISPLAYMODE *m
 {
     static const DWORD colors[4] = { 0xff208040, 0xff803060, 0xff40a0c0, 0xffc0c020 };
     int frame;
+    /* The pointer's tip on the screen centre, where the reads look (it must not be in the frame;
+     * issue 272). */
+    SetCursorPos(mode->Width / 2, mode->Height / 2);
+    Sleep(100);
     for (frame = 0; frame < 4; ++frame) {
         IDirect3DSurface9 *target = NULL, *copy = NULL;
         D3DLOCKED_RECT r;
@@ -168,15 +172,19 @@ static void back_buffer_frames(IDirect3DDevice9 *device, const D3DDISPLAYMODE *m
         if (SUCCEEDED(hr)) hr = IDirect3DDevice9_GetRenderTargetData(device, target, copy);
         if (SUCCEEDED(hr)) hr = IDirect3DSurface9_LockRect(copy, &r, NULL, D3DLOCK_READONLY);
         if (SUCCEEDED(hr)) {
-            /* A quarter in from a corner: the pointer starts at the centre (centre= shows it). */
-            got = ((const DWORD *)((const BYTE *)r.pBits + (mode->Height / 4) * r.Pitch))[mode->Width / 4] & 0xffffff;
-            centre = ((const DWORD *)((const BYTE *)r.pBits + (mode->Height / 2) * r.Pitch))[mode->Width / 2] & 0xffffff;
+            /* The centre (the pointer's tip), and a pixel inside the arrow (centre=). */
+            got = ((const DWORD *)((const BYTE *)r.pBits + (mode->Height / 2) * r.Pitch))[mode->Width / 2] & 0xffffff;
+            centre = ((const DWORD *)((const BYTE *)r.pBits + (mode->Height / 2 + 6) * r.Pitch))[mode->Width / 2 + 2] &
+                     0xffffff;
             IDirect3DSurface9_UnlockRect(copy);
         }
         printf("D9FS case=%s back_buffer_frame=%d hr=%08lx got=%06lx centre=%06lx want=%06lx %s\n", name, frame,
                (unsigned long)hr, (unsigned long)got, (unsigned long)centre, (unsigned long)(colors[frame] & 0xffffff),
-               SUCCEEDED(hr) && near_rgb(got, colors[frame] & 0xffffff) ? "ok" : "WRONG");
-        if (SUCCEEDED(hr) && near_rgb(got, colors[frame] & 0xffffff)) ++passes; else ++failures;
+               SUCCEEDED(hr) && near_rgb(got, colors[frame] & 0xffffff) && near_rgb(centre, colors[frame] & 0xffffff) ?
+               "ok" : "WRONG");
+        if (SUCCEEDED(hr) && near_rgb(got, colors[frame] & 0xffffff) && near_rgb(centre, colors[frame] & 0xffffff))
+            ++passes;
+        else ++failures;
         if (copy) IDirect3DSurface9_Release(copy);
         if (target) IDirect3DSurface9_Release(target);
         IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL);
