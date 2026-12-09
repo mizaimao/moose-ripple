@@ -797,6 +797,7 @@ static BOOLEAN start_io(PVOID ext, PVIDEO_REQUEST_PACKET r)
     case IOCTL_RB2K_DD_PRESENT:
     case IOCTL_RB2K_DD_PAGE_COPY:
     case IOCTL_RB2K_DD_UNIFORM:
+    case IOCTL_RB2K_DD_ALIVE:
         status = rb_gpu_surface_io(&a->gpu, r);
         break;
     case IOCTL_RB2K_RVD:

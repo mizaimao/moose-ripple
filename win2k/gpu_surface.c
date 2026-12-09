@@ -762,7 +762,8 @@ static VP_STATUS buffer_request(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
         ++gpu->d7Profile.buffersFreed;
         /* A stream arena's host buffer is kept for the next arena: no request to the host, and
          * the open frame, which may draw from it, is not ended for it. */
-        for (i = 0; b->stream && !gpu->noKeptBuffers && i < RB2K_D8_KEPT; ++i) {
+        /* Not once the program's images have gone (issue 457): nothing would take it again. */
+        for (i = 0; b->stream && !gpu->noKeptBuffers && gpu->imageCount && i < RB2K_D8_KEPT; ++i) {
             if (gpu->kept[i].buffer.id) continue;
             gpu->kept[i].buffer = *b;
             gpu->kept[i].buffer.handle = 0;
@@ -1108,6 +1109,15 @@ static VP_STATUS image_request(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
              * starts a new stretch of the frame pacing counts. */
             if (gpu->imageCount == 1) gpu->d7Profile.paceLast = 0;
             if (!--gpu->imageCount && !rb_gpu_held(gpu)) return rb_gpu_stop(gpu);
+            /* With the desktop in guest memory the transport stays up after the last image, so the
+             * stream arenas kept for the next arena would outlive the program on the host (two of
+             * 8 MB after 3DMark03, issue 457): they go with it. */
+            if (!gpu->imageCount) {
+                ULONG k;
+                for (k = 0; k < RB2K_D8_KEPT; ++k)
+                    if (gpu->kept[k].buffer.id && !rb_gpu_buffer_free(gpu, &result, &gpu->kept[k].buffer, FALSE))
+                        return command_error(gpu, &result);
+            }
         }
         break;
     default:
@@ -1275,9 +1285,58 @@ static VP_STATUS cube_sync(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
     return NO_ERROR;
 }
 
+/* Issue 457: everything the miniport keeps on the host, counted from its tables. */
+static void alive(const RB2K_GPU *gpu, RB2K_DD_ALIVE *a)
+{
+    ULONG i, k;
+    VideoPortZeroMemory(a, sizeof(*a));
+    a->images = gpu->imageCount;
+    for (i = 0; i < RB2K_DD_SLOTS; ++i) {
+        const RB2K_IMAGE *m = &gpu->images[i];
+        if (!m->id) continue;
+        ++a->imageSlots;
+        a->imageBytes += m->width * m->height * (m->depth16 && !m->stencil8 ? 2 : 4);
+        a->ffKeys += m->d7.ffUsed;
+        for (k = 0; k < RB2K_D8_PROGRAMS / 32; ++k) {
+            ULONG bits = m->d7.elementsMade[k];
+            while (bits) { bits &= bits - 1; ++a->elementSets; }
+        }
+    }
+    a->textures = gpu->textureCount;
+    a->textureBytes = gpu->textureBytes;
+    a->textureBudget = gpu->textureBudget;
+    for (i = 0; i < RB2K_D7_TEXTURES; ++i) {
+        if (!gpu->textures[i].id) continue;
+        ++a->textureSlots;
+        for (k = 0; k < RB2K_SLOT_WORDS; ++k) {
+            ULONG bits = gpu->textures[i].attached[k];
+            while (bits) { bits &= bits - 1; ++a->textureAttachments; }
+        }
+    }
+    for (i = 0; i < RB2K_D8_PROGRAMS; ++i)
+        if (gpu->programs[i].id) { ++a->programs; a->programBytes += gpu->programs[i].bytes; }
+    for (i = 0; i < RB2K_D8_BUFFERS; ++i)
+        if (gpu->buffers[i].id) { ++a->buffers; a->bufferBytes += gpu->buffers[i].bytes; }
+    for (i = 0; i < RB2K_D8_KEPT; ++i)
+        if (gpu->kept[i].buffer.id) { ++a->keptBuffers; a->keptBytes += gpu->kept[i].buffer.bytes; }
+    for (i = 0; i < RB2K_D9_QUERIES; ++i) if (gpu->queries[i].resource) ++a->queries;
+    a->rvdContexts = gpu->rvdContexts;
+    a->memoryResource = gpu->memoryResource;
+    a->nextId = gpu->nextId;
+}
+
 VP_STATUS rb_gpu_surface_io(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)
 {
     VP_STATUS status;
+    if (packet->IoControlCode == IOCTL_RB2K_DD_ALIVE) {
+        if (packet->InputBufferLength || packet->OutputBufferLength != sizeof(RB2K_DD_ALIVE))
+            return ERROR_INVALID_PARAMETER;
+        if (VideoPortInterlockedExchange(&gpu->busy, 1)) return ERROR_BUSY;
+        alive(gpu, packet->OutputBuffer);
+        packet->StatusBlock->Information = sizeof(RB2K_DD_ALIVE);
+        VideoPortInterlockedExchange(&gpu->busy, 0);
+        return NO_ERROR;
+    }
     if (VideoPortInterlockedExchange(&gpu->busy, 1)) return ERROR_BUSY;
     if (packet->IoControlCode == IOCTL_RB2K_D3D7_FLIGHT || packet->IoControlCode == IOCTL_RB2K_D3D7_COMPLETED) {
         status = rb_gpu_poll_scenes(gpu);

@@ -299,6 +299,7 @@ ULONG DrvEscape(SURFOBJ *surface, ULONG code, ULONG inSize, PVOID in,
         return in && inSize == sizeof(ULONG) && (*(ULONG *)in == RB2K_GPU_ESCAPE ||
                    *(ULONG *)in == RB2K_CURSOR_ESCAPE || *(ULONG *)in == RB2K_CURSOR_SOURCE_ESCAPE ||
                    *(ULONG *)in == RB2K_DD_STATS_ESCAPE || *(ULONG *)in == RB2K_DD_SCANOUT_ESCAPE ||
+                   *(ULONG *)in == RB2K_DD_ALIVE_ESCAPE ||
                    *(ULONG *)in == OPENGL_GETINFO || *(ULONG *)in == RB2K_RVD_ESCAPE ||
                    *(ULONG *)in == RB2K_RVD_STATS_ESCAPE || *(ULONG *)in == RB2K_GL_PRESENT_ESCAPE ||
                    *(ULONG *)in == RB2K_GL_STATS_ESCAPE || *(ULONG *)in == RB2K_GL_TIMING_ESCAPE ||
@@ -362,6 +363,10 @@ ULONG DrvEscape(SURFOBJ *surface, ULONG code, ULONG inSize, PVOID in,
 #if RB2K_DEVCHECKS
     if (code == RB2K_D3D7_SKIPS_ESCAPE) return rb_d7_skips(display, outSize, out);
 #endif
+    if (code == RB2K_DD_ALIVE_ESCAPE)
+        return outSize == sizeof(RB2K_DD_ALIVE) &&
+               !EngDeviceIoControl(display->miniport, IOCTL_RB2K_DD_ALIVE,
+                                   NULL, 0, out, outSize, &returned) && returned == outSize;
     if (code == RB2K_DD_SCANOUT_ESCAPE)
         return outSize == sizeof(RB2K_DD_FLIP_INFO) &&
                !EngDeviceIoControl(display->miniport, IOCTL_RB2K_DD_FLIP_INFO,

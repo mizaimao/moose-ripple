@@ -64,6 +64,20 @@
 /* As a present, into the page it names, now: neither paced nor shown (a lock of a full-screen
  * chain's surface wants what Direct3D drew into its image; issue 327). */
 #define IOCTL_RB2K_DD_PAGE_COPY RB2K_DD_IOCTL(0x930)
+/* What the miniport holds on the host right now (issue 457: does a program leave anything
+ * behind?). No input; RB2K_DD_ALIVE out. Also the display escape RB2K_DD_ALIVE_ESCAPE. */
+#define IOCTL_RB2K_DD_ALIVE RB2K_DD_IOCTL(0x931)
+#define RB2K_DD_ALIVE_ESCAPE 0x52420025
+typedef struct {
+    ULONG images, imageSlots, imageBytes;    /* DirectDraw images (each a colour or depth context): the count kept, slots with an id, their pixels' bytes */
+    ULONG textures, textureSlots, textureBytes, textureBudget;  /* Direct3D textures: count kept, slots with an id, bytes against the budget */
+    ULONG textureAttachments;                /* texture-to-context attachments, summed */
+    ULONG programs, programBytes;            /* Direct3D 8/9 shader programs (TGSI text in pool memory) */
+    ULONG buffers, bufferBytes, keptBuffers, keptBytes;   /* host vertex/index buffers, and freed arenas kept */
+    ULONG queries;                           /* occlusion query slots with a host resource */
+    ULONG rvdContexts, memoryResource, nextId;   /* OpenGL contexts; the desktop's resource; the next host resource id */
+    ULONG ffKeys, elementSets;               /* fixed-function shaders and host-buffer vertex elements made, over all contexts */
+} RB2K_DD_ALIVE;
 #define IOCTL_RB2K_DD_UNIFORM RB2K_DD_IOCTL(0x909)
 #define IOCTL_RB2K_DD_FLIP_INFO RB2K_DD_IOCTL(0x90a)
 #define IOCTL_RB2K_DD_FLIP      RB2K_DD_IOCTL(0x90b)

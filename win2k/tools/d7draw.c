@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "rb2kd3d7.h"
+#include "ddsurface.h"
 
 static int report(void);
 
@@ -66,8 +67,26 @@ static int watch(const char *file, int seconds)
     return 0;
 }
 
+/* "alive [label]": what the miniport keeps on the host now (issue 457), one D7ALIVE line. */
+static int alive(const char *label)
+{
+    RB2K_DD_ALIVE a;
+    HDC dc = GetDC(NULL);
+    int ok = dc && ExtEscape(dc, RB2K_DD_ALIVE_ESCAPE, 0, NULL, sizeof(a), (LPSTR)&a) > 0;
+    if (dc) ReleaseDC(NULL, dc);
+    if (!ok) { printf("D7ALIVE %s unavailable\n", label); return 1; }
+    printf("D7ALIVE %s images=%lu image_slots=%lu image_bytes=%lu textures=%lu texture_slots=%lu texture_bytes=%lu "
+           "budget=%lu attachments=%lu programs=%lu program_bytes=%lu buffers=%lu buffer_bytes=%lu kept=%lu "
+           "kept_bytes=%lu queries=%lu gl_contexts=%lu desktop=%lu next_id=%lu ff_keys=%lu element_sets=%lu\n", label,
+           a.images, a.imageSlots, a.imageBytes, a.textures, a.textureSlots, a.textureBytes, a.textureBudget,
+           a.textureAttachments, a.programs, a.programBytes, a.buffers, a.bufferBytes, a.keptBuffers, a.keptBytes,
+           a.queries, a.rvdContexts, a.memoryResource, a.nextId, a.ffKeys, a.elementSets);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc >= 2 && !strcmp(argv[1], "alive")) return alive(argc >= 3 ? argv[2] : "now");
     if (argc == 4 && !strcmp(argv[1], "-watch")) return watch(argv[2], atoi(argv[3]));
     return report();
 }
