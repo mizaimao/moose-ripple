@@ -78,8 +78,11 @@ static BOOL color_at(SURFOBJ *color, XLATEOBJ *xlate, LONG x, LONG y, ULONG *rgb
     return TRUE;
 }
 
-/* GDI and the display cursor use premultiplied BGRA. An XOR against
- * the desktop has no representation on an independent alpha plane. */
+/* GDI and the display cursor use premultiplied BGRA. An XOR against the desktop has no
+ * representation on an independent alpha plane: an inverting pixel is drawn black, and the
+ * transparent pixels next to it white, so that the shape (XP's I-beam is all inverting pixels)
+ * shows on dark and light ground alike. */
+#define RB2K_CURSOR_INVERTING 0x00000001UL   /* a marker below any opaque pixel's value */
 static ULONG convert(RB2K_CURSOR_SHAPE *shape, SURFOBJ *mask, SURFOBJ *color, XLATEOBJ *xlate,
                      LONG hotX, LONG hotY, FLONG flags)
 {
@@ -114,12 +117,20 @@ static ULONG convert(RB2K_CURSOR_SHAPE *shape, SURFOBJ *mask, SURFOBJ *color, XL
             ULONG rgb;
             if (!color) rgb = bit(row_at(mask, y+h), x) ? 0xffffff : 0;
             else if (!color_at(color, xlate, x, y, &rgb)) return RB2K_CURSOR_XLATE;
-            if (bit(row_at(mask, y), x)) {
-                if (rgb) return RB2K_CURSOR_INVERT;
-                pixel = 0;
-            } else pixel = 0xff000000UL | rgb;
+            if (bit(row_at(mask, y), x)) pixel = rgb ? RB2K_CURSOR_INVERTING : 0;
+            else pixel = 0xff000000UL | rgb;
         }
         shape->pixels[y*RB2K_CURSOR_EDGE+x] = pixel;
+    }
+    for (y = 0; y < h; ++y) for (x = 0; x < w; ++x) {
+        ULONG *p = &shape->pixels[y*RB2K_CURSOR_EDGE+x];
+        LONG nx, ny;
+        if (*p != RB2K_CURSOR_INVERTING) continue;
+        *p = 0xff000000UL;
+        ++shape->info.inverts;
+        for (ny = y - 1; ny <= y + 1; ++ny) for (nx = x - 1; nx <= x + 1; ++nx)
+            if (nx >= 0 && ny >= 0 && nx < w && ny < h && !shape->pixels[ny*RB2K_CURSOR_EDGE+nx])
+                shape->pixels[ny*RB2K_CURSOR_EDGE+nx] = 0xffffffffUL;
     }
     return (ULONG)-1;
 }
