@@ -280,6 +280,9 @@ ripple_cgl_take_over(void *gc, struct ripple_cgl_context *ctx, bool cgls_only)
        * there), put ours in front, and leave the first word gc: cgls passes it to GLEngine. */
       void **back = *(void ***)((uint8_t *)gc + GC_BACK_DISPATCH);
       Dl_info dli;
+      /* -4 also in a PowerPC program under Rosetta (issue 311): there GLEngine's tables are in
+       * Rosetta's own memory and hold the translated side's entries, not native functions, so
+       * there is no place for ours. */
       if (cgl->rend != gc)
          return -4;
       if (!back)

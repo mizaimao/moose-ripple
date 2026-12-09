@@ -63,10 +63,35 @@ static bool cgs_ok;
 FILE *ripple_gld_dbg_file(void);   /* ripple_gl_target.c */
 #define DBG(...) do { FILE *df_ = ripple_gld_dbg_file(); if (df_) fprintf(df_, "RippleGLDriver: " __VA_ARGS__); } while (0)
 
+/* A PowerPC program under Rosetta (issue 311): its CoreGraphics is the translated PowerPC one,
+ * and the native side, where this bundle runs, has no CoreGraphics at all. Rosetta loads a
+ * native ApplicationServices of its own instead, which carries the window calls a GL renderer
+ * makes (the CGS ones below, on the program's own connection), but not into the global
+ * namespace: dlsym(RTLD_DEFAULT) doesn't see it, a handle to it does. Only taken when Rosetta
+ * has loaded it already; a native program never loads it. */
+#define ROSETTA_APPSERVICES "/usr/libexec/oah/Shims/ApplicationServices.framework/Versions/A/ApplicationServices"
+static void *rosetta_cg;
+
+static void *
+cg_lookup(const char *name)
+{
+   void *fn = dlsym(RTLD_DEFAULT, name);
+   if (!fn && rosetta_cg)
+      fn = dlsym(rosetta_cg, name);
+   return fn;
+}
+
+bool
+gld_window_under_rosetta(void)
+{
+   return rosetta_cg != NULL;
+}
+
 __attribute__((constructor)) static void
 gld_window_init(void)
 {
-#define LOOK(name) (*(void **)&cgs.name = dlsym(RTLD_DEFAULT, "CGS" #name))
+   rosetta_cg = dlopen(ROSETTA_APPSERVICES, RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
+#define LOOK(name) (*(void **)&cgs.name = cg_lookup("CGS" #name))
    cgs_ok = LOOK(GetSurfaceBounds) && LOOK(NewRegionWithRect) && LOOK(ReleaseRegion) &&
             LOOK(NewWindow) && LOOK(SetWindowDepth) && LOOK(BindSurface) &&
             LOOK(LockWindowBits) && LOOK(UnlockWindowBits) &&
@@ -76,6 +101,8 @@ gld_window_init(void)
    LOOK(SetWindowColorSpace);
 #undef LOOK
    *(void **)&main_display_id = dlsym(RTLD_DEFAULT, "CGMainDisplayID");
+   if (rosetta_cg)
+      DBG("window: under Rosetta; window calls %s\n", cgs_ok ? "found in its shim" : "missing");
 }
 
 struct gld_window {

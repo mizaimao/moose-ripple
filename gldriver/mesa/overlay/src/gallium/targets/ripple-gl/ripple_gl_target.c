@@ -1054,12 +1054,36 @@ main_display_size(unsigned *width, unsigned *height)
       wide = (size_t (*)(uint32_t))dlsym(RTLD_DEFAULT, "CGDisplayPixelsWide");
       high = (size_t (*)(uint32_t))dlsym(RTLD_DEFAULT, "CGDisplayPixelsHigh");
    }
-   if (!main_id || !wide || !high)
-      return false;
-   uint32_t id = main_id();
-   *width = (unsigned)wide(id);
-   *height = (unsigned)high(id);
-   return *width && *height;
+   if (main_id && wide && high) {
+      uint32_t id = main_id();
+      *width = (unsigned)wide(id);
+      *height = (unsigned)high(id);
+      if (*width && *height)
+         return true;
+   }
+   /* No native CoreGraphics (a PowerPC program under Rosetta, issue 311): the size our
+    * framebuffer gives for its current mode, which follows every mode change. */
+   bool ok = false;
+   io_service_t fb = IOServiceGetMatchingService(kIOMasterPortDefault,
+                                                 IOServiceMatching("RippleFramebuffer"));
+   if (fb) {
+      CFTypeRef wv = IORegistryEntryCreateCFProperty(fb, CFSTR("RippleScreenWidth"), kCFAllocatorDefault, 0);
+      CFTypeRef hv = IORegistryEntryCreateCFProperty(fb, CFSTR("RippleScreenHeight"), kCFAllocatorDefault, 0);
+      int wi = 0, hi = 0;
+      if (wv && hv && CFGetTypeID(wv) == CFNumberGetTypeID() && CFGetTypeID(hv) == CFNumberGetTypeID() &&
+          CFNumberGetValue(wv, kCFNumberIntType, &wi) && CFNumberGetValue(hv, kCFNumberIntType, &hi) &&
+          wi > 0 && hi > 0) {
+         *width = (unsigned)wi;
+         *height = (unsigned)hi;
+         ok = true;
+      }
+      if (wv)
+         CFRelease(wv);
+      if (hv)
+         CFRelease(hv);
+      IOObjectRelease(fb);
+   }
+   return ok;
 }
 
 /* Full screen (CGLSetFullScreen, after the program has captured the display and usually set
