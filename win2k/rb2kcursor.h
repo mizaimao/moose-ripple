@@ -14,6 +14,7 @@ typedef struct {
     ULONG op, kind, owner;
     LONG x, y;
     ULONG hotX, hotY, width, height;
+    ULONG inverts;                    /* SET: inverting pixels drawn black with a white edge */
 } RB2K_CURSOR_REQUEST;
 typedef struct {
     RB2K_CURSOR_REQUEST info;
@@ -25,6 +26,7 @@ typedef struct {
 } RB2K_CURSOR_REJECTION;
 typedef struct { RB2K_CURSOR_REQUEST info; RB2K_CURSOR_REJECTION why; } RB2K_CURSOR_DECLINE;
 typedef struct {
+    /* inverted: shapes accepted with inverting pixels (drawn black with a white edge) */
     ULONG enabled, accepted[RB2K_CURSOR_TYPES], declined, inverted, failed;
     ULONG transfers, updates, moves, hides, restores;
     ULONG width, height, hotX, hotY, hash, visible;

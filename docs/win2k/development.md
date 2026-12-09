@@ -1034,15 +1034,23 @@ writes new colours twice to 13×17, 64×64 and 65×1 rectangles in its own
 window and reads both ends and the neighbouring pixel after each write.
 `rvdstat.exe` reports the numbers of inline rectangles and submissions.
 
-The independent adapter setting `RippleHardwareCursor=1` enables the
-virtio cursor queue in 32-bit modes. The display driver translates GDI's
+The adapter setting `RippleHardwareCursor` (1 by default since issue 272)
+enables the virtio cursor queue in 32-bit modes. The display driver translates GDI's
 AND/XOR shape or premultiplied BGRA image into a padded 64×64 resource.
 A fenced upload completes before the cursor queue selects it. Mouse
-movement uses the existing resource. GDI draws a shape that inverts
-whatever lies underneath. [Windows pointer callbacks](https://learn.microsoft.com/en-us/windows/win32/api/winddi/nf-winddi-drvsetpointershape) · [Virtio GPU cursor protocol](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html) · [SPICE cursor pixel format](https://www.spice-space.org/spice-protocol.html)
+movement uses the existing resource. A pixel that inverts whatever lies
+underneath is drawn black, and the transparent pixels around it white
+(so the I-beam shows on dark and light ground); the pointer stays on the
+cursor plane and out of the frame, where a full-screen Direct3D back
+buffer read used to find it (issue 327). [Windows pointer callbacks](https://learn.microsoft.com/en-us/windows/win32/api/winddi/nf-winddi-drvsetpointershape) · [Virtio GPU cursor protocol](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html) · [SPICE cursor pixel format](https://www.spice-space.org/spice-protocol.html)
 
 `cursorqa.exe` checks the monochrome mask, hotspot, movement, hiding and
-inversion fallback. For alpha pointers it alternates two known hotspot
+the black-and-white form of an inverting pixel (by the checksum of the
+submitted image). `cursorqa.exe shapes` shows Windows' arrow, I-beam,
+hourglass, app-starting pointer and the animated `hourglas.ani` in turn
+over its own window, with `CURSORQA SHAPE` lines naming the place, for
+pictures from the host (`vncgrab.py -c` gets the host's pointer image);
+the animated one must change its image at least three times in 4 s. For alpha pointers it alternates two known hotspot
 colours and returns to the first. Windows can expand the application's
 bitmap and move its hotspot when adding a shadow. The probe asks the
 display driver to checksum the next alpha bitmap Windows supplies, with

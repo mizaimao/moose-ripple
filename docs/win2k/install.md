@@ -175,9 +175,10 @@ change.
 | `RippleD3D9Occlusion` | 1 | Direct3D 9 occlusion queries, counted by the host GPU (with `RippleD3D9` 1); 0 leaves them out |
 | `RippleD3D7EarlyWords` | 2048 | a frame's draw commands go to the host ahead of the frame's end once this many command words have gathered and the host is idle; 0 sends them only at the end |
 | `RipplePresentIntervalMs` | 17 (16.67) | a fullscreen Direct3D program on the default desktop puts one frame on the screen per this many milliseconds, 60 a second (the frames between are drawn but not copied to the screen); 0 copies every frame |
+| `RippleHardwareCursor` | 1 | in 32-bit modes the pointer goes on virtio's cursor queue and the host draws it, off the guest's picture (a full-screen read back never sees it); inverting pointers such as the I-beam are drawn black with a white edge; 0 lets Windows draw the pointer into the picture |
 | `RippleTextureMB` | 256 | host memory for Direct3D textures, in megabytes (16 to 1024); past it the textures drawn longest ago are freed and uploaded again when next drawn |
 
-`RippleHardwareCursor`, `RippleGpuDesktop`, `RippleDirectDrawGpuSurfaces`,
+`RippleGpuDesktop`, `RippleDirectDrawGpuSurfaces`,
 `RippleD3D7WaitCurrent`, `RippleStallWait`, `RippleFrameMarks`, `RippleDrawsByCopy`,
 `RippleTlPacked`, `RippleDepthMoveWait` and `RippleD3D7EarlyIdleOnly` are for tests and stay 0.
 
