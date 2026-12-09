@@ -152,7 +152,8 @@ many pixels.
   OpenArena's timedemo runs at 7.8-7.9 frames/s (three runs, 8 December 2026). No screen
   captures were written during those OpenArena runs, so their picture was not checked.
 - Video: Snow Leopard's Welcome movie (H.264, 1008x630, 24 frames/s) plays at its full
-  24 frames/s in QuickTime Player with moose-ripple, on the Proxmox host and in UTM. With
+  24 frames/s in QuickTime Player with moose-ripple, on the Proxmox host and in UTM (release
+  0.6.3 on the Proxmox host: 24.0 frames/s in every 5 s of three plays, 8 December 2026). With
   software rendering the same UTM guest gets about a tenth of the pixels to the screen (2.4
   against 22.9 screens per second on WindowServer's frame meter) at more CPU.
 - Core Image: 23 of the 24 filters tested give the same picture as software rendering, and 55
@@ -163,8 +164,17 @@ many pixels.
   9600 GT too, so those differences come from how a GPU computes them. Once a filter has
   been shown twice, a render of it is faster than in software rendering (31 ms against 37
   for the 24 filters together); its first two renders, where its programs are compiled, take
-  about twice as long as in software (314 ms against 148). Photo Booth's effects are
-  faster than in software.
+  about twice as long as in software (314 ms against 148). Release 0.6.3 measured the same on
+  8 December 2026: 31 ms against 37-40 for later renders, 320 ms against 150-164 for the first
+  two (488 against 169 in the first run after a boot). Photo Booth's effects are faster than in
+  software.
+- A two-hour run on the Proxmox host (release 0.6.3, 8 December 2026, `tools/soak/soak.sh`,
+  9 rounds of OpenArena at two sizes, Cinebench and gl-gears, on Proxmox's own display):
+  every round stayed in the same range (OpenArena 293-310 and 333-351 frames/s, Cinebench 37-40 with its picture check
+  passing, gl-gears 59.5), with no kernel driver errors, no frame over 100 ms and
+  WindowServer between 78 and 83 MB.
+- Sound: on the Proxmox host a sound reaches QEMU's audio output about 0.15 s after a
+  program plays it (10 trials, 8 December 2026).
 - In UTM on an Apple M1 Max the guest's Intel CPU is emulated, and that CPU is the
   limit there: gl-gears runs at about 56 frames/s and Real Racing 2's menu at 59, but
   a race makes about 30 frames/s, with the game's drawing thread using a whole emulated
