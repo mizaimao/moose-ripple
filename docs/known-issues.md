@@ -560,3 +560,43 @@ timed out", the other processor in Apple's USB interrupt handler). The guest's c
 it on and under 0.1 s with it off. It did run Cinebench faster on the Proxmox host (41 to 47
 frames/s against 38 to 39), but leave it off for Snow Leopard; the release's numbers were all
 measured without it. The Windows guests use it without this problem.
+
+**What triggers it, and which setting to use (2026-12-09).** Measured on a second host (Intel
+i9-10900K, the guest on its integrated UHD Graphics 630, Debian's QEMU 10.0, KVM, 4 virtual
+processors), with the OpenArena and Cinebench R11.5 runs. A loop in the guest on each virtual
+processor recorded the longest time it did not run.
+
+| Host | `slto_us` | Result | Longest stall of a virtual processor |
+|---|---|---|---|
+| idle, shader cache warm | none (250 ms) | no panic | 0.07 s |
+| all 20 host threads busy (stress-ng), cache warm | none | no panic | 0.11 s |
+| 60 busy threads on 20, cache warm | none | no panic | 0.12 s |
+| host GPU busy (stress-ng --gpu) and all threads busy, cache warm | none | no panic | 0.15 s |
+| idle, QEMU's shader cache off (`MESA_SHADER_CACHE_DISABLE=true`) | none | **panic**, 2 of 2 (73 and 116 s in) | 0.68 s (KVM trace) |
+| host GPU and all threads busy, cache off | none | **panic**, 1 of 1 (164 s in) | |
+| idle, cache off, 2 virtual processors | none | **panic**, 1 of 1 (131 s in) | |
+| idle, cache off, the host's APICv off | none | **panic**, 1 of 1 (132 s in) | |
+| idle, cache off | 2000000 | no panic, 2 of 2 | 1.42 s, 1.19 s |
+| host GPU and all threads busy, cache off | 2000000 | no panic, 1 of 1 | **3.54 s** |
+| host GPU and all threads busy, cache off | 4000000 | no panic, 2 of 2 | 3.83 s, 3.61 s |
+
+So the trigger is the host's GL driver compiling shaders: a program's first run on a host (or
+after the host's Mesa changed), when its shader cache has nothing for it. A busy host CPU alone
+did not come near the limit; a busy host GPU makes the compile stalls longer. Fewer virtual
+processors and APICv off did not help. A KVM trace of a panicking run showed where the
+unresponsive processor stood: 0.68 s in one write to the display device's notify register
+(our driver telling the device about new commands), waiting for QEMU while QEMU's main thread
+compiled; another processor waited 0.17 s in a read of the device's interrupt status. Any
+access to an emulated device can be caught the same way, so the driver can make these waits
+rarer but not end them.
+
+**Recommendation.** Use `slto_us=4000000` (about 4 s, close to the most the 32-bit value holds),
+also covering KI-5's snapshots: `install.sh` sets 2000000, which a busy host GPU went past. To
+raise it on an installed guest:
+
+```
+sudo nvram boot-args="$(nvram boot-args | sed -e 's/^boot-args[[:space:]]*//' -e 's/ *slto_us=[0-9]*//') slto_us=4000000"
+```
+
+and restart. On the host, keep Mesa's shader cache (the default) and avoid heavy GPU work beside
+the guest's 3D programs; even 4 s left little margin with the host GPU fully loaded.

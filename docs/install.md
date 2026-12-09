@@ -347,7 +347,7 @@ The boot flags:
 | `ripple_gl=1` | OpenGL through moose-ripple. Without it the kext only drives the display (any resolution, no 3D). |
 | `ripple_qe=1` | Quartz Extreme. Needs `ripple_gl=1`. |
 | `-v` | text instead of the grey Apple screen while booting. Optional. |
-| `slto_us=2000000` | gives the guest's processors 2 s instead of 250 ms to answer each other, so a busy host can't panic the guest ([KI-22](known-issues.md)). `install.sh` sets it and keeps a larger value. Use `slto_us=4000000` if you take snapshots of the running VM ([KI-5](known-issues.md)). |
+| `slto_us=2000000` | gives the guest's processors 2 s instead of 250 ms to answer each other, so a busy host can't panic the guest ([KI-22](known-issues.md)). `install.sh` sets it and keeps a larger value. We recommend `slto_us=4000000`: a host GPU busy compiling shaders held a processor for up to 3.8 s in our tests, and it also covers snapshots of the running VM ([KI-22](known-issues.md), [KI-5](known-issues.md)). |
 | `ripple_hwcursor=1` | optional: the pointer as a hardware cursor. QEMU's own window then draws it without lag; VNC consoles draw their own. |
 
 The flags are kept in the VM's UEFI variables (Proxmox's efidisk, or the VARS file with plain
