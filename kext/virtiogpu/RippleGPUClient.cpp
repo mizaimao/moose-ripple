@@ -52,11 +52,8 @@ void RippleGPUClient::destroyBuffer(Buffer &b)
             return;
         }
     }
-    // Never leave a buffer that is going away on the display, whatever fShown says, and let a
-    // screen copy that read it before that finish first (the host refuses the copy's context
-    // for good if its buffer is gone).
+    // Never leave a buffer that is going away on the display, whatever fShown says.
     fAccel->framebuffer()->releaseResource(b.handle);
-    fAccel->waitKernelCopies();
     bool detached = fDev->detachBacking(b.handle);
     bool gone = fDev->resourceUnref(b.handle);      // also drops it from any context
     if (b.mem) {

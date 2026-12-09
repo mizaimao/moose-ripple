@@ -75,9 +75,6 @@ public:
     // named it, and the host refused that context for good (every later screenshot black).
     uint32_t lockKernelContext();
     void unlockKernelContext();
-    // Waits until no copy in the kernel's context is under way. A buffer that is going
-    // away calls it after leaving the display and before it is destroyed.
-    void waitKernelCopies();
     void addSurface(OSObject *s);
     void removeSurface(OSObject *s);
     // Describe surface `id` for task `asker` (backing address only for its owner).

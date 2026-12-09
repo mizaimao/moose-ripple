@@ -120,15 +120,6 @@ void RippleAccelerator::unlockKernelContext()
     IOLockUnlock(fKernelContextLock);
 }
 
-// Called by a GPU connection (its fLock held, above this one) for a buffer that has left the
-// display: a copy that read the screen before that holds this lock until it is done, and one
-// that starts later sees the new screen.
-void RippleAccelerator::waitKernelCopies()
-{
-    IOLockLock(fKernelContextLock);
-    IOLockUnlock(fKernelContextLock);
-}
-
 void RippleAccelerator::stop(IOService *provider)
 {
     if (fSurfaces) {

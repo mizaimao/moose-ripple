@@ -734,7 +734,10 @@ void RippleSurfaceClient::fetchFrame()
 // context. Only with a GPU buffer on the display, and only for the first lock of a new surface
 // (a backing that changes later, as in a resize, belongs to a window that draws for itself).
 // Called with fLock held. The whole copy runs with the kernel context locked, and the screen
-// is read under that lock: see lockKernelContext and waitKernelCopies.
+// is read under that lock (lockKernelContext): two copies at once made the host refuse the
+// context. Still open: a program that destroys the buffer on the screen during a copy (about
+// 10 ms) makes the copy name a buffer that is gone. Making destroyBuffer wait for copies closed
+// that, but cost screen captures during full-screen OpenArena (12 of 52 boots), cause unknown.
 void RippleSurfaceClient::fetchScreen()
 {
     if (!fClientMem || fRowBytes != fBufWidth * 4 || fOriginX < 0 || fOriginY < 0)
