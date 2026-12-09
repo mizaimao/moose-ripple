@@ -170,9 +170,9 @@ many pixels.
   software.
 - A two-hour run on the Proxmox host (release 0.6.3, 8 December 2026, `tools/soak/soak.sh`,
   9 rounds of OpenArena at two sizes, Cinebench and gl-gears, on Proxmox's own display):
-  every round stayed in the same range (OpenArena 293-310 and 333-351 frames/s, Cinebench 37-40 with its picture check
-  passing, gl-gears 59.5), with no kernel driver errors, no frame over 100 ms and
-  WindowServer between 78 and 83 MB.
+  every round stayed in the same range (OpenArena 293-310 and 333-351 frames/s, Cinebench
+  37-40 with its picture check passing, gl-gears 59.5), with no kernel driver errors, no frame
+  over 100 ms and WindowServer between 78 and 83 MB.
 - Sound: on the Proxmox host a sound reaches QEMU's audio output about 0.15 s after a
   program plays it (10 trials, 8 December 2026).
 - In UTM on an Apple M1 Max the guest's Intel CPU is emulated, and that CPU is the
