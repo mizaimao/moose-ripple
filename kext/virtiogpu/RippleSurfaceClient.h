@@ -74,6 +74,7 @@ class RippleSurfaceClient : public IOUserClient
     void dropStage();
     void fetchFrame();
     void fetchScreen();
+    void fetchScreenLocked(uint32_t ctx);   // fetchScreen's copy, kernel context locked
     uint32_t           fShapeSeq;
 
     // Backing: the client's own memory, or ours mapped into the client.

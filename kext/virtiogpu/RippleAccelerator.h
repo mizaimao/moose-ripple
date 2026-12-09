@@ -43,7 +43,8 @@ class RippleAccelerator : public IOAccelerator
     // further down the list, never one above it.
     //   1. RippleGPUClient::fLock       one GPU connection's calls
     //   2. RippleSurfaceClient::fLock   one surface's state; never two surfaces' at once
-    //   3. fKernelContextLock           the kernel's own context, made at first use
+    //   3. fKernelContextLock           the kernel's own context: made at first use, and held
+    //                                   through each copy in it (lockKernelContext)
     //   4. RippleFramebuffer's work loop gate and fCursorImageLock
     //   5. VirtioGPUDevice::fCmdLock, fCursorLock (they call nothing above them)
     // fSurfacesLock and fSharesLock guard their lists and nothing else. Nothing is called
@@ -67,8 +68,16 @@ public:
     RippleFramebuffer *framebuffer() const { return fFB; }
     bool qeDebug() const { return fQEDebug; }
     // A context on the host for copies the kernel makes on its own account (none of a
-    // program's contexts is involved: a screen capture); 0 if it could not be made.
-    uint32_t kernelContext();
+    // program's contexts is involved: a screen capture); 0 if it could not be made. Returns
+    // with fKernelContextLock held, whatever it returns: the caller does its whole copy
+    // (attach, blit, read back, detach) and then calls unlockKernelContext. Two copies at
+    // once shared the context: one detached the screen's buffer while the other's blit still
+    // named it, and the host refused that context for good (every later screenshot black).
+    uint32_t lockKernelContext();
+    void unlockKernelContext();
+    // Waits until no copy in the kernel's context is under way. A buffer that is going
+    // away calls it after leaving the display and before it is destroyed.
+    void waitKernelCopies();
     void addSurface(OSObject *s);
     void removeSurface(OSObject *s);
     // Describe surface `id` for task `asker` (backing address only for its owner).

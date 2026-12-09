@@ -102,8 +102,9 @@ bool RippleAccelerator::start(IOService *provider)
 }
 
 // Called with a surface's fLock held (RippleSurfaceClient::fetchScreen): its own lock, below
-// that one in the lock order (RippleAccelerator.h), and the device's below it.
-uint32_t RippleAccelerator::kernelContext()
+// that one in the lock order (RippleAccelerator.h), and the device's below it. Returns with
+// the lock held; unlockKernelContext lets it go.
+uint32_t RippleAccelerator::lockKernelContext()
 {
     IOLockLock(fKernelContextLock);
     if (!fKernelContext) {
@@ -111,9 +112,21 @@ uint32_t RippleAccelerator::kernelContext()
         if (fDev->ctxCreate(id, "ripple-kernel"))
             fKernelContext = id;
     }
-    uint32_t ctx = fKernelContext;
+    return fKernelContext;
+}
+
+void RippleAccelerator::unlockKernelContext()
+{
     IOLockUnlock(fKernelContextLock);
-    return ctx;
+}
+
+// Called by a GPU connection (its fLock held, above this one) for a buffer that has left the
+// display: a copy that read the screen before that holds this lock until it is done, and one
+// that starts later sees the new screen.
+void RippleAccelerator::waitKernelCopies()
+{
+    IOLockLock(fKernelContextLock);
+    IOLockUnlock(fKernelContextLock);
 }
 
 void RippleAccelerator::stop(IOService *provider)
