@@ -121,8 +121,8 @@ switched off (booted without `ripple_gl=1 ripple_qe=1`), so Apple's software ren
 also at 1280x800. The moose-ripple column is release 0.6.3, measured on 8 December 2026 on
 QEMU's D-Bus display (which does not read frames back), 3 fresh boots per figure. The software
 column's Arabesque and Angry Birds Rio rows are release 0.6.3 too (8 December 2026, the same
-setup); its other rows and the GeForce 9600 GT column are from November 2026. The Dashboard and
-Exposé rows are all from November, taken the same way. The GeForce 9600 GT column is the same
+setup), and so are its Dashboard and Exposé rows; its Flurry row and the GeForce 9600 GT column
+are from November 2026. The GeForce 9600 GT column is the same
 Snow Leopard install with a real GeForce 9600 GT passed through to it, running Apple's own NVIDIA
 driver at 1920x1080 (its monitor has no 1280x800 mode), so each of its screens has about twice as
 many pixels.
@@ -132,11 +132,17 @@ many pixels.
 | Quartz Composer (Arabesque) | starts, draws nothing | 60 frames/s | 58 frames/s |
 | Angry Birds Rio | starts, draws nothing (needs OpenGL 2.0) | 60 frames/s | 60 frames/s |
 | Flurry screen saver | 29 frames/s, 66% of a CPU | 30 frames/s, 3-4% of a CPU | 30 frames/s, 2% of a CPU |
-| Dashboard animation, screens per second | 7.4-7.9 | 14.3-16.9 | 10.8-11.9 (1920x1080) |
-| Exposé animation, screens per second | 3.6-5.3 | 8.8-14.7 | 7.4-10.5 (1920x1080) |
+| Dashboard animation, screens per second | 6.9-10.3 | 12.8-19.2 (13.1-15.4 at 1920x1080) | 10.8-11.9 (1920x1080) |
+| Exposé animation, screens per second | 2.7-4.5 | 10.6-16.9 (11.9-13.1 at 1920x1080) | 7.4-10.5 (1920x1080) |
 
 - Screens per second is the mean of WindowServer's own frame meter (the one in Quartz Debug),
   counted in full screens' worth of pixels.
+- Dashboard and Exposé: each run presses the animation's key four times within 6 s, 1.7 to 2 s
+  apart, as in the card's runs; the last press can fall at or after the end of the window, so a
+  run counts three or four animations, which widens the spread. With presses 0.5 s apart, at
+  1280x800, moose-ripple drew Dashboard at 20.3 to 23.4 screens a second and Exposé at 17.1 to
+  19.5, and the software renderer 10.2 to 11.4 and 4.7 to 5.2; the card was measured only the
+  first way.
 - Showing a frame of an app's OpenGL window takes 4-5 ms at any size up to the full screen
   (gl-gears: 59 frames/s at 800x600 and at 1280x720). While something is drawn over the
   window (the Dock, for one), WindowServer draws it. A program that does not wait for the
