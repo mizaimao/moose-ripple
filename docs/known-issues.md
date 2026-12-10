@@ -606,5 +606,30 @@ context, `lock-stress` closes fewer surfaces (152 in 5 minutes, not about 1,700)
 far beyond what programs do; a copy happens only at a new surface's first lock.
 
 A test note: screenshots taken in a loop can stop for 30 s when Spotlight's `mds` crashes in the
-guest (`screencapture` waits for it to tag the file). That is not the driver; it was first taken
-for a side effect of this fix.
+guest (`screencapture` waits for it to tag the file). That is not the driver ([KI-25](#ki-25-screenshots-can-stop-for-30-s-when-spotlight-crashes-in-the-guest));
+it was first taken for a side effect of this fix.
+
+## KI-25: Screenshots can stop for 30 s when Spotlight crashes in the guest
+
+Found on 2026-12-10, while testing KI-23. Not a driver fault.
+
+**Symptom.** `screencapture` (or Cmd-Shift-3) sometimes takes about 30 s instead of a fraction of
+a second. The picture it saves is whole. The rest of the guest, including a running game, carries
+on normally. In a test loop taking one screenshot a second, a whole 11 s run then got 0 to 4
+pictures instead of 9.
+
+**Cause.** `screencapture` asks Spotlight's `mds` to tag the new file and waits for the answer.
+When `mds` crashes at that moment (system.log: `FlatStore.c:712: failed assertion 'pageSize > 0'`,
+then `Creating index for /`), the wait lasts about 30 s. Stacks taken during the wait show
+`screencapture` in `MDItemSetAttributes` and no thread in the driver. On gl39 (2026-12-10) it
+depended on the disk image, not the driver build: one image crashed `mds` in 2 of 11 boots, the
+same image with the older driver in 1 of 12, a sibling image in 0 of 10, and every boot with a
+crash was a boot with the slow screenshot.
+
+Guess, not shown: on these images Spotlight's first index of the disk never finished (every boot
+starts `Creating index for /` again), and an index cut off by a shutdown mid-build can leave
+`mds` a store it crashes on.
+
+**Workaround.** Turn Spotlight indexing off: `sudo mdutil -a -i off`. With it off, 44 boots had
+no `mds` crash and no slow screenshot. Letting the first index finish once (leave the guest idle
+until `mdutil -s /` no longer reports indexing) should also avoid it; that was not tested.
