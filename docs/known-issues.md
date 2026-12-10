@@ -559,7 +559,7 @@ host (without `slto_us`) right after an OpenArena run ("TLB invalidation IPI tim
 the WSL2 host above during an OpenArena run even with `slto_us=2000000` ("Spinlock acquisition
 timed out", the other processor in Apple's USB interrupt handler). The guest's clock showed steps of up to 0.7 s with
 it on and under 0.1 s with it off. It did run Cinebench faster on the Proxmox host (41 to 47
-frames/s against 38 to 39), but leave it off for Snow Leopard; the release's numbers were all
+frames/s against 38 to 39), but leave it off for Snow Leopard; the Snow Leopard release's numbers were all
 measured without it. The Windows guests use it without this problem.
 
 **Measured on gl39, 2026-12-09/10.** With the host's shader cache off (every shader compiled
