@@ -561,3 +561,17 @@ timed out", the other processor in Apple's USB interrupt handler). The guest's c
 it on and under 0.1 s with it off. It did run Cinebench faster on the Proxmox host (41 to 47
 frames/s against 38 to 39), but leave it off for Snow Leopard; the release's numbers were all
 measured without it. The Windows guests use it without this problem.
+
+**Measured on gl39, 2026-12-09/10.** With the host's shader cache off (every shader compiled
+again) on the Intel UHD 630, 4 processors, OpenArena and Cinebench, a KVM exit trace shows
+where the processors wait. Without `ioeventfd` about half the stalls over 250 ms were at our
+driver's notify write. With `ioeventfd=on` those were gone (the write no longer waits for
+QEMU), but the processors then waited as long at the disk controller, the USB controller and on
+interrupts: 44, 43 and 45 stalls over 250 ms against 57, the longest 1.7 to 1.87 s against
+1.44 s. It does not shorten the stalls, so it is no fix for this panic. With `slto_us=2000000`
+two runs with it on passed, with less than 0.2 s to spare. A driver change that sends fewer
+notifies (it skips the notify when QEMU says it isn't needed, and re-notifies less often while
+waiting; branch `sl-ki22-fewer-exits`) made no difference either: 1.20 to 1.48 s longest
+against 1.23 to 1.47 s with 0.6.3, about 47 stalls over 250 ms on both. QEMU's display device
+never sets the "no notify" flag, and each command needs its one notify. `slto_us=4000000`
+stays the answer.
