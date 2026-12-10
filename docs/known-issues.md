@@ -593,9 +593,18 @@ threads.
 `tools/lock-stress` deadlocked 0.6.3 within about 11 s and runs clean on the fix; 50 boots of the
 blocks that hung 0.6.3 were clean on the fix.
 
-**Known, not fixed here: screenshots can turn black after two screen copies at once.** All screen
+**Fixed after 0.6.3, not released: screenshots could turn black after two screen copies at once.** All screen
 copies the kernel makes run in one host GPU context. Two copies at once can detach the screen's
 buffer while the other copy's blit still names it; virglrenderer then reports `context error
 reported ... "ripple-kernel" Illegal resource` and refuses that context from then on, so every
 later screenshot of the boot is black. Seen with `tools/lock-stress` (four threads locking
-surfaces), on 0.6.3 and before; not seen in normal use. A fix is being tested.
+surfaces), on 0.6.3 and before; not seen in normal use. The fix runs each copy with the kernel's
+context held for the whole copy, and a buffer leaving the display waits for a copy under way before
+it is destroyed. Tested on gl39 (2026-12-10): no QEMU error line in 44 OpenArena boots, the
+regression set, or 5 minutes of `lock-stress`; screenshots stay whole. While the copy holds the
+context, `lock-stress` closes fewer surfaces (152 in 5 minutes, not about 1,700). That load is
+far beyond what programs do; a copy happens only at a new surface's first lock.
+
+A test note: screenshots taken in a loop can stop for 30 s when Spotlight's `mds` crashes in the
+guest (`screencapture` waits for it to tag the file). That is not the driver; it was first taken
+for a side effect of this fix.
