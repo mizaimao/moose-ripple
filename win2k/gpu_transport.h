@@ -45,6 +45,10 @@ typedef struct {
      * entries, the next one replaced at ffNext. */
     ULONG ffKeys[RB2K_D7_FF_KEYS][1 + RB2K_D8_FF_FIELDS], ffUsed, ffNext;
     ULONG stencilRef;                   /* the reference value sent, plus 0x100 once sent */
+    /* Issue 451: the constants (vec4s) the host holds room for in this context, vertex and fragment
+     * stage. The host's buffer is as long as the longest SET_CONSTANT_BUFFER so far and never
+     * shrinks, but each draw gives the host GL the bound shader's whole declared range. */
+    ULONG constRoom[2];
 } RB2K_D7_STATE;
 
 /* Attachment to the colour contexts of images, one bit per slot of

@@ -143,6 +143,49 @@ static const ULONG pipeline[] = {
     BIND(VIRGL_OBJECT_VERTEX_ELEMENTS),Elements
 };
 
+/* The constants a shader's text declares: N + 1 for "DCL CONST[0..N]" or "DCL CONST[N]", 0 for none. */
+static ULONG declared_constants(const char *text, ULONG size)
+{
+    static const char key[] = "DCL CONST[";
+    ULONG i, k, value;
+    for (i = 0; i + sizeof(key) - 1 < size; ++i) {
+        for (k = 0; k < sizeof(key) - 1 && text[i + k] == key[k]; ++k) ;
+        if (k < sizeof(key) - 1) continue;
+        i += k;
+        for (;;) {
+            value = 0;
+            while (i < size && text[i] >= '0' && text[i] <= '9') value = value * 10 + (ULONG)(text[i++] - '0');
+            if (i + 1 < size && text[i] == '.' && text[i + 1] == '.') { i += 2; continue; }
+            return value + 1;
+        }
+    }
+    return 0;
+}
+
+/* Issue 451: virglrenderer keeps a context's constants in a buffer as long as the longest
+ * SET_CONSTANT_BUFFER it was sent, and on each draw gives the host GL the bound shader's whole
+ * declared range (vrend_draw_bind_const_shader, glUniform4uiv). A draw sends only the constants it
+ * uses (the vertex shaders declare room for 48 vertices), so a short buffer was read past its end;
+ * on the RTX 3090 that once ran into an unmapped page and QEMU crashed in the NVIDIA driver. The
+ * first shader of a context to declare more than the host holds room for therefore sends that many
+ * zero constants once; the draw's own constants follow as before. */
+static BOOLEAN const_room(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image, ULONG stage,
+                          const char *text, ULONG size)
+{
+    ULONG need = declared_constants(text, size), *words;
+    RB2K_D7_STATE *s = &image->d7;
+    if (stage > FragmentStage || need <= s->constRoom[stage]) return TRUE;
+    words = rb_gpu_frame_reserve(gpu, r, image, 3 + 4 * need);
+    if (!words) return FALSE;
+    words[0] = VIRGL_CMD0(VIRGL_CCMD_SET_CONSTANT_BUFFER, 0, 2 + 4 * need);
+    words[1] = stage; words[2] = 0;
+    VideoPortZeroMemory(words + 3, 4 * need * sizeof(ULONG));
+    s->constRoom[stage] = need;
+    /* The pixel program constants kept as sent are gone: the next draw sends them again. */
+    if (stage == FragmentStage) s->psConstantProgram = 0;
+    return TRUE;
+}
+
 static BOOLEAN shader(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image, ULONG handle,
                       ULONG stage, const char *text, ULONG size)
 {
@@ -164,7 +207,7 @@ static BOOLEAN shader(RB2K_GPU *gpu, RB2K_GPU_RESULT *r, RB2K_IMAGE *image, ULON
     words[5] = 0;
     words[5+n] = 0;
     VideoPortMoveMemory(words+6,(PVOID)text,size);
-    return TRUE;
+    return const_room(gpu, r, image, stage, text, size);
 }
 
 /* Encode a positive integer dimension as an IEEE single without enabling
