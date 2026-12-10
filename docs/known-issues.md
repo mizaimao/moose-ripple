@@ -480,11 +480,10 @@ On a host without multisampling (UTM on Apple silicon today), Cinebench R11.5's 
 does not give a score: after "prepare scene" it stops with its own dialog, either "There was an
 error in the OpenGL Reference image test. Test has been canceled!" or "OpenGL Reference Matching
 Test Failure!" (5 of 5 tries, 2026-12-10). The driver is not hanging there: the guest answers
-throughout, Cinebench waits on its dialog, and the test can be closed with OK. Guess, not shown:
-the reference check fails because the scene asks for multisampling the host can't give (the
-driver counts 8 "multisampling asked, the host has none" skips per window), while hosts with
-multisampling pass it (Proxmox and Linux hosts match 99.4%). There is no switch to take
-multisampling away on such a host to check this.
+throughout, Cinebench waits on its dialog, and the test can be closed with OK. It is not the missing multisampling: on a Linux host with
+multisampling taken away by a test switch (the same 8 "multisampling asked, the host has none"
+skips per window as in UTM), Cinebench still passed, reference match 99.44%. What in UTM's GPU
+path makes the picture differ is not known yet.
 
 ## KI-21: In UTM, Real Racing 2 can stay on a black screen at start (mostly fixed in 0.6.3)
 
