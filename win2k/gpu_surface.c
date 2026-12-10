@@ -1323,6 +1323,32 @@ static void alive(const RB2K_GPU *gpu, RB2K_DD_ALIVE *a)
     a->rvdContexts = gpu->rvdContexts;
     a->memoryResource = gpu->memoryResource;
     a->nextId = gpu->nextId;
+    a->memoryGlContext = gpu->memoryGlContext;
+    a->memoryStale = gpu->memoryStale;
+    a->presentCache = gpu->presentCache;
+    a->flags = (gpu->memoryChain ? 1 : 0) | (gpu->chainLive ? 2 : 0) | (gpu->presentArmed ? 4 : 0) |
+               (gpu->presentHeld ? 8 : 0) | (gpu->newestValid ? 16 : 0) | (gpu->cpuPage[0] ? 32 : 0) |
+               (gpu->cpuPage[1] ? 64 : 0) | (gpu->memoryPendingSet ? 128 : 0) | (gpu->memoryArmed ? 256 : 0) |
+               (gpu->primaryInMemory ? 512 : 0) | (gpu->frameMarks ? 1024 : 0) | (gpu->glEnabled ? 2048 : 0) |
+               (gpu->glDesktop.visible ? 4096 : 0);
+    a->presents = gpu->presents;
+    a->presentReadbacks = gpu->presentReadbacks;
+    a->presentBytes = gpu->presentBytes;
+    a->presentCount = gpu->presentCount;
+    a->presentIntervalUs = gpu->presentIntervalUs;
+    a->memoryBack = gpu->memoryBack;
+    a->memoryVisible = gpu->memoryVisible;
+    a->visiblePage = gpu->visiblePage;
+    a->logicalPage = gpu->logicalPage;
+    a->newestPage = gpu->newestPage;
+    a->memoryUploads = gpu->memoryUploads;
+    a->memoryPixelsSent = gpu->memoryPixelsSent;
+    a->memoryPresents = gpu->memoryPresents;
+    a->memoryFailures = gpu->memoryFailures;
+    a->primaryWidth = gpu->primary.width;
+    a->primaryHeight = gpu->primary.height;
+    a->primaryBits = gpu->primary.bitsPerPixel;
+    a->glScanout = gpu->glDesktop.scanout;
 }
 
 VP_STATUS rb_gpu_surface_io(RB2K_GPU *gpu, PVIDEO_REQUEST_PACKET packet)

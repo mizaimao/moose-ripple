@@ -77,6 +77,15 @@ typedef struct {
     ULONG queries;                           /* occlusion query slots with a host resource */
     ULONG rvdContexts, memoryResource, nextId;   /* OpenGL contexts; the desktop's resource; the next host resource id */
     ULONG ffKeys, elementSets;               /* fixed-function shaders and host-buffer vertex elements made, over all contexts */
+    /* The present path's state (issue 457: is anything left set after a program?). flags: bit 0
+     * memoryChain, 1 chainLive, 2 presentArmed, 3 presentHeld, 4 newestValid, 5 cpuPage[0],
+     * 6 cpuPage[1], 7 memoryPendingSet, 8 memoryArmed, 9 primaryInMemory, 10 frameMarks, 11 glEnabled,
+     * 12 glDesktop.visible. */
+    ULONG memoryGlContext, memoryStale, presentCache, flags;
+    ULONG presents, presentReadbacks, presentBytes, presentCount, presentIntervalUs;
+    ULONG memoryBack, memoryVisible, visiblePage, logicalPage, newestPage;
+    ULONG memoryUploads, memoryPixelsSent, memoryPresents, memoryFailures;
+    ULONG primaryWidth, primaryHeight, primaryBits, glScanout;
 } RB2K_DD_ALIVE;
 #define IOCTL_RB2K_DD_UNIFORM RB2K_DD_IOCTL(0x909)
 #define IOCTL_RB2K_DD_FLIP_INFO RB2K_DD_IOCTL(0x90a)

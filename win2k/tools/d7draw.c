@@ -81,6 +81,13 @@ static int alive(const char *label)
            a.images, a.imageSlots, a.imageBytes, a.textures, a.textureSlots, a.textureBytes, a.textureBudget,
            a.textureAttachments, a.programs, a.programBytes, a.buffers, a.bufferBytes, a.keptBuffers, a.keptBytes,
            a.queries, a.rvdContexts, a.memoryResource, a.nextId, a.ffKeys, a.elementSets);
+    printf("D7ALIVEP %s gl_context=%lu stale=%lu present_cache=%lu flags=0x%lx presents=%lu present_readbacks=%lu "
+           "present_bytes=%lu dd_presents=%lu interval_us=%lu back=%lu visible=%lu visible_page=%lu logical_page=%lu "
+           "newest_page=%lu mem_uploads=%lu mem_pixels=%lu mem_presents=%lu mem_failures=%lu primary=%lux%lux%lu "
+           "gl_scanout=%lu\n", label, a.memoryGlContext, a.memoryStale, a.presentCache, a.flags, a.presents,
+           a.presentReadbacks, a.presentBytes, a.presentCount, a.presentIntervalUs, a.memoryBack, a.memoryVisible,
+           a.visiblePage, a.logicalPage, a.newestPage, a.memoryUploads, a.memoryPixelsSent, a.memoryPresents,
+           a.memoryFailures, a.primaryWidth, a.primaryHeight, a.primaryBits, a.glScanout);
     return 0;
 }
 
