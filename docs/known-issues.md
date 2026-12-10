@@ -542,7 +542,8 @@ guest passed Cinebench 3 of 3 times with 4 processors (37 to 39 frames/s, refere
 snapshots; the value is held in 32 bits of nanoseconds, so about 4.29 s is the most).
 `ripple-doctor.sh` warns when it is missing. `uninstall.sh` leaves it in place; it does no harm
 without the driver. The only cost is that a real deadlock takes up to 2 s instead of 250 ms to
-end in a panic.
+end in a panic. After 0.6.3 `install.sh` sets `slto_us=4000000` instead (raising smaller
+values): on a second host a busy host GPU held a processor for 3.5 s, past 2 s (2026-12-09).
 
 **What remains.** The stalls themselves: frames take longer while the host compiles shaders,
 and the guest's clock and sound can stall with them. The rig and gl39 hosts did not show the

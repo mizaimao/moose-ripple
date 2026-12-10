@@ -187,10 +187,11 @@ fi
 
 # Boot flags: keep the current ones, drop older ripple_gl/ripple_qe/npci values and -s (left
 # over from installing in single-user mode, it would make every boot single-user), then add
-# npci=0x2000 (PCI memory below 4 GB, needed) and ripple_gl=1 ripple_qe=1, and slto_us=2000000
+# npci=0x2000 (PCI memory below 4 GB, needed) and ripple_gl=1 ripple_qe=1, and slto_us=4000000
 # unless a larger slto_us is already set: 10.6.8 panics when another processor takes more than
-# 250 ms to answer, and a host busy with the guest's GL work can hold a virtual processor that
-# long (known-issues KI-22).
+# 250 ms to answer, and a host compiling the guest's shaders can hold a virtual processor for
+# seconds (3.8 s measured with the host GPU busy; known-issues KI-22). 4000000 is close to the
+# most the 32-bit value holds.
 cur=$(nvram boot-args 2>/dev/null | awk '{ sub(/^boot-args[ \t]*/, ""); print }' || true)
 new=
 slto=
@@ -199,12 +200,12 @@ for f in $cur; do
         ripple_gl=*|ripple_qe=*|npci=*|-s) ;;
         ripple_hwcursor=*) [ "$HWCURSOR" = 1 ] || new="$new $f" ;;
         slto_us=*) v=${f#slto_us=}
-                   if [ "$v" -ge 2000000 ] 2>/dev/null; then new="$new $f"; slto=kept; fi ;;
+                   if [ "$v" -ge 4000000 ] 2>/dev/null; then new="$new $f"; slto=kept; fi ;;
         *) new="$new $f" ;;
     esac
 done
 new="${new# } npci=0x2000 ripple_gl=1 ripple_qe=1"
-[ -n "$slto" ] || new="$new slto_us=2000000"
+[ -n "$slto" ] || new="$new slto_us=4000000"
 [ "$HWCURSOR" = 0 ] || new="$new ripple_hwcursor=1"
 new="${new# }"
 nvram boot-args="$new"
