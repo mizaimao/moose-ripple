@@ -476,6 +476,16 @@ them. `gl-feature-check msaa` and `gl-feature-check auxdepth` check both.
 **Left.** `glReadPixels` of depth or stencil values while the read buffer is an auxiliary
 buffer with its own returns the drawable's values (counted as a skip; no program known).
 
+On a host without multisampling (UTM on Apple silicon today), Cinebench R11.5's OpenGL test
+does not give a score: after "prepare scene" it stops with its own dialog, either "There was an
+error in the OpenGL Reference image test. Test has been canceled!" or "OpenGL Reference Matching
+Test Failure!" (5 of 5 tries, 2026-12-10). The driver is not hanging there: the guest answers
+throughout, Cinebench waits on its dialog, and the test can be closed with OK. Guess, not shown:
+the reference check fails because the scene asks for multisampling the host can't give (the
+driver counts 8 "multisampling asked, the host has none" skips per window), while hosts with
+multisampling pass it (Proxmox and Linux hosts match 99.4%). There is no switch to take
+multisampling away on such a host to check this.
+
 ## KI-21: In UTM, Real Racing 2 can stay on a black screen at start (mostly fixed in 0.6.3)
 
 GitHub issue: [#342](https://github.com/mizaimao/moose-ripple/issues/342). Found on 2026-12-05.
