@@ -26,6 +26,10 @@ void ripple_vq_init(struct ripple_vq *vq, unsigned num, void *mem, uint64_t pa);
  * Returns the head descriptor index, or -1 if there aren't enough free descriptors. */
 int ripple_vq_add(struct ripple_vq *vq, const uint64_t *pa, const uint32_t *len,
                   unsigned nout, unsigned nin);
+/* Whether the device has asked not to be notified (VRING_USED_F_NO_NOTIFY, set while it is
+ * already working through the ring). Read it after adding buffers (ripple_vq_add ends with a
+ * full barrier). */
+int ripple_vq_notify_suppressed(const struct ripple_vq *vq);
 /* Ask the device to interrupt (1) or not (0) when it uses buffers. */
 void ripple_vq_set_interrupts(struct ripple_vq *vq, int enable);
 /* Take one completed chain off the used ring and free its descriptors.

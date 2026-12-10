@@ -92,6 +92,12 @@ int ripple_vq_get_used(struct ripple_vq *vq, uint16_t *head, uint32_t *written)
     return 1;
 }
 
+int ripple_vq_notify_suppressed(const struct ripple_vq *vq)
+{
+    const struct vring_used *used = vq->used;
+    return (*(const volatile uint16_t *)&used->flags & VRING_USED_F_NO_NOTIFY) != 0;
+}
+
 void ripple_vq_set_interrupts(struct ripple_vq *vq, int enable)
 {
     struct vring_avail *avail = vq->avail;

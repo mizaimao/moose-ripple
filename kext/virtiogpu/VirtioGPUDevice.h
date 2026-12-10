@@ -106,7 +106,8 @@ protected:
 private:
     enum { kNumBars = 6, kCtrlQueueSize = 64, kCursorSlots = 16,
            kSlots = 16, kSlotReq = 4096, kSlotResp = 4096,   // in-flight control commands
-           kRingWaitUs = 500 };   // notify interval while waiting for ring room
+           kRingWaitUs = 500,     // first notify interval while waiting for ring room
+           kRingWaitMaxUs = 8000 }; // it doubles up to this (KI-22: fewer exits while QEMU is busy)
 
     struct Queue {
         ripple_vq                 vq;
@@ -114,6 +115,8 @@ private:
         volatile uint16_t        *notify;
         uint16_t                  index;
     };
+    // Tell the device about new buffers in q, unless it has said it doesn't need to be told.
+    void kick(Queue &q);
 
     IOPCIDevice *fPCI;
     IOMemoryMap *fBarMap[kNumBars];

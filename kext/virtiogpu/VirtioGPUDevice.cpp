@@ -283,6 +283,7 @@ uint32_t VirtioGPUDevice::command(const void *req, uint32_t reqLen, void *resp, 
     // A free slot (up to kSlots commands in flight; callers queue here otherwise).
     int s = -1;
     uint64_t slotWaitT0 = 0;
+    uint32_t waitUs = kRingWaitUs;
     for (;;) {
         for (int i = 0; i < kSlots; i++)
             if (!fSlot[i].busy) { s = i; break; }
@@ -305,10 +306,16 @@ uint32_t VirtioGPUDevice::command(const void *req, uint32_t reqLen, void *resp, 
             slotWaitT0 = mach_absolute_time();
             fSlotWaits++;
         }
+        // Each notify leaves the guest until QEMU has its big lock; while QEMU compiles a shader
+        // that can take most of a second, and a processor stuck there can't answer the others
+        // (KI-22). So the interval doubles while the wait goes on, up to kRingWaitMaxUs.
         uint64_t deadline;
-        clock_interval_to_deadline(kRingWaitUs, kMicrosecondScale, &deadline);
-        if (IOLockSleepDeadline(fCmdLock, fSlot, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
-            *fQueue[0].notify = fQueue[0].index;
+        clock_interval_to_deadline(waitUs, kMicrosecondScale, &deadline);
+        if (IOLockSleepDeadline(fCmdLock, fSlot, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
+            kick(fQueue[0]);
+            if (waitUs < kRingWaitMaxUs)
+                waitUs *= 2;
+        }
     }
     if (slotWaitT0)
         fSlotWaitAbs += mach_absolute_time() - slotWaitT0;
@@ -363,12 +370,12 @@ uint32_t VirtioGPUDevice::command(const void *req, uint32_t reqLen, void *resp, 
             if (OSCompareAndSwap(0, 1, &fKickPending))
                 thread_call_enter((thread_call_t)fKickCall);
         } else {
-            *q.notify = q.index;
+            kick(q);
             IOLockUnlock(fCmdLock);
         }
         return VIRTIO_GPU_RESP_OK_NODATA;
     }
-    *q.notify = q.index;
+    kick(q);
 
     // QEMU answers a fenced command when it next looks at its fences and finds this one
     // retired. It looks right after handling a batch of commands, and otherwise on a 10 ms
@@ -494,7 +501,7 @@ void VirtioGPUDevice::prodLocked(uint32_t ctx)
     fSlot[s].async = true;
     fSlot[s].fence = 0;
     fSlot[s].release = 0;
-    *fQueue[0].notify = fQueue[0].index;
+    kick(fQueue[0]);
 }
 
 bool VirtioGPUDevice::simple(const void *req, uint32_t reqLen, uint64_t extraPA, uint32_t extraLen,
@@ -685,7 +692,7 @@ bool VirtioGPUDevice::cursorCommand(const void *req, uint32_t len)
     uint32_t l = len;
     bool ok = ripple_vq_add(&q.vq, &pa, &l, 1, 0) >= 0;
     if (ok)
-        *q.notify = q.index;
+        kick(q);
     IOLockUnlock(fCursorLock);
     return ok;
 }
@@ -1024,6 +1031,7 @@ bool VirtioGPUDevice::waitRelease(volatile UInt32 *busy)
         return true;
     uint64_t t0 = mach_absolute_time(), timeout;
     nanoseconds_to_absolutetime(5000000000ULL, &timeout);
+    uint32_t waitUs = kRingWaitUs;
     IOLockLock(fCmdLock);
     fReleaseWaits++;
     while (*busy) {
@@ -1032,11 +1040,15 @@ bool VirtioGPUDevice::waitRelease(volatile UInt32 *busy)
             break;
         // The buffers come back with the command's reply, which may wait for QEMU's next
         // look at its fences: notify every 0.5 ms, as in command()'s wait for a slot.
+        // Doubling up to kRingWaitMaxUs, as in command().
         uint64_t deadline;
-        clock_interval_to_deadline(kRingWaitUs, kMicrosecondScale, &deadline);
+        clock_interval_to_deadline(waitUs, kMicrosecondScale, &deadline);
         if (IOLockSleepDeadline(fCmdLock, (void *)busy, deadline, THREAD_UNINT) ==
-            THREAD_TIMED_OUT)
-            *fQueue[0].notify = fQueue[0].index;
+            THREAD_TIMED_OUT) {
+            kick(fQueue[0]);
+            if (waitUs < kRingWaitMaxUs)
+                waitUs *= 2;
+        }
     }
     fReleaseWaitAbs += mach_absolute_time() - t0;
     bool released = !*busy;
@@ -1110,11 +1122,17 @@ bool VirtioGPUDevice::transfer3D(bool toHost, uint32_t ctx, uint32_t id, uint32_
     return ok;
 }
 
+void VirtioGPUDevice::kick(Queue &q)
+{
+    if (!ripple_vq_notify_suppressed(&q.vq))
+        *q.notify = q.index;
+}
+
 // The helper thread's part of a queued command: tell the host to look at the control queue.
 // The flag is cleared first, so a command queued while the write is under way asks again.
 void VirtioGPUDevice::kickAction(void *self, void *)
 {
     VirtioGPUDevice *dev = (VirtioGPUDevice *)self;
     dev->fKickPending = 0;
-    *dev->fQueue[0].notify = dev->fQueue[0].index;
+    dev->kick(dev->fQueue[0]);
 }
