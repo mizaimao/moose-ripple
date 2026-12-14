@@ -13,7 +13,11 @@ Two checks make a test or benchmark run fail on its own, without anyone looking 
    has none of it.
    `check-run.sh start LABEL` before a run and `check-run.sh end LABEL` after it (in the guest)
    print `checks LABEL: driver skips N, kext errors M: PASS` or FAIL, from the skip counts of
-   every GL process during the run and the kext's errors in the kernel log.
+   every GL process during the run and the kext's errors in the kernel log. The line also gives
+   how many GL logs were there at the start and at the end; both lists stay in
+   `/tmp/ripple-checks/LABEL.skips` and `LABEL.skips-end` until the guest restarts, so copy them
+   out with the run's results. `test-check-run.sh` checks the sums on made-up logs, including a
+   start with no log at all (which counted no skips before 2026-12-14).
    `host-errors.sh mark` and `host-errors.sh count MARK` (on the host) do the same for what the
    host's renderer reported as errors: the journal on a Proxmox host, or UTM's `debug.log`.
 2. **The same pictures on Apple's software renderer.** `gl-feature-check` runs each case on
